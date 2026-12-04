@@ -7,6 +7,7 @@ use crate::recorder::codec::H265RtpParser;
 use crate::recorder::codec::h264::H264RtpParser;
 use crate::recorder::codec::opus::OpusRtpParser;
 use crate::recorder::codec::vp9::Vp9RtpParser;
+use crate::recorder::rtp_timestamp::RtpTimestampTracker;
 use crate::recorder::segmenter::{RecordingMediaOutcome, Segmenter};
 use crate::stream::manager::Manager;
 use anyhow::{Result, anyhow};
@@ -255,10 +256,10 @@ impl RecordingTask {
             let mut parser_h265 = H265RtpParser::new();
             let mut parser_av1 = Av1RtpParser::new();
             let mut parser_vp9 = Vp9RtpParser::new();
-            let mut prev_ts_video: Option<u32> = None;
+            let mut video_timestamps = RtpTimestampTracker::new(90_000, 3_000);
 
             let mut parser_audio = OpusRtpParser::new();
-            let mut prev_ts_audio: Option<u32> = None;
+            let mut audio_timestamps = RtpTimestampTracker::new(48_000, 960);
 
             let mut frame_cnt_video: u64 = 0;
             let mut frame_cnt_audio: u64 = 0;
@@ -335,19 +336,19 @@ impl RecordingTask {
                                     continue;
                                 };
 
-                                let duration_ticks: u32 = if let Some(prev) = prev_ts_video {
-                                    pkt_ts.wrapping_sub(prev)
-                                } else {
-                                    3_000
-                                };
-
                                 let mut frame_written = false;
                                 let mut attempted_video_parser = false;
                                 if codec_mime.eq_ignore_ascii_case(MIME_TYPE_H264) {
                                     attempted_video_parser = true;
                                     match parser_h264.push_packet(&packet) {
                                         Ok(Some((frame, _))) => {
-                                            prev_ts_video = Some(pkt_ts);
+                                            let duration_ticks = timestamp_duration(
+                                                &mut video_timestamps,
+                                                &stream_name_cloned,
+                                                "video",
+                                                packet.header.sequence_number,
+                                                pkt_ts,
+                                            );
                                             if let Err(e) = segmenter.push_h264(Bytes::from(frame), duration_ticks).await {
                                                 tracing::warn!("[recorder] {} failed to process H264 frame (storage error?): {}", stream_name_cloned, e);
                                             }
@@ -363,7 +364,13 @@ impl RecordingTask {
                                     attempted_video_parser = true;
                                     match parser_h265.push_packet(&packet) {
                                         Ok(Some((frame, is_keyframe))) => {
-                                            prev_ts_video = Some(pkt_ts);
+                                            let duration_ticks = timestamp_duration(
+                                                &mut video_timestamps,
+                                                &stream_name_cloned,
+                                                "video",
+                                                packet.header.sequence_number,
+                                                pkt_ts,
+                                            );
                                             if let Err(e) = segmenter.push_h265(frame.freeze(), duration_ticks).await {
                                                 tracing::warn!("[recorder] {} failed to process H265 frame: {}", stream_name_cloned, e);
                                             } else if is_keyframe {
@@ -381,7 +388,13 @@ impl RecordingTask {
                                     attempted_video_parser = true;
                                     match parser_av1.push_packet(&packet) {
                                         Ok(Some(frame)) => {
-                                            prev_ts_video = Some(pkt_ts);
+                                            let duration_ticks = timestamp_duration(
+                                                &mut video_timestamps,
+                                                &stream_name_cloned,
+                                                "video",
+                                                packet.header.sequence_number,
+                                                pkt_ts,
+                                            );
                                             if let Err(e) = segmenter.push_av1(frame.freeze(), duration_ticks).await {
                                                 tracing::warn!("[recorder] {} failed to process AV1 frame: {}", stream_name_cloned, e);
                                             }
@@ -397,7 +410,13 @@ impl RecordingTask {
                                     attempted_video_parser = true;
                                     match parser_vp9.push_packet(&packet) {
                                         Ok(Some(frame)) => {
-                                            prev_ts_video = Some(pkt_ts);
+                                            let duration_ticks = timestamp_duration(
+                                                &mut video_timestamps,
+                                                &stream_name_cloned,
+                                                "video",
+                                                packet.header.sequence_number,
+                                                pkt_ts,
+                                            );
                                             if let Err(e) = segmenter.push_vp9(Bytes::from(frame), duration_ticks).await {
                                                 tracing::warn!("[recorder] {} failed to process VP9 frame: {}", stream_name_cloned, e);
                                             }
@@ -439,7 +458,7 @@ impl RecordingTask {
                             }
                             None => {
                                 video_rx_opt = None;
-                                prev_ts_video = None;
+                                video_timestamps.reset();
                             }
                         }
                     },
@@ -456,12 +475,13 @@ impl RecordingTask {
                                     Ok(v) => v,
                                     Err(_) => continue,
                                 };
-                                let duration_ticks: u32 = if let Some(prev) = prev_ts_audio {
-                                    pkt_ts.wrapping_sub(prev)
-                                } else {
-                                    960
-                                };
-                                prev_ts_audio = Some(pkt_ts);
+                                let duration_ticks = timestamp_duration(
+                                    &mut audio_timestamps,
+                                    &stream_name_cloned,
+                                    "audio",
+                                    packet.header.sequence_number,
+                                    pkt_ts,
+                                );
                                 if let Err(e) = segmenter.push_opus(Bytes::from(payload), duration_ticks).await {
                                     tracing::warn!("[recorder] {} failed to process Opus frame (storage error?): {}", stream_name_cloned, e);
                                 }
@@ -469,7 +489,7 @@ impl RecordingTask {
                             }
                             None => {
                                 audio_rx_opt = None;
-                                prev_ts_audio = None;
+                                audio_timestamps.reset();
                             }
                         }
                     },
@@ -736,6 +756,35 @@ async fn request_keyframe(
 
 fn should_log_video_parser_counter(count: u64) -> bool {
     count <= 3 || count.is_power_of_two() || count.is_multiple_of(500)
+}
+
+fn timestamp_duration(
+    tracker: &mut RtpTimestampTracker,
+    stream_name: &str,
+    media: &str,
+    sequence: u16,
+    timestamp: u32,
+) -> u32 {
+    let step = tracker.advance(sequence, timestamp);
+    if step.discontinuity {
+        tracing::warn!(
+            "[recorder] {} {} RTP timestamp discontinuity at sequence={} timestamp={}; using {} ticks",
+            stream_name,
+            media,
+            sequence,
+            timestamp,
+            step.duration_ticks
+        );
+    } else if step.reordered {
+        tracing::debug!(
+            "[recorder] {} ignoring reordered {} RTP packet sequence={} timestamp={}",
+            stream_name,
+            media,
+            sequence,
+            timestamp
+        );
+    }
+    step.duration_ticks
 }
 
 fn log_video_parser_error(

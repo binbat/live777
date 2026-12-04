@@ -24,6 +24,7 @@ use crate::config::RecorderConfig;
 
 mod index;
 mod pli_backoff;
+mod rtp_timestamp;
 mod segmenter;
 mod task;
 #[cfg(test)]
