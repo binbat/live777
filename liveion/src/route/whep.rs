@@ -42,7 +42,11 @@ async fn whep(
         }
     };
     if let Some(usage) = &state.stream_manager.usage {
-        usage.bind(&session, usage_context).await?;
+        if usage.bind(&session, usage_context).await.is_err() {
+            tracing::error!(
+                "usage context checkpoint failed; signaling continues and collection will retry"
+            );
+        }
     }
     debug!("answer: {}", answer.sdp);
     let mut builder = Response::builder()
