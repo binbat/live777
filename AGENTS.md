@@ -422,3 +422,10 @@ cycle tests; they are the fastest way to exercise a local `live777` instance.
    covered by `tests/smoke_port_conflict.sh` and `tests/smoke_audio_required.sh`.
 7. Run `cargo fmt --all -- --check`, `cargo clippy --all-targets --workspace --
    -D warnings`, and `cargo nextest run --workspace` before finishing.
+
+Resource usage: `libs/usage` owns provider-neutral measurements, versioned
+standard cost rates and a replayable SQLite journal (rusqlite 0.32 matches the
+workspace's libsqlite3-sys 0.30). `liveman/src/usage.rs` collects node records and
+Cloudflare TURN analytics; `src/bin/coturn-usage.rs` durably forwards native
+Coturn final allocation events. See [docs/usage.md](docs/usage.md). No balances,
+retail pricing, invoice allocation or automatic retention are implemented.

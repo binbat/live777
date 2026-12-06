@@ -29,6 +29,7 @@ pub mod service;
 mod sse;
 mod store;
 mod tick;
+pub mod usage;
 mod utils;
 
 pub async fn serve<F>(cfg: Config, listener: TcpListener, signal: F)
@@ -272,7 +273,9 @@ where
         }
     }
 
+    let usage = usage::Meter::open(&cfg.usage).expect("invalid usage configuration");
     let app_state = AppState {
+        usage,
         config: cfg.clone(),
         client: client_req.build().unwrap(),
         storage: store,
@@ -284,9 +287,11 @@ where
         file_storage,
     };
 
+    usage::spawn(app_state.clone());
     let app = Router::new()
         .merge(
             route::proxy::route()
+                .merge(usage::route())
                 .route("/api/token", post(token))
                 .layer(middleware::from_fn(access_middleware))
                 .layer(middleware::from_fn_with_state(
@@ -362,6 +367,7 @@ async fn static_handler(_: Uri) -> impl IntoResponse {
 
 #[derive(Clone)]
 struct AppState {
+    usage: Option<usage::Meter>,
     config: Config,
     client: reqwest::Client,
     storage: Storage,

@@ -491,3 +491,12 @@ immediately and a re-push cannot collide with a zombie publisher.
 Server-side keyframe requests (a puller's PLI/FIR relayed by mediamtx or
 another live777) arrive on the interleaved RTCP channel / UDP RTCP port and
 are forwarded to the publisher via `send_rtcp_to_publish`.
+
+## Usage metering
+
+`src/usage.rs` samples transport counters into the shared `libs/usage` SQLite
+journal when `[usage].database` and a stable `node_id` are set. Peer registration
+and removal in `forward/internal.rs` cover WHIP/WHEP and cascade lifetimes.
+`GET /api/usage` is an authenticated operator feed; never expose raw getStats
+(which contains addresses and ICE credentials). See `docs/usage.md` for counter
+boundaries, path/reset limitations, restart recovery, and liveman TURN adapters.

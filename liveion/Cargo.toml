@@ -10,6 +10,7 @@ authors.workspace = true
 crate-type = ["lib"]
 
 [dependencies]
+live777-usage = { path = "../libs/usage" }
 api = { path = "../libs/api" }
 auth = { path = "../libs/auth" }
 http-log = { path = "../libs/http-log" }

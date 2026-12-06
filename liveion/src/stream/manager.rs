@@ -103,6 +103,7 @@ struct VirtualSubscriber {
 
 #[derive(Clone)]
 pub struct Manager {
+    pub(crate) usage: Option<Arc<crate::usage::Tracker>>,
     stream_map: Arc<RwLock<HashMap<String, PeerForward>>>,
     config: ManagerConfig,
     event_sender: broadcast::Sender<Event>,
@@ -245,6 +246,9 @@ pub type Response = (RTCSessionDescription, String);
 
 impl Manager {
     pub async fn new(config: Config, cancel: CancellationToken) -> Self {
+        let usage = crate::usage::Tracker::start(&config.usage, cancel.clone())
+            .await
+            .expect("invalid usage configuration");
         let cfg = ManagerConfig::from_config(config.clone());
         let stream_map: Arc<RwLock<HashMap<String, PeerForward>>> = Default::default();
         let send = new_broadcast_channel!(64);
@@ -287,6 +291,7 @@ impl Manager {
         ));
 
         let manager = Manager {
+            usage,
             stream_map,
             config: cfg,
             event_sender: send,
@@ -694,7 +699,7 @@ impl Manager {
             entry.and_then(|e| e.strategy.as_ref()),
         );
         let cables = self.cable_hub_for(stream);
-        PeerForward::new(
+        let forward = PeerForward::new(
             stream.to_string(),
             self.config.ice_servers.clone(),
             self.config.ice_udp_addrs.clone(),
@@ -702,7 +707,9 @@ impl Manager {
             cables,
             strategy,
             self.event_sender.clone(),
-        )
+        );
+        *forward.internal.usage.lock().unwrap() = self.usage.clone();
+        forward
     }
 
     fn register_stream_created(&self, stream: &str) {

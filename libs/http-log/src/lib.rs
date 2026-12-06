@@ -19,6 +19,21 @@ pub async fn print_request_response(
     let method = req.method().clone();
     let uri = req.uri().clone();
 
+    // Metering endpoints can issue TURN credentials; do not buffer or trace
+    // their request/response bodies, even with trace logging enabled.
+    if ["/api/usage", "/whip/", "/whep/", "/session/"]
+        .iter()
+        .any(|prefix| uri.path().starts_with(prefix))
+    {
+        let res = next.run(req).await;
+        info!(
+            "[{} {}] [{}] sensitive endpoint",
+            method,
+            uri.path(),
+            res.status().as_u16()
+        );
+        return Ok(res);
+    }
     let req_headers = req.headers().clone();
     let (parts, body) = req.into_parts();
     let bytes = buffer_and_print("request", req_headers, body).await?;

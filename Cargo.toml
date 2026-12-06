@@ -70,6 +70,7 @@ bench = false
 members = [
     ".",
     "libs/api",
+    "libs/usage",
     "libs/cli",
     "libs/http-log",
     "libs/iceserver",

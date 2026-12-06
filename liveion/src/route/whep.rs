@@ -20,6 +20,7 @@ async fn whep(
     header: HeaderMap,
     body: String,
 ) -> crate::result::Result<Response<String>> {
+    let usage_context = crate::usage::context(&header)?;
     let content_type = header
         .get(header::CONTENT_TYPE)
         .ok_or(anyhow::anyhow!("Content-Type is required"))?;
@@ -40,6 +41,9 @@ async fn whep(
             return Err(e);
         }
     };
+    if let Some(usage) = &state.stream_manager.usage {
+        usage.bind(&session, usage_context).await?;
+    }
     debug!("answer: {}", answer.sdp);
     let mut builder = Response::builder()
         .status(StatusCode::CREATED)

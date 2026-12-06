@@ -48,6 +48,7 @@ mod target;
 mod target_rtp;
 #[cfg(feature = "target-rtsp")]
 mod target_rtsp;
+mod usage;
 
 #[cfg(feature = "recorder")]
 pub mod recorder;
@@ -115,6 +116,7 @@ where
             .merge(whep::route())
             .merge(session::route())
             .merge(admin::route())
+            .route("/api/usage", get(usage::index))
             .merge(crate::route::stream::route())
             .merge(crate::route::recorder::route())
             .merge(crate::route::target::route())
@@ -344,6 +346,7 @@ where
         }
     }
 
+    let usage_manager = app_state.stream_manager.clone();
     #[cfg(feature = "source")]
     let stream_manager = app_state.stream_manager.clone();
 
@@ -351,6 +354,9 @@ where
         .with_graceful_shutdown(async move {
             signal.await;
             tracing::info!("Shutdown signal received");
+            if let Some(usage) = &usage_manager.usage {
+                usage.shutdown().await;
+            }
             cancel.cancel();
 
             #[cfg(feature = "source")]
