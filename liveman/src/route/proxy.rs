@@ -9,7 +9,7 @@ use axum::{
 use axum_extra::extract::Query;
 use http::{HeaderValue, Uri, header};
 use serde::{Deserialize, Serialize};
-use tracing::{Span, debug, error, warn};
+use tracing::{Span, debug, error};
 
 use api::response::Stream;
 use iceserver::{cloudflare, coturn, format_iceserver, link_header};

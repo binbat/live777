@@ -36,12 +36,12 @@ async fn whip(
     let offer = RTCSessionDescription::offer(filtered_sdp)?;
     debug!("offer: {}", offer.sdp);
     let (answer, session) = state.stream_manager.publish(stream.clone(), offer).await?;
-    if let Some(usage) = &state.stream_manager.usage {
-        if usage.bind(&session, usage_context).await.is_err() {
-            tracing::error!(
-                "usage context checkpoint failed; signaling continues and collection will retry"
-            );
-        }
+    if let Some(usage) = &state.stream_manager.usage
+        && usage.bind(&session, usage_context).await.is_err()
+    {
+        tracing::error!(
+            "usage context checkpoint failed; signaling continues and collection will retry"
+        );
     }
     debug!("answer: {}", answer.sdp);
     let mut builder = Response::builder()
