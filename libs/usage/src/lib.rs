@@ -340,6 +340,139 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn rate(id: &str, model: &str, feature: &str, metric: &str) -> Rate {
+        Rate {
+            id: id.into(),
+            provider: "qwen".into(),
+            model: model.into(),
+            feature: feature.into(),
+            metric: metric.into(),
+            currency: "CNY".into(),
+            unit_quantity: 100,
+            unit_cost_nanos: 25,
+        }
+    }
+
+    #[test]
+    fn rates_validate_and_select_the_most_specific_metric() {
+        assert!(load_rates(None).unwrap().is_empty());
+        assert!(rate("", "", "", "bytes").validate().is_err());
+        assert!(rate("v1", "", "", "bytes").validate().is_ok());
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("rates.json");
+        let broad = rate("broad", "", "", "bytes");
+        let specific = rate("specific", "m", "media", "bytes");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&vec![broad.clone(), specific.clone()]).unwrap(),
+        )
+        .unwrap();
+        let loaded = load_rates(path.to_str()).unwrap();
+        let mut record = Record {
+            provider: "qwen".into(),
+            model: "m".into(),
+            feature: "media".into(),
+            completeness: "complete".into(),
+            ..Default::default()
+        };
+        record.measurements.insert("bytes".into(), 10);
+        record.freeze_rates(&loaded);
+        assert_eq!(record.rates, vec![specific]);
+        assert_eq!(record.costs[0].amount_nanos, "3");
+        let tied = rate("tie", "", "media", "bytes");
+        record.freeze_rates(&[broad, tied.clone()]);
+        assert_eq!(record.rates, vec![tied]);
+        let duplicate = vec![rate("a", "", "", "bytes"), rate("b", "", "", "bytes")];
+        std::fs::write(&path, serde_json::to_vec(&duplicate).unwrap()).unwrap();
+        assert!(load_rates(path.to_str()).is_err());
+        std::fs::write(&path, b"not-json").unwrap();
+        assert!(load_rates(path.to_str()).is_err());
+    }
+
+    #[test]
+    fn context_bounds_and_record_cost_states_are_explicit() {
+        let mut context = Context {
+            resource_id: "meeting:one".into(),
+            ..Default::default()
+        };
+        assert!(context.validate().is_ok());
+        context.purpose = "unsafe value".into();
+        assert!(context.validate().is_err());
+        context.purpose = String::new();
+        context.operation_id = "x".repeat(129);
+        assert!(context.validate().is_err());
+
+        let r = rate("v1", "", "", "bytes");
+        let mut record = Record {
+            completeness: "complete".into(),
+            rates: vec![r.clone()],
+            ..Default::default()
+        };
+        record.measurements.insert("bytes".into(), 0);
+        record.price();
+        assert_eq!(record.cost_status, "standard");
+        assert_eq!(record.costs[0].amount_nanos, "0");
+        record.measurements.remove("bytes");
+        record.price();
+        assert_eq!(record.cost_status, "unpriced");
+        record.rates.clear();
+        record.price();
+        assert_eq!(record.cost_status, "unpriced");
+        record.rates = vec![r];
+        record.completeness = "incomplete".into();
+        record.measurements.insert("bytes".into(), 1);
+        record.price();
+        assert_eq!(record.cost_status, "incomplete");
+    }
+
+    #[tokio::test]
+    async fn journal_filters_pages_caps_limits_and_rolls_back_invalid_batches() {
+        let db = Journal::open(":memory:").unwrap();
+        let mut records = Vec::new();
+        for (id, resource) in [("a", "one"), ("b", "two"), ("c", "one")] {
+            records.push(Record {
+                id: id.into(),
+                revision: 1,
+                context: Context {
+                    resource_id: resource.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        }
+        db.import_with_state(
+            records,
+            Some(("source".into(), 10)),
+            vec![("identity".into(), "old".into())],
+        )
+        .await
+        .unwrap();
+        let page = db.page(0, Some("one".into()), 1).await.unwrap();
+        assert_eq!(page.records.len(), 1);
+        assert!(page.has_more);
+        assert!(db.page(u64::MAX, None, 5).await.is_err());
+        assert!(db.page(0, None, 0).await.unwrap().records.len() <= 1);
+        assert_eq!(
+            db.states("ident").await.unwrap(),
+            vec![("identity".into(), "old".into())]
+        );
+        let bad = Record {
+            id: "bad".into(),
+            revision: 0,
+            ..Default::default()
+        };
+        assert!(
+            db.import_with_state(
+                vec![bad],
+                Some(("source".into(), 99)),
+                vec![("identity".into(), "new".into())]
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(db.cursor("source").await.unwrap(), 10);
+        assert_eq!(db.states("identity").await.unwrap()[0].1, "old");
+    }
     #[tokio::test]
     async fn replay_restart_and_cursor_are_idempotent() {
         let tmp = tempfile::tempdir().unwrap();

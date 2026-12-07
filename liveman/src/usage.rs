@@ -46,6 +46,21 @@ impl TurnProvider {
         }
     }
 }
+fn validate_turn_config(cfg: &Config) -> Result<()> {
+    for provider in &cfg.turns {
+        ensure!(
+            !provider.id().is_empty() && provider.id().len() <= 64,
+            "invalid TURN provider id"
+        );
+    }
+    if let Some(id) = &cfg.default_turn {
+        ensure!(
+            cfg.turns.iter().any(|p| p.id() == id),
+            "unknown default TURN provider"
+        );
+    }
+    Ok(())
+}
 #[derive(Clone)]
 pub(crate) struct Meter {
     pub journal: Journal,
@@ -57,18 +72,7 @@ impl Meter {
             return Ok(None);
         };
         let rates = live777_usage::load_rates(cfg.rates_file.as_deref())?;
-        for provider in &cfg.turns {
-            ensure!(
-                !provider.id().is_empty() && provider.id().len() <= 64,
-                "invalid TURN provider id"
-            );
-        }
-        if let Some(id) = &cfg.default_turn {
-            ensure!(
-                cfg.turns.iter().any(|p| p.id() == id),
-                "unknown default TURN provider"
-            );
-        }
+        validate_turn_config(cfg)?;
         Ok(Some(Self {
             journal: Journal::open(path)?,
             rates: Arc::new(rates),
@@ -305,10 +309,6 @@ async fn import_coturn(s: &AppState, r: CoturnSnapshot) -> Result<()> {
             .any(|p| matches!(p,TurnProvider::Coturn{id,..} if id==&r.provider_id)),
         "unknown Coturn provider"
     );
-    ensure!(
-        r.revision > 0 && r.observed_at_ms >= r.started_at_ms,
-        "invalid snapshot"
-    );
     let scopes = m
         .journal
         .states(&format!("turn-scope:{}", r.scope_id))
@@ -320,6 +320,26 @@ async fn import_coturn(s: &AppState, r: CoturnSnapshot) -> Result<()> {
             .context("unknown scope")?
             .1,
     )?;
+    let mut record = coturn_record(scope, &r)?;
+    m.price(&mut record).await?;
+    // The scope marker is diagnostic only; allocation records carry the cost.
+    if let Some(mut marker) = m.journal.get(&format!("turn-scope:{}", r.scope_id)).await? {
+        marker.revision += 1;
+        marker.status = "observed".into();
+        marker.completeness = "not_applicable".into();
+        marker.cost_status = "not_applicable".into();
+        m.journal.import(vec![record, marker], None).await?;
+    } else {
+        m.journal.import(vec![record], None).await?;
+    }
+    Ok(())
+}
+
+fn coturn_record(scope: Scope, r: &CoturnSnapshot) -> Result<Record> {
+    ensure!(
+        r.revision > 0 && r.observed_at_ms >= r.started_at_ms,
+        "invalid snapshot"
+    );
     ensure!(
         scope.provider_id == r.provider_id,
         "scope/provider mismatch"
@@ -335,17 +355,17 @@ async fn import_coturn(s: &AppState, r: CoturnSnapshot) -> Result<()> {
         );
     }
     let mut measurements = BTreeMap::new();
-    for (k, v) in [
+    for (key, value) in [
         ("turn.client.ingress.bytes", r.client_ingress_bytes),
         ("turn.client.egress.bytes", r.client_egress_bytes),
         ("turn.peer.ingress.bytes", r.peer_ingress_bytes),
         ("turn.peer.egress.bytes", r.peer_egress_bytes),
     ] {
-        if let Some(v) = v {
-            measurements.insert(k.into(), v);
+        if let Some(value) = value {
+            measurements.insert(key.into(), value);
         }
     }
-    let mut record = Record {
+    Ok(Record {
         id: format!(
             "coturn:{}:{}:{}",
             r.provider_id, r.instance_id, r.allocation_id
@@ -354,10 +374,10 @@ async fn import_coturn(s: &AppState, r: CoturnSnapshot) -> Result<()> {
         context: scope.context,
         category: "turn".into(),
         feature: "turn".into(),
-        provider: r.provider_id,
+        provider: r.provider_id.clone(),
         model: "coturn".into(),
-        node_id: r.instance_id,
-        session_id: r.allocation_id,
+        node_id: r.instance_id.clone(),
+        session_id: r.allocation_id.clone(),
         started_at_ms: r.started_at_ms,
         observed_at_ms: r.observed_at_ms,
         ended_at_ms: r.finished.then_some(r.observed_at_ms),
@@ -366,19 +386,30 @@ async fn import_coturn(s: &AppState, r: CoturnSnapshot) -> Result<()> {
         accounting_boundary: "coturn-allocation-client-and-peer-socket-counters".into(),
         measurements,
         ..Default::default()
-    };
-    m.price(&mut record).await?;
-    // The scope marker is diagnostic only; allocation records carry the cost.
-    if let Some(mut marker) = m.journal.get(&format!("turn-scope:{}", r.scope_id)).await? {
-        marker.revision += 1;
-        marker.status = "observed".into();
-        marker.completeness = "not_applicable".into();
-        marker.cost_status = "not_applicable".into();
-        m.journal.import(vec![record, marker], None).await?;
-    } else {
-        m.journal.import(vec![record], None).await?;
+    })
+}
+
+fn cloudflare_totals(groups: &[Value]) -> Result<(u64, u64)> {
+    ensure!(groups.len() < 10_000, "TURN analytics truncated");
+    let mut ingress = 0u64;
+    let mut egress = 0u64;
+    for row in groups {
+        ingress = ingress
+            .checked_add(
+                row["sum"]["ingressBytes"]
+                    .as_u64()
+                    .context("missing ingress")?,
+            )
+            .context("overflow")?;
+        egress = egress
+            .checked_add(
+                row["sum"]["egressBytes"]
+                    .as_u64()
+                    .context("missing egress")?,
+            )
+            .context("overflow")?;
     }
-    Ok(())
+    Ok((ingress, egress))
 }
 pub(crate) fn spawn(s: AppState) {
     if s.usage.is_none() {
@@ -531,25 +562,7 @@ async fn collect_cloudflare(s: &AppState) -> Result<()> {
         let groups = body["data"]["viewer"]["accounts"][0]["callsTurnUsageAdaptiveGroups"]
             .as_array()
             .context("invalid TURN analytics")?;
-        ensure!(groups.len() < 10000, "TURN analytics truncated");
-        let mut ingress = 0u64;
-        let mut egress = 0u64;
-        for row in groups {
-            ingress = ingress
-                .checked_add(
-                    row["sum"]["ingressBytes"]
-                        .as_u64()
-                        .context("missing ingress")?,
-                )
-                .context("overflow")?;
-            egress = egress
-                .checked_add(
-                    row["sum"]["egressBytes"]
-                        .as_u64()
-                        .context("missing egress")?,
-                )
-                .context("overflow")?;
-        }
+        let (ingress, egress) = cloudflare_totals(groups)?;
         let id = format!("turn-scope:{}", scope.id);
         let Some(mut record) = m.journal.get(&id).await? else {
             continue;
@@ -580,4 +593,115 @@ async fn collect_cloudflare(s: &AppState) -> Result<()> {
         m.journal.import(vec![record], None).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scope(provider_id: &str) -> Scope {
+        Scope {
+            id: "scope-1".into(),
+            context: Context {
+                resource_id: "meeting".into(),
+                participant_id: "speaker".into(),
+                ..Default::default()
+            },
+            provider_id: provider_id.into(),
+            started_at_ms: 10,
+            expires_at_ms: 20,
+        }
+    }
+
+    fn snapshot() -> CoturnSnapshot {
+        CoturnSnapshot {
+            provider_id: "relay".into(),
+            scope_id: "scope-1".into(),
+            instance_id: "pod-1".into(),
+            allocation_id: "allocation-1".into(),
+            revision: 2,
+            started_at_ms: 10,
+            observed_at_ms: 30,
+            finished: true,
+            complete: true,
+            client_ingress_bytes: Some(100),
+            client_egress_bytes: Some(200),
+            peer_ingress_bytes: Some(300),
+            peer_egress_bytes: Some(400),
+        }
+    }
+
+    #[test]
+    fn meter_configuration_accepts_disabled_and_valid_provider_setups() {
+        assert!(Meter::open(&Config::default()).unwrap().is_none());
+        let cfg = Config {
+            database: Some(":memory:".into()),
+            turns: vec![TurnProvider::Coturn {
+                id: "relay".into(),
+                urls: vec!["turn:relay.test:3478".into()],
+                secret_env: "TURN_SECRET".into(),
+            }],
+            default_turn: Some("relay".into()),
+            ..Default::default()
+        };
+        assert!(Meter::open(&cfg).unwrap().is_some());
+        let mut unknown_default = cfg.clone();
+        unknown_default.default_turn = Some("missing".into());
+        assert!(Meter::open(&unknown_default).is_err());
+        let mut empty_id = cfg;
+        empty_id.turns[0] = TurnProvider::Coturn {
+            id: String::new(),
+            urls: vec![],
+            secret_env: "TURN_SECRET".into(),
+        };
+        assert!(Meter::open(&empty_id).is_err());
+    }
+
+    #[test]
+    fn coturn_snapshot_maps_all_sides_and_rejects_bad_identity_or_time() {
+        let record = coturn_record(scope("relay"), &snapshot()).unwrap();
+        assert_eq!(record.id, "coturn:relay:pod-1:allocation-1");
+        assert_eq!(record.context.resource_id, "meeting");
+        assert_eq!(record.measurements["turn.client.ingress.bytes"], 100);
+        assert_eq!(record.measurements["turn.client.egress.bytes"], 200);
+        assert_eq!(record.measurements["turn.peer.ingress.bytes"], 300);
+        assert_eq!(record.measurements["turn.peer.egress.bytes"], 400);
+        assert_eq!(record.status, "completed");
+        assert_eq!(record.completeness, "complete");
+
+        let mut bad = snapshot();
+        bad.instance_id = "pod/token".into();
+        assert!(coturn_record(scope("relay"), &bad).is_err());
+        bad = snapshot();
+        bad.revision = 0;
+        assert!(coturn_record(scope("relay"), &bad).is_err());
+        bad = snapshot();
+        bad.observed_at_ms = 9;
+        assert!(coturn_record(scope("relay"), &bad).is_err());
+        assert!(coturn_record(scope("other"), &snapshot()).is_err());
+    }
+
+    #[test]
+    fn cloudflare_totals_sum_groups_and_reject_truncation_and_invalid_values() {
+        let groups = vec![
+            json!({"sum":{"ingressBytes":12,"egressBytes":34}}),
+            json!({"sum":{"ingressBytes":5,"egressBytes":6}}),
+        ];
+        assert_eq!(cloudflare_totals(&groups).unwrap(), (17, 40));
+        assert!(cloudflare_totals(&[json!({"sum":{"ingressBytes":1}})]).is_err());
+        assert!(
+            cloudflare_totals(&[
+                json!({"sum":{"ingressBytes":u64::MAX,"egressBytes":0}}),
+                json!({"sum":{"ingressBytes":1,"egressBytes":0}})
+            ])
+            .is_err()
+        );
+        assert!(
+            cloudflare_totals(&vec![
+                json!({"sum":{"ingressBytes":0,"egressBytes":0}});
+                10_000
+            ])
+            .is_err()
+        );
+    }
 }

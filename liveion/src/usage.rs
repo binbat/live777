@@ -325,3 +325,102 @@ pub(crate) async fn index(
         Err(_) => http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cascade_origins_strip_credentials_paths_and_invalid_urls() {
+        assert_eq!(
+            node_origin("https://user:secret@example.test:8443/path?token=secret").as_deref(),
+            Some("https://example.test:8443")
+        );
+        assert!(node_origin("not a URL").is_none());
+        assert!(node_origin("/relative/path").is_none());
+    }
+
+    #[test]
+    fn usage_context_defaults_and_rejects_malformed_or_unsafe_metadata() {
+        assert_eq!(
+            context(&http::HeaderMap::new()).unwrap(),
+            Context::default()
+        );
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            live777_usage::CONTEXT_HEADER,
+            r#"{"resourceId":"meeting-1","participantId":"speaker","purpose":"camera"}"#
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(context(&headers).unwrap().resource_id, "meeting-1");
+        headers.insert(live777_usage::CONTEXT_HEADER, "not-json".parse().unwrap());
+        assert!(context(&headers).is_err());
+        headers.insert(
+            live777_usage::CONTEXT_HEADER,
+            r#"{"resourceId":"bad value"}"#.parse().unwrap(),
+        );
+        assert!(context(&headers).is_err());
+    }
+
+    #[tokio::test]
+    async fn tracker_is_optional_requires_node_identity_and_recovers_active_rows() {
+        let cancel = CancellationToken::new();
+        assert!(
+            Tracker::start(&Config::default(), cancel.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let missing_id = Config {
+            database: Some(":memory:".into()),
+            ..Default::default()
+        };
+        assert!(Tracker::start(&missing_id, cancel.clone()).await.is_err());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("usage.sqlite");
+        let db = Journal::open(&path).unwrap();
+        db.import(
+            vec![Record {
+                id: "node:old-boot:session".into(),
+                revision: 1,
+                status: "active".into(),
+                completeness: "complete".into(),
+                observed_at_ms: 1,
+                ..Default::default()
+            }],
+            None,
+        )
+        .await
+        .unwrap();
+        let tracker = Tracker::start(
+            &Config {
+                database: Some(path.display().to_string()),
+                node_id: "node".into(),
+            },
+            cancel,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        tracker.bind("missing", Context::default()).await.unwrap();
+        assert!(
+            tracker
+                .bind(
+                    "missing",
+                    Context {
+                        resource_id: "invalid value".into(),
+                        ..Default::default()
+                    }
+                )
+                .await
+                .is_err()
+        );
+        tracker.shutdown().await;
+        let recovered = db.page(0, None, 10).await.unwrap().records.remove(0);
+        assert_eq!(recovered.status, "interrupted");
+        assert_eq!(recovered.completeness, "incomplete");
+        assert_eq!(recovered.revision, 2);
+    }
+}

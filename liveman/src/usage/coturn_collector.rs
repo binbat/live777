@@ -158,6 +158,87 @@ async fn parse(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{Json, http::StatusCode, routing::post};
+
+    async fn receiver(status: StatusCode) -> (String, tokio::task::JoinHandle<()>) {
+        let app = axum::Router::new().route(
+            "/api/usage/turn/coturn",
+            post(move || async move { (status, Json(serde_json::json!({}))) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}"), task)
+    }
+
+    #[tokio::test]
+    async fn durable_delivery_advances_cursor_only_after_success() {
+        let db = Journal::open(":memory:").unwrap();
+        db.import(
+            vec![Record {
+                id: "relay:instance:allocation".into(),
+                revision: 1,
+                provider_usage: serde_json::json!({"scopeId":"scope"}),
+                ..Default::default()
+            }],
+            None,
+        )
+        .await
+        .unwrap();
+        let client = reqwest::Client::new();
+        let (url, task) = receiver(StatusCode::BAD_REQUEST).await;
+        assert!(deliver(&db, &client, &url, "test-token").await.is_err());
+        assert_eq!(db.cursor("delivered").await.unwrap(), 0);
+        task.abort();
+
+        let (url, task) = receiver(StatusCode::NO_CONTENT).await;
+        deliver(&db, &client, &url, "test-token").await.unwrap();
+        assert_eq!(db.cursor("delivered").await.unwrap(), 1);
+        task.abort();
+        deliver(&db, &client, &url, "test-token").await.unwrap();
+        assert_eq!(db.cursor("delivered").await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn ignores_nonallocation_and_nonfinal_channels_and_rejects_bad_payloads() {
+        let db = Journal::open(":memory:").unwrap();
+        for channel in [
+            "turn/realm/r/client/123:scope/allocation/a/total_traffic",
+            "turn/user/123/allocation/a/traffic",
+        ] {
+            assert!(
+                parse(&db, "p", "boot", channel, "rcvb=1,sentb=2")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let channel = "turn/user/123:scope/allocation/a/total_traffic";
+        assert!(
+            parse(&db, "p", "boot", channel, "rcvb=1,sentb missing")
+                .await
+                .is_err()
+        );
+        assert!(
+            parse(&db, "p", "boot", channel, "rcvb=no,sentb=2")
+                .await
+                .is_err()
+        );
+        let peer_first = parse(
+            &db,
+            "p",
+            "boot",
+            &format!("{channel}/peer"),
+            "rcvb=3,sentb=4",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!peer_first.complete);
+        assert_eq!(peer_first.peer_ingress_bytes, Some(3));
+        assert_eq!(peer_first.peer_egress_bytes, Some(4));
+    }
+
     #[tokio::test]
     async fn merges_both_final_sides_and_replays_without_double_counting() {
         let db = Journal::open(":memory:").unwrap();
