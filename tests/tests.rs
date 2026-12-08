@@ -1,23 +1,32 @@
+#[cfg(any(feature = "metrics", feature = "usage"))]
+use std::sync::Arc;
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::{Arc, Once},
+    sync::Once,
 };
 
+#[cfg(any(feature = "metrics", feature = "usage"))]
 use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
 };
 use tokio::net::TcpListener;
+#[cfg(any(feature = "metrics", feature = "usage"))]
 use tokio::sync::Notify;
 #[cfg(any(feature = "rsmpeg", feature = "metrics"))]
 use tokio_util::sync::CancellationToken;
+#[cfg(any(feature = "metrics", feature = "usage"))]
 use webrtc::media_stream::MediaStreamTrack;
+#[cfg(any(feature = "metrics", feature = "usage"))]
 use webrtc::media_stream::track_local::TrackLocal;
+#[cfg(any(feature = "metrics", feature = "usage"))]
 use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
+#[cfg(any(feature = "metrics", feature = "usage"))]
 use webrtc::peer_connection::{PeerConnection, RTCSessionDescription};
 
 mod common;
 use common::shutdown_signal;
 
+#[cfg(any(feature = "rsmpeg", feature = "metrics"))]
 const CONNECTION_WAIT_ATTEMPTS: usize = 300;
 const WEBRTC_ICE_UDP_ADDRS: &str = "127.0.0.1:0";
 
@@ -26,6 +35,7 @@ static TRACING_INIT: Once = Once::new();
 /// Metrics registration is process-global and panics on a second call;
 /// nextest isolates test processes, but plain `cargo test` shares one, so
 /// every test that needs the registry must go through this single `Once`.
+#[cfg(feature = "metrics")]
 static METRICS_REGISTER: Once = Once::new();
 
 fn init_liveion_test_environment() {
@@ -716,6 +726,7 @@ async fn test_liveion_stream_stats() {
 }
 
 /// Fetch the `"-"` stream snapshot from a test liveion server.
+#[cfg(feature = "metrics")]
 async fn fetch_stream(addr: &SocketAddr) -> Option<api::response::Stream> {
     reqwest::get(format!("http://{addr}{}", api::path::streams("")))
         .await
@@ -739,6 +750,7 @@ async fn fetch_metrics(addr: &SocketAddr) -> String {
 }
 
 /// Poll the stream snapshot until `pred` holds, returning that snapshot.
+#[cfg(feature = "metrics")]
 async fn poll_stream_until(
     addr: &SocketAddr,
     what: &str,
@@ -759,6 +771,7 @@ async fn poll_stream_until(
 }
 
 /// Poll the stream snapshot until the `"-"` stream is gone.
+#[cfg(feature = "metrics")]
 async fn poll_stream_gone(addr: &SocketAddr, what: &str) {
     for _ in 0..CONNECTION_WAIT_ATTEMPTS {
         if fetch_stream(addr).await.is_none() {
@@ -782,11 +795,13 @@ async fn poll_stream_gone(addr: &SocketAddr, what: &str) {
 /// DELETEs first, and aborting it only leaves the server-side peer to the
 /// disconnected watchdog, whose teardown does not complete (the local
 /// `close()` never surfaces a `Closed` state with this webrtc stack).
+#[cfg(any(feature = "metrics", feature = "usage"))]
 struct RawPublisher {
     peer: Arc<dyn PeerConnection>,
     pump: Option<tokio::task::JoinHandle<()>>,
 }
 
+#[cfg(any(feature = "metrics", feature = "usage"))]
 impl RawPublisher {
     /// Publish a single VP8 video track of synthetic RTP packets (the
     /// payload is never decoded, only forwarded and counted) to the `"-"`

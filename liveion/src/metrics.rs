@@ -143,6 +143,11 @@ mod noop {
         pub fn inc(&self) {}
         pub fn dec(&self) {}
         pub fn set(&self, _: f64) {}
+        /// Only tests read counters back; the lib itself never does.
+        #[allow(dead_code)]
+        pub fn get(&self) -> u64 {
+            0
+        }
         pub fn inc_by(&self, _: u64) {}
         pub fn with_label_values(&self, _: &[&str]) -> &Self {
             self

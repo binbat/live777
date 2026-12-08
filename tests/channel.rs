@@ -31,6 +31,7 @@ use common::shutdown_signal;
 /// Metrics registration is process-global and panics on a second call;
 /// nextest isolates test processes, but plain `cargo test` shares one, so
 /// every test that needs the registry must go through this single `Once`.
+#[cfg(feature = "metrics")]
 static METRICS_REGISTER: std::sync::Once = std::sync::Once::new();
 
 fn init_tracing() {
