@@ -1,6 +1,6 @@
 //! Durable per-peer usage. Sampling is outside the RTP forwarding hot path.
 use anyhow::{Result, ensure};
-use live777_usage::{Context, PathUsage, Record, now_ms, wal::Wal};
+use live777_usage::{PathUsage, Record, now_ms, wal::Wal};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -152,24 +152,6 @@ impl Tracker {
                 record,
             })),
         );
-    }
-    pub async fn bind(&self, id: &str, context: Context) -> Result<()> {
-        context.validate()?;
-        let tracked = self.peers.lock().unwrap().get(id).cloned();
-        if let Some(tracked) = tracked {
-            let mut t = tracked.lock().await;
-            t.record.context = context;
-            t.record.revision += 1;
-            self.journal.append(vec![t.record.clone()]).await?;
-        } else {
-            let key = format!("{}:{}:{}", self.node, self.boot, id);
-            if let Some(mut record) = self.journal.get(&key).await? {
-                record.context = context;
-                record.revision += 1;
-                self.journal.append(vec![record]).await?;
-            }
-        }
-        Ok(())
     }
     pub async fn finish(&self, id: &str, reason: &str) {
         if let Some(outcome) = self.sample(id, Some(reason)).await {
@@ -356,14 +338,6 @@ pub(crate) struct Query {
     /// so an acknowledged poll shrinks the journal instead of growing it.
     pub ack: Option<u64>,
 }
-pub(crate) fn context(headers: &http::HeaderMap) -> Result<Context> {
-    let c: Context = match headers.get(live777_usage::CONTEXT_HEADER) {
-        Some(v) => serde_json::from_str(v.to_str()?)?,
-        None => Context::default(),
-    };
-    c.validate()?;
-    Ok(c)
-}
 pub(crate) async fn index(
     axum::extract::State(s): axum::extract::State<crate::route::AppState>,
     axum::extract::Query(q): axum::extract::Query<Query>,
@@ -404,29 +378,6 @@ mod tests {
         );
         assert!(node_origin("not a URL").is_none());
         assert!(node_origin("/relative/path").is_none());
-    }
-
-    #[test]
-    fn usage_context_defaults_and_rejects_malformed_or_unsafe_metadata() {
-        assert_eq!(
-            context(&http::HeaderMap::new()).unwrap(),
-            Context::default()
-        );
-        let mut headers = http::HeaderMap::new();
-        headers.insert(
-            live777_usage::CONTEXT_HEADER,
-            r#"{"resourceId":"meeting-1","participantId":"speaker","purpose":"camera"}"#
-                .parse()
-                .unwrap(),
-        );
-        assert_eq!(context(&headers).unwrap().resource_id, "meeting-1");
-        headers.insert(live777_usage::CONTEXT_HEADER, "not-json".parse().unwrap());
-        assert!(context(&headers).is_err());
-        headers.insert(
-            live777_usage::CONTEXT_HEADER,
-            r#"{"resourceId":"bad value"}"#.parse().unwrap(),
-        );
-        assert!(context(&headers).is_err());
     }
 
     #[tokio::test]
@@ -472,19 +423,6 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        tracker.bind("missing", Context::default()).await.unwrap();
-        assert!(
-            tracker
-                .bind(
-                    "missing",
-                    Context {
-                        resource_id: "invalid value".into(),
-                        ..Default::default()
-                    }
-                )
-                .await
-                .is_err()
-        );
         tracker.shutdown().await;
         let recovered = db.page(0, None, 10).await.unwrap().records.remove(0);
         assert_eq!(recovered.status, "interrupted");

@@ -219,9 +219,7 @@ async fn whip(
                 Ok(mut res) => {
                     let location = session_location_of(&res, "WHIP");
                     record_session_location(&state, location, &stream, &server.alias, "WHIP").await;
-                    if !res.headers().contains_key("x-live777-usage-scope") {
-                        extra_ice(res.headers_mut(), state.config.extra_ice).await?;
-                    }
+                    extra_ice(res.headers_mut(), state.config.extra_ice).await?;
                     Ok(res)
                 }
                 Err(e) => Err(e),
@@ -269,9 +267,7 @@ async fn whep(
                 Ok(mut res) => {
                     let location = session_location_of(&res, "WHEP");
                     record_session_location(&state, location, &stream, &server.alias, "WHEP").await;
-                    if !res.headers().contains_key("x-live777-usage-scope") {
-                        extra_ice(res.headers_mut(), state.config.extra_ice).await?;
-                    }
+                    extra_ice(res.headers_mut(), state.config.extra_ice).await?;
                     Ok(res)
                 }
                 Err(e) => Err(e),
@@ -307,36 +303,6 @@ pub(crate) async fn request_proxy(
     mut req: Request,
     target: &Server,
 ) -> Result<Response> {
-    #[cfg(feature = "usage")]
-    let managed_turn = if req.method() == http::Method::POST
-        && (req.uri().path().starts_with("/whip/") || req.uri().path().starts_with("/whep/"))
-        && state.config.usage.default_turn.is_some()
-    {
-        let context: live777_usage::Context = req
-            .headers()
-            .get(live777_usage::CONTEXT_HEADER)
-            .and_then(|h| h.to_str().ok())
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or_default();
-        if context.resource_id.is_empty() {
-            None
-        } else {
-            Some(
-                crate::usage::credentials(
-                    &state,
-                    crate::usage::CredentialsRequest {
-                        context,
-                        provider_id: None,
-                        ttl: None,
-                    },
-                )
-                .await
-                .map_err(|_| AppError::RequestProxyError)?,
-            )
-        }
-    } else {
-        None
-    };
     Span::current().record("target_addr", target.url.clone());
     let path = req.uri().path();
     let path_query = req
@@ -365,38 +331,7 @@ pub(crate) async fn request_proxy(
         .execute(req)
         .await
         .map_err(|_| AppError::RequestProxyError)?;
-    #[cfg(feature = "usage")]
-    let mut res = http::Response::from(res);
-    #[cfg(not(feature = "usage"))]
     let res = http::Response::from(res);
-    #[cfg(feature = "usage")]
-    if res.status().is_success()
-        && let Some(turn) = managed_turn
-    {
-        res.headers_mut().insert(
-            "x-live777-usage-scope",
-            HeaderValue::from_str(&turn.scope_id)?,
-        );
-        let existing: Vec<_> = res
-            .headers()
-            .get_all(header::LINK)
-            .iter()
-            .filter(|v| {
-                !v.to_str()
-                    .unwrap_or_default()
-                    .contains("rel=\"ice-server\"")
-            })
-            .cloned()
-            .collect();
-        res.headers_mut().remove(header::LINK);
-        for value in existing {
-            res.headers_mut().append(header::LINK, value);
-        }
-        for value in iceserver::link_header(turn.ice_servers) {
-            res.headers_mut()
-                .append(header::LINK, HeaderValue::from_str(&value)?);
-        }
-    }
     Ok(res.into_response())
 }
 

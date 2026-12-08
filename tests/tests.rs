@@ -865,7 +865,6 @@ impl RawPublisher {
         let res = reqwest::Client::new()
             .post(format!("http://{addr}{}", api::path::whip("-")))
             .bearer_auth(token)
-            .header("x-live777-usage", r#"{"resourceId":"meeting-test","participantId":"speaker-test","purpose":"camera"}"#)
             .header("content-type", "application/sdp")
             .body(local.sdp)
             .send()
@@ -1344,8 +1343,14 @@ async fn session_usage_survives_close_and_is_operator_only() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     };
-    assert_eq!(first["context"]["resourceId"], "meeting-test");
-    assert_eq!(first["context"]["participantId"], "speaker-test");
+    // No client-supplied attribution header exists anymore: applications
+    // correlate records externally by session id instead.
+    assert!(
+        first["context"]["resourceId"]
+            .as_str()
+            .unwrap_or_default()
+            .is_empty()
+    );
     assert!(!first["paths"].as_array().unwrap().is_empty());
     publisher.pause_pump().await;
     let res = client
@@ -1414,7 +1419,7 @@ async fn liveman_collects_attributed_node_usage() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     loop {
         let report: serde_json::Value = client
-            .get(format!("http://{addr}/api/usage?resourceId=meeting-test"))
+            .get(format!("http://{addr}/api/usage"))
             .bearer_auth(token)
             .send()
             .await
@@ -1431,7 +1436,12 @@ async fn liveman_collects_attributed_node_usage() {
             })
         }) {
             assert_eq!(r["nodeId"], "cost-edge");
-            assert_eq!(r["context"]["participantId"], "speaker-test");
+            assert!(
+                r["context"]["participantId"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .is_empty()
+            );
             break;
         }
         assert!(

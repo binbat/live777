@@ -20,17 +20,6 @@ async fn whep(
     header: HeaderMap,
     body: String,
 ) -> crate::result::Result<Response<String>> {
-    // With metering enabled a malformed X-Live777-Usage header is a
-    // fail-closed 400; disabled, the header is ignored — the opt-in feature
-    // must not cost or alter the disabled signaling path.
-    #[cfg(feature = "usage")]
-    let usage_context = if state.stream_manager.usage.is_some() {
-        crate::usage::context(&header).map_err(|e| {
-            crate::error::AppError::bad_request(format!("invalid X-Live777-Usage header: {e}"))
-        })?
-    } else {
-        live777_usage::Context::default()
-    };
     let content_type = header
         .get(header::CONTENT_TYPE)
         .ok_or(anyhow::anyhow!("Content-Type is required"))?;
@@ -51,14 +40,6 @@ async fn whep(
             return Err(e);
         }
     };
-    #[cfg(feature = "usage")]
-    if let Some(usage) = &state.stream_manager.usage
-        && usage.bind(&session, usage_context).await.is_err()
-    {
-        tracing::error!(
-            "usage context checkpoint failed; signaling continues and collection will retry"
-        );
-    }
     debug!("answer: {}", answer.sdp);
     let mut builder = Response::builder()
         .status(StatusCode::CREATED)

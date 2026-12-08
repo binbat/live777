@@ -18,7 +18,6 @@ use std::{
 
 pub mod wal;
 
-pub const CONTEXT_HEADER: &str = "x-live777-usage";
 pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

@@ -35,14 +35,10 @@ file in the journal directory: replacing the directory creates a new identity
 and consumers replay from zero. The journal is append-only frames
 (`len/seq/JSON` per record) fsynced once per batch; a torn tail from an
 interrupted write is truncated at startup, and the cursor is the logical
-frame sequence, so deletion never renumbers anything.
-`X-Live777-Usage` on a WHIP/WHEP POST is a JSON object containing optional
-`resourceId`, `participantId`, `purpose`, and `operationId`. Values are opaque
-ASCII identifiers (128 bytes each); metadata grants no permissions. Application
-proxies must replace browser-supplied metadata with server-authorized values.
-When metering is enabled, a malformed header is a fail-closed `400`; when
-disabled, the header is ignored. The record retains session/stream/role,
-node/boot identities and close reason.
+frame sequence, so deletion never renumbers anything. Records carry
+session/stream/role, node/boot identities and the close reason — there is no
+client-supplied attribution header: applications correlate sessions to their
+own resources externally by session id.
 
 Measurements are cumulative:
 
@@ -118,10 +114,10 @@ this operator API internal.
 Cascade sessions have `feature=cascade`, separate node identities and
 credential-stripped source/destination origins when known. Attribute
 infrastructure transfer once by an explicit direction (typically sender
-outbound); node work may include both endpoints. Applications supply opaque
-resource metadata for participant and internal AI-audio subscribers separately.
-An automatic cascade may have no application resource ID; keep that traffic
-unallocated instead of guessing a meeting from a reusable stream name.
+outbound); node work may include both endpoints. Correlate participant and
+internal AI-audio subscribers externally by session id. An automatic cascade
+has no application resource ID; keep that traffic unallocated instead of
+guessing a meeting from a reusable stream name.
 
 ### TURN scopes
 
@@ -135,12 +131,11 @@ It returns `scopeId` and `iceServers`. Attribution is persisted before issuing
 credentials. TTL is bounded to 60–86400 seconds. Do not reuse scopes between
 meetings. Cloudflare gets `customIdentifier=scopeId`; Coturn gets an expiring
 `timestamp:scopeId` username. A scope may have several allocations.
-When `default_turn` is set, attributed WHIP/WHEP requests through liveman
-receive managed TURN credentials in their ICE Link headers automatically.
-The provider must be a configured `[[usage.turns]]` entry, and attributed
-signaling depends on the TURN provider being reachable.
 For clients requiring ICE servers before the offer, call the credential API
-first. Unattributed requests retain legacy ICE behavior.
+first. This is the only way scopes are issued — WHIP/WHEP signaling does not
+inject credentials automatically. The provider must be a configured
+`[[usage.turns]]` entry, and attribution depends on the TURN provider being
+reachable.
 
 Canonical TURN metrics (directions viewed **from the TURN server**):
 
