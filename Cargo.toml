@@ -196,7 +196,7 @@ default = ["metrics"]
 # Prometheus /metrics endpoint and its forwarding-path counters.
 metrics = ["liveion/metrics"]
 # Durable per-session usage metering, TURN cost collection and credential
-# issuance, and the operator /api/usage feeds (see docs/usage.md).
+# issuance, and the operator /api/usage feeds (see docs/guide/usage.md).
 usage = ["liveion/usage", "liveman/usage"]
 source = ["liveion/source"]
 cascade = ["liveion/cascade"]

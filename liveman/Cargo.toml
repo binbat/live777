@@ -65,7 +65,7 @@ webui = ["dep:rust-embed", "dep:mime_guess"]
 net4mqtt = ["dep:net4mqtt"]
 recorder = ["dep:storage", "dep:opendal"]
 # Durable node/TURN usage collection, managed TURN credential issuance and
-# the operator /api/usage feed (see docs/usage.md); inactive unless
+# the operator /api/usage feed (see docs/guide/usage.md); inactive unless
 # [usage].database is configured.
 usage = ["dep:live777-usage", "dep:redis", "dep:futures-util"]
 

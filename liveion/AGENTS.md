@@ -502,5 +502,5 @@ removal in `forward/internal.rs` cover WHIP/WHEP and cascade lifetimes.
 Checkpoint ticks persist all sampled records in one fsynced batch.
 `GET /api/usage` is an authenticated operator feed; never expose
 raw getStats (which contains addresses and ICE credentials). See
-`docs/usage.md` for counter boundaries, path/reset limitations, restart
+`docs/guide/usage.md` for counter boundaries, path/reset limitations, restart
 recovery, ack retention, and liveman TURN adapters.

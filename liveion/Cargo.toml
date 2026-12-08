@@ -87,7 +87,7 @@ default = ["metrics"]
 # disabling it compiles the metric handles out to zero-cost no-ops.
 metrics = ["dep:prometheus"]
 # Durable per-session usage metering and the operator /api/usage feed
-# (see docs/usage.md); inactive unless [usage].database is configured.
+# (see docs/guide/usage.md); inactive unless [usage].database is configured.
 usage = ["dep:live777-usage"]
 webui = ["dep:rust-embed", "dep:mime_guess"]
 cascade = ["dep:libwish"]

@@ -131,7 +131,7 @@ just build                                     # web + Rust release
 | Feature | Purpose |
 |---|---|
 | `metrics` | Prometheus `/metrics` endpoint + forwarding counters (default feature; disable with `--no-default-features` to compile counters out to no-ops) |
-| `usage` | durable per-session usage metering, TURN cost collection/credentials, operator `/api/usage` feeds; inactive unless `[usage].database` is set (see docs/usage.md) |
+| `usage` | durable per-session usage metering, TURN cost collection/credentials, operator `/api/usage` feeds; inactive unless `[usage].database` is set (see docs/guide/usage.md) |
 | `webui` | embed static WebUI assets |
 | `cascade` | cluster cascading via `libwish` |
 | `net4mqtt` | MQTT-based tunneling |
@@ -433,5 +433,5 @@ segment truncation) and the `sqlite-journal` SQLite backend used by liveman
 (rusqlite 0.32 matches the workspace's libsqlite3-sys 0.30).
 `liveman/src/usage.rs` collects node records and Cloudflare TURN analytics;
 `src/bin/coturn-usage.rs` durably forwards native Coturn final allocation
-events. See [docs/usage.md](docs/usage.md). No balances, retail pricing,
+events. See [docs/guide/usage.md](docs/guide/usage.md). No balances, retail pricing,
 invoice allocation or automatic center-side retention are implemented.
