@@ -350,13 +350,6 @@ impl Config {
                 net4mqtt.domain
             );
         }
-        // Managed TURN makes every attributed WHIP/WHEP POST depend on the
-        // usage meter being present, so a partial config must fail startup
-        // instead of failing signaling at runtime.
-        #[cfg(feature = "usage")]
-        if self.usage.default_turn.is_some() && self.usage.database.is_none() {
-            anyhow::bail!("usage.default_turn requires usage.database to be set");
-        }
         Ok(())
     }
 

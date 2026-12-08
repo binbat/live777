@@ -8,16 +8,18 @@ use axum::{
     routing::{get, post},
 };
 use http::StatusCode;
-use live777_usage::{Context, Journal, Page, Rate, Record, now_ms};
+use live777_usage::{Context, Page, Rate, Record, now_ms};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 pub mod coturn_collector;
+mod journal;
+
+use journal::Journal;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    pub database: Option<String>,
     pub rates_file: Option<String>,
     pub default_turn: Option<String>,
     pub turns: Vec<TurnProvider>,
@@ -25,7 +27,6 @@ pub struct Config {
 impl std::fmt::Debug for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Config")
-            .field("database", &self.database)
             .field("rates_file", &self.rates_file)
             .field("default_turn", &self.default_turn)
             .field("turns", &self.turns)
@@ -94,13 +95,6 @@ fn validate_turn_config(cfg: &Config) -> Result<()> {
         }
     }
     if let Some(id) = &cfg.default_turn {
-        // Managed TURN makes every attributed WHIP/WHEP POST depend on the
-        // meter; a partial config must fail startup instead of failing
-        // signaling at runtime.
-        ensure!(
-            cfg.database.is_some(),
-            "usage.default_turn requires usage.database"
-        );
         ensure!(
             cfg.turns.iter().any(|p| p.id() == id),
             "unknown default TURN provider"
@@ -114,16 +108,16 @@ pub(crate) struct Meter {
     rates: Arc<Vec<Rate>>,
 }
 impl Meter {
-    pub fn open(cfg: &Config) -> Result<Option<Self>> {
+    /// The usage journal lives in liveman's configured database (the same
+    /// Sea-ORM connection the rest of the service uses), so the meter is
+    /// always available when the feature is compiled in.
+    pub async fn open(cfg: &Config, db: sea_orm::DatabaseConnection) -> Result<Self> {
         validate_turn_config(cfg)?;
-        let Some(path) = &cfg.database else {
-            return Ok(None);
-        };
         let rates = live777_usage::load_rates(cfg.rates_file.as_deref())?;
-        Ok(Some(Self {
-            journal: Journal::open(path)?,
+        Ok(Self {
+            journal: Journal::open(db).await?,
             rates: Arc::new(rates),
-        }))
+        })
     }
     async fn price(&self, record: &mut Record) -> Result<()> {
         if let Some(old) = self.journal.get(&record.id).await? {
@@ -162,7 +156,7 @@ pub(crate) async fn credentials(state: &AppState, r: CredentialsRequest) -> Resu
         !r.context.resource_id.is_empty(),
         "resourceId is required for TURN attribution"
     );
-    let meter = state.usage.as_ref().context("usage disabled")?;
+    let meter = &state.usage;
     let id = r
         .provider_id
         .as_ref()
@@ -269,9 +263,7 @@ async fn index(State(s): State<AppState>, Query(q): Query<UsageQuery>) -> Respon
     if !operator(&s) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let Some(m) = &s.usage else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
+    let m = &s.usage;
     match m
         .journal
         .page(q.cursor, q.resource_id, q.limit.unwrap_or(256))
@@ -333,7 +325,7 @@ async fn ingest_coturn(State(s): State<AppState>, Json(r): Json<CoturnSnapshot>)
     }
 }
 async fn import_coturn(s: &AppState, r: CoturnSnapshot) -> Result<()> {
-    let m = s.usage.as_ref().context("usage disabled")?;
+    let m = &s.usage;
     ensure!(
         s.config
             .usage
@@ -454,9 +446,6 @@ fn cloudflare_totals(groups: &[Value]) -> Result<(u64, u64)> {
     Ok((ingress, egress))
 }
 pub(crate) fn spawn(s: AppState) {
-    if s.usage.is_none() {
-        return;
-    }
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -465,8 +454,6 @@ pub(crate) fn spawn(s: AppState) {
             let nodes = collect_nodes(&s).await;
             let _ = s
                 .usage
-                .as_ref()
-                .unwrap()
                 .journal
                 .set_state(
                     "health:nodes",
@@ -479,8 +466,6 @@ pub(crate) fn spawn(s: AppState) {
             let turn = collect_cloudflare(&s).await;
             let _ = s
                 .usage
-                .as_ref()
-                .unwrap()
                 .journal
                 .set_state(
                     "health:turn",
@@ -494,7 +479,7 @@ pub(crate) fn spawn(s: AppState) {
     });
 }
 async fn collect_nodes(s: &AppState) -> Result<()> {
-    let m = s.usage.as_ref().unwrap();
+    let m = &s.usage;
     let mut failed = false;
     for (alias, node) in s.storage.get_map_nodes() {
         let result = async {
@@ -573,7 +558,7 @@ async fn collect_nodes(s: &AppState) -> Result<()> {
     Ok(())
 }
 async fn collect_cloudflare(s: &AppState) -> Result<()> {
-    let m = s.usage.as_ref().unwrap();
+    let m = &s.usage;
     let scopes = m.journal.states("turn-scope:").await?;
     for (_, value) in scopes {
         let scope: Scope = serde_json::from_str(&value)?;
@@ -691,11 +676,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn meter_configuration_accepts_disabled_and_valid_provider_setups() {
-        assert!(Meter::open(&Config::default()).unwrap().is_none());
+    #[tokio::test]
+    async fn meter_configuration_accepts_valid_provider_setups() {
+        let conn = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
         let cfg = Config {
-            database: Some(":memory:".into()),
             turns: vec![TurnProvider::Coturn {
                 id: "relay".into(),
                 urls: vec!["turn:relay.test:3478".into()],
@@ -704,29 +688,24 @@ mod tests {
             default_turn: Some("relay".into()),
             ..Default::default()
         };
-        assert!(Meter::open(&cfg).unwrap().is_some());
+        assert!(Meter::open(&cfg, conn.clone()).await.is_ok());
         let mut unknown_default = cfg.clone();
         unknown_default.default_turn = Some("missing".into());
-        assert!(Meter::open(&unknown_default).is_err());
-        // Managed TURN without a journal would fail attributed signaling at
-        // runtime, so the partial config is rejected up front.
-        let mut no_database = cfg.clone();
-        no_database.database = None;
-        assert!(Meter::open(&no_database).is_err());
+        assert!(Meter::open(&unknown_default, conn.clone()).await.is_err());
         let mut empty_id = cfg.clone();
         empty_id.turns[0] = TurnProvider::Coturn {
             id: String::new(),
             urls: vec!["turn:relay.test:3478".into()],
             secret: "test-secret".into(),
         };
-        assert!(Meter::open(&empty_id).is_err());
+        assert!(Meter::open(&empty_id, conn.clone()).await.is_err());
         let mut no_urls = cfg;
         no_urls.turns[0] = TurnProvider::Coturn {
             id: "relay".into(),
             urls: vec![],
             secret: "test-secret".into(),
         };
-        assert!(Meter::open(&no_urls).is_err());
+        assert!(Meter::open(&no_urls, conn).await.is_err());
     }
 
     #[test]

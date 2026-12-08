@@ -275,7 +275,9 @@ where
     }
 
     #[cfg(feature = "usage")]
-    let usage = usage::Meter::open(&cfg.usage).expect("invalid usage configuration");
+    let usage = usage::Meter::open(&cfg.usage, database_service.get_connection().clone())
+        .await
+        .expect("invalid usage configuration");
     let app_state = AppState {
         #[cfg(feature = "usage")]
         usage,
@@ -381,7 +383,7 @@ async fn static_handler(_: Uri) -> impl IntoResponse {
 #[derive(Clone)]
 struct AppState {
     #[cfg(feature = "usage")]
-    usage: Option<usage::Meter>,
+    usage: usage::Meter,
     config: Config,
     client: reqwest::Client,
     storage: Storage,

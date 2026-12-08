@@ -13,7 +13,7 @@
 //! than letting the disk fill.
 use anyhow::{Context as _, Result, ensure};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -29,6 +29,7 @@ const SEGMENT_CAP: u64 = 8 * 1024 * 1024;
 /// must never fill).
 const MAX_SEGMENTS: usize = 64;
 const GENERATION_FILE: &str = "generation";
+const STATE_FILE: &str = "state.json";
 
 struct Segment {
     path: PathBuf,
@@ -276,6 +277,49 @@ impl Wal {
             Ok(deleted)
         })
         .await
+    }
+    /// Persist a small key/value map (e.g. the companion's delivered cursor)
+    /// as an atomically replaced state file next to the segments.
+    pub async fn set_state(&self, key: &str, value: &str) -> Result<()> {
+        let key = key.to_string();
+        let value = value.to_string();
+        self.run(move |inner| {
+            let mut map = load_state(&inner.dir)?;
+            map.insert(key, value);
+            let tmp = inner.dir.join(format!("{STATE_FILE}.tmp"));
+            std::fs::write(&tmp, serde_json::to_string(&map)?)?;
+            File::open(&tmp)?.sync_data()?;
+            std::fs::rename(&tmp, inner.dir.join(STATE_FILE))?;
+            Ok(())
+        })
+        .await
+    }
+    pub async fn states(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        let prefix = prefix.to_string();
+        self.run(move |inner| {
+            Ok(load_state(&inner.dir)?
+                .into_iter()
+                .filter(|(k, _)| k.starts_with(&prefix))
+                .collect())
+        })
+        .await
+    }
+    pub async fn cursor(&self, source: &str) -> Result<u64> {
+        Ok(self
+            .states(source)
+            .await?
+            .into_iter()
+            .find(|(k, _)| k == source)
+            .and_then(|(_, v)| v.parse().ok())
+            .unwrap_or(0))
+    }
+}
+
+fn load_state(dir: &Path) -> Result<BTreeMap<String, String>> {
+    match std::fs::read_to_string(dir.join(STATE_FILE)) {
+        Ok(s) => Ok(serde_json::from_str(&s)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(e.into()),
     }
 }
 

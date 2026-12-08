@@ -7,9 +7,10 @@ No statistics endpoint exposes SDP, candidate addresses or TURN credentials.
 Usage endpoints bypass HTTP body trace logging, including credential issuance.
 
 Everything on this page is compiled only with the `usage` feature (`--features
-usage`); it is off by default and active only where `[usage].database` is set.
-Without the feature, WHIP/WHEP signaling is byte-identical to a build before
-metering existed.
+usage`); it is off by default. On liveman it is always active (the journal
+lives in liveman's configured `database.url`); on liveion it activates only
+where `[usage].database` is set. Without the feature, WHIP/WHEP signaling is
+byte-identical to a build before metering existed.
 
 ## Liveion
 
@@ -73,7 +74,6 @@ this is not a lossless packet-by-packet path event log.
 
 ```toml
 [usage]
-database = "/data/liveman-usage.sqlite"
 rates_file = "/etc/live777/network-rates.json"
 # default_turn = "relay-eu"
 
@@ -107,10 +107,11 @@ are replayed from zero — and never ack old-generation data away.
 
 `GET /api/usage` has the same wire format. Updates replace the same record by
 ID/revision. Never add successive snapshots or sum node and liveman views.
-The center SQLite journal retains the latest cumulative version of every
-record; it has no automatic retention deletion. Back up the database and
-manage storage explicitly. Consumers may replay from zero. Keep this operator
-API internal.
+The center database — liveman's configured `database.url` via Sea-ORM, the
+same connection as the rest of the service — retains the latest cumulative
+version of every record; it has no automatic retention deletion. Back up the
+database and manage storage explicitly. Consumers may replay from zero. Keep
+this operator API internal.
 
 Cascade sessions have `feature=cascade`, separate node identities and
 credential-stripped source/destination origins when known. Charge or allocate
@@ -134,9 +135,8 @@ meetings. Cloudflare gets `customIdentifier=scopeId`; Coturn gets an expiring
 `timestamp:scopeId` username. A scope may have several allocations.
 When `default_turn` is set, attributed WHIP/WHEP requests through liveman
 receive managed TURN credentials in their ICE Link headers automatically.
-`default_turn` requires `[usage].database`; liveman refuses to start with a
-partial config, and attributed signaling depends on the TURN provider being
-reachable (unattributed requests retain legacy ICE behavior).
+The provider must be a configured `[[usage.turns]]` entry, and attributed
+signaling depends on the TURN provider being reachable.
 For clients requiring ICE servers before the offer, call the credential API
 first. Unattributed requests retain legacy ICE behavior.
 
@@ -173,7 +173,7 @@ coturn-usage \
   --redis-url redis://127.0.0.1/ \
   --instance-id turn-process-unique-id \
   --provider-id relay-eu \
-  --database /data/coturn-outbox.sqlite \
+  --database /data/coturn-outbox.wal \
   --liveman-url http://liveman:8888 \
   --liveman-token "$OPERATOR_TOKEN"
 ```

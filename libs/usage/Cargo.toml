@@ -11,12 +11,6 @@ serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt", "sync"] }
 tracing = { workspace = true }
 uuid = { workspace = true }
-rusqlite = { version = "0.32.1", features = ["bundled"], optional = true }
-
-[features]
-# The thick center-side SQLite journal (liveman). Edge nodes only need the
-# thin append-only [`wal`] backend, which has no database dependency.
-sqlite-journal = ["dep:rusqlite"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

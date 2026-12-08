@@ -1,12 +1,14 @@
 //! Provider-neutral, replayable resource measurements and standard usage costs.
 //! No wallets, retail markups, currency conversion or invoice allocation.
 //!
-//! Two storage backends share these types:
+//! Storage backends sharing these types:
 //! - [`wal`]: the thin edge journal — append-only segments, one fsync per
-//!   batch, self-cleaning via consumer acks. Used by liveion nodes.
-//! - [`Journal`] (`sqlite-journal` feature): the thick center database —
-//!   upsert/idempotent imports, indexed paging, cursor+data atomic commits.
-//!   Used by liveman.
+//!   batch, self-cleaning via consumer acks. Used by liveion nodes and the
+//!   coturn-usage companion outbox.
+//! - `liveman::usage::journal`: the thick center journal on liveman's
+//!   configured database via Sea-ORM — upsert/idempotent imports, indexed
+//!   paging, cursor+data atomic commits. The process has exactly one
+//!   database stack.
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -14,11 +16,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-#[cfg(feature = "sqlite-journal")]
-mod journal;
 pub mod wal;
-#[cfg(feature = "sqlite-journal")]
-pub use journal::Journal;
 
 pub fn load_rates(path: Option<&str>) -> Result<Vec<Rate>> {
     let Some(path) = path else {

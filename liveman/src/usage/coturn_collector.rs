@@ -4,7 +4,7 @@
 use super::CoturnSnapshot;
 use anyhow::{Context as _, Result, ensure};
 use futures_util::StreamExt;
-use live777_usage::{Journal, Record, now_ms};
+use live777_usage::{Record, now_ms, wal::Wal};
 
 /// Companion configuration (the `coturn-usage` binary takes CLI flags).
 #[derive(Clone, Debug)]
@@ -16,7 +16,7 @@ pub struct Config {
     pub instance_id: String,
     /// Configured Coturn provider id on liveman (`[[usage.turns]]`).
     pub provider_id: String,
-    /// Local durable outbox (SQLite journal file).
+    /// Local durable outbox (append-only WAL directory).
     pub database: String,
     /// liveman base URL.
     pub liveman_url: String,
@@ -37,7 +37,7 @@ pub async fn run(cfg: Config) -> Result<()> {
     let provider = required("provider_id", &cfg.provider_id)?;
     let upstream = required("liveman_url", &cfg.liveman_url)?;
     let token = required("liveman_token", &cfg.liveman_token)?;
-    let db = Journal::open(required("database", &cfg.database)?)?;
+    let db = Wal::open(required("database", &cfg.database)?)?;
     let sender_db = db.clone();
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
@@ -74,7 +74,7 @@ pub async fn run(cfg: Config) -> Result<()> {
                         provider_usage: serde_json::to_value(&snapshot)?,
                         ..Default::default()
                     };
-                    db.import(vec![record], None).await?;
+                    db.append(vec![record]).await?;
                 }
             }
             Ok::<_, anyhow::Error>(())
@@ -86,7 +86,7 @@ pub async fn run(cfg: Config) -> Result<()> {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     }
 }
-async fn deliver(db: &Journal, client: &reqwest::Client, url: &str, token: &str) -> Result<()> {
+async fn deliver(db: &Wal, client: &reqwest::Client, url: &str, token: &str) -> Result<()> {
     let page = db.page(db.cursor("delivered").await?, None, 256).await?;
     for record in &page.records {
         let response = client
@@ -100,11 +100,10 @@ async fn deliver(db: &Journal, client: &reqwest::Client, url: &str, token: &str)
             .await?;
         ensure!(response.status().is_success(), "collector upload rejected");
     }
-    db.import(Vec::new(), Some(("delivered".into(), page.cursor)))
-        .await
+    db.set_state("delivered", &page.cursor.to_string()).await
 }
 async fn parse(
-    db: &Journal,
+    db: &Wal,
     provider: &str,
     instance: &str,
     channel: &str,
@@ -190,16 +189,14 @@ mod tests {
 
     #[tokio::test]
     async fn durable_delivery_advances_cursor_only_after_success() {
-        let db = Journal::open(":memory:").unwrap();
-        db.import(
-            vec![Record {
-                id: "relay:instance:allocation".into(),
-                revision: 1,
-                provider_usage: serde_json::json!({"scopeId":"scope"}),
-                ..Default::default()
-            }],
-            None,
-        )
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Wal::open(tmp.path()).unwrap();
+        db.append(vec![Record {
+            id: "relay:instance:allocation".into(),
+            revision: 1,
+            provider_usage: serde_json::json!({"scopeId":"scope"}),
+            ..Default::default()
+        }])
         .await
         .unwrap();
         let client = reqwest::Client::new();
@@ -218,7 +215,8 @@ mod tests {
 
     #[tokio::test]
     async fn ignores_nonallocation_and_nonfinal_channels_and_rejects_bad_payloads() {
-        let db = Journal::open(":memory:").unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Wal::open(tmp.path()).unwrap();
         for channel in [
             "turn/realm/r/client/123:scope/allocation/a/total_traffic",
             "turn/user/123/allocation/a/traffic",
@@ -258,7 +256,8 @@ mod tests {
 
     #[tokio::test]
     async fn merges_both_final_sides_and_replays_without_double_counting() {
-        let db = Journal::open(":memory:").unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Wal::open(tmp.path()).unwrap();
         let a = parse(
             &db,
             "p",
@@ -271,15 +270,12 @@ mod tests {
         .unwrap();
         assert!(!a.complete);
         assert_eq!(a.client_egress_bytes, Some(84));
-        db.import(
-            vec![Record {
-                id: "p:boot:0001".into(),
-                revision: a.revision,
-                provider_usage: serde_json::to_value(a).unwrap(),
-                ..Default::default()
-            }],
-            None,
-        )
+        db.append(vec![Record {
+            id: "p:boot:0001".into(),
+            revision: a.revision,
+            provider_usage: serde_json::to_value(a).unwrap(),
+            ..Default::default()
+        }])
         .await
         .unwrap();
         let b = parse(

@@ -1401,7 +1401,6 @@ async fn liveman_collects_attributed_node_usage_and_preserves_standard_rates() {
     let mut cfg = liveman::config::Config::default();
     cfg.database.url = "sqlite::memory:".into();
     cfg.auth.tokens = vec![token.into()];
-    cfg.usage.database = Some(tmp.path().join("manager.sqlite").display().to_string());
     cfg.usage.rates_file = Some(rate_file.display().to_string());
     cfg.nodes = vec![liveman::config::Node {
         alias: "edge".into(),
@@ -1451,12 +1450,10 @@ async fn liveman_collects_attributed_node_usage_and_preserves_standard_rates() {
 #[cfg(feature = "usage")]
 #[tokio::test]
 async fn liveman_coturn_credentials_are_scoped_and_allocation_usage_is_imported() {
-    let tmp = tempfile::tempdir().unwrap();
     let token = "turn-meter-test-token";
     let mut cfg = liveman::config::Config::default();
     cfg.database.url = "sqlite::memory:".into();
     cfg.auth.tokens = vec![token.into()];
-    cfg.usage.database = Some(tmp.path().join("turn.sqlite").display().to_string());
     cfg.usage.default_turn = Some("relay".into());
     cfg.usage.turns = vec![liveman::usage::TurnProvider::Coturn {
         id: "relay".into(),

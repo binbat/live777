@@ -15,7 +15,7 @@ struct Args {
     /// Configured Coturn provider id on liveman ([[usage.turns]])
     #[arg(long)]
     provider_id: String,
-    /// Local durable outbox (SQLite journal file)
+    /// Local durable outbox (append-only WAL directory)
     #[arg(long)]
     database: String,
     /// liveman base URL
