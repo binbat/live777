@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 pub mod coturn_collector;
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub database: Option<String>,
@@ -22,22 +22,59 @@ pub struct Config {
     pub default_turn: Option<String>,
     pub turns: Vec<TurnProvider>,
 }
-/// Only environment variable NAMES are stored in configuration, never keys.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("database", &self.database)
+            .field("rates_file", &self.rates_file)
+            .field("default_turn", &self.default_turn)
+            .field("turns", &self.turns)
+            .finish()
+    }
+}
+/// Provider secrets live in the operator-managed config file, like the
+/// `auth.tokens` precedent; they are redacted from Debug output so config
+/// dumps and startup logs never print them.
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TurnProvider {
     Coturn {
         id: String,
         urls: Vec<String>,
-        secret_env: String,
+        secret: String,
     },
     Cloudflare {
         id: String,
         account_id: String,
         key_id: String,
-        key_token_env: String,
-        analytics_token_env: String,
+        key_token: String,
+        analytics_token: String,
     },
+}
+impl std::fmt::Debug for TurnProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Coturn { id, urls, .. } => f
+                .debug_struct("Coturn")
+                .field("id", id)
+                .field("urls", urls)
+                .field("secret", &"[redacted]")
+                .finish(),
+            Self::Cloudflare {
+                id,
+                account_id,
+                key_id,
+                ..
+            } => f
+                .debug_struct("Cloudflare")
+                .field("id", id)
+                .field("account_id", account_id)
+                .field("key_id", key_id)
+                .field("key_token", &"[redacted]")
+                .field("analytics_token", &"[redacted]")
+                .finish(),
+        }
+    }
 }
 impl TurnProvider {
     fn id(&self) -> &str {
@@ -119,12 +156,6 @@ pub(crate) struct Credentials {
     pub scope_id: String,
     pub ice_servers: Vec<iceserver::IceServer>,
 }
-fn secret(key: &str) -> Result<String> {
-    std::env::var(key)
-        .ok()
-        .filter(|s| !s.is_empty())
-        .context("TURN credential environment is not configured")
-}
 pub(crate) async fn credentials(state: &AppState, r: CredentialsRequest) -> Result<Credentials> {
     r.context.validate()?;
     ensure!(
@@ -161,11 +192,9 @@ pub(crate) async fn credentials(state: &AppState, r: CredentialsRequest) -> Resu
         )
         .await?;
     let servers = match provider {
-        TurnProvider::Coturn {
-            urls, secret_env, ..
-        } => {
+        TurnProvider::Coturn { urls, secret, .. } => {
             let (username, password) = iceserver::coturn::generate_credentials(
-                secret(secret_env)?,
+                secret.clone(),
                 (scope.expires_at_ms / 1000) as u64,
                 Some(&scope.id),
             );
@@ -176,12 +205,10 @@ pub(crate) async fn credentials(state: &AppState, r: CredentialsRequest) -> Resu
             )]
         }
         TurnProvider::Cloudflare {
-            key_id,
-            key_token_env,
-            ..
+            key_id, key_token, ..
         } => {
             let response=state.client.post(format!("https://rtc.live.cloudflare.com/v1/turn/keys/{key_id}/credentials/generate-ice-servers"))
-                .bearer_auth(secret(key_token_env)?).json(&json!({"ttl":ttl,"customIdentifier":scope.id})).send().await?;
+                .bearer_auth(key_token).json(&json!({"ttl":ttl,"customIdentifier":scope.id})).send().await?;
             ensure!(
                 response.status().is_success(),
                 "TURN credential provider failed"
@@ -553,7 +580,7 @@ async fn collect_cloudflare(s: &AppState) -> Result<()> {
         let Some(TurnProvider::Cloudflare {
             account_id,
             key_id,
-            analytics_token_env,
+            analytics_token,
             ..
         }) = s
             .config
@@ -570,7 +597,7 @@ async fn collect_cloudflare(s: &AppState) -> Result<()> {
         let to = chrono::DateTime::from_timestamp_millis(now_ms())
             .context("invalid time")?
             .to_rfc3339();
-        let response=s.client.post("https://api.cloudflare.com/client/v4/graphql").bearer_auth(secret(analytics_token_env)?).json(&json!({"query":"query($account:String!,$from:Time!,$to:Time!,$key:String!,$scope:String!){viewer{accounts(filter:{accountTag:$account}){callsTurnUsageAdaptiveGroups(limit:10000,filter:{datetime_geq:$from,datetime_leq:$to,keyId:$key,customIdentifier:$scope}){dimensions{customIdentifier}sum{egressBytes ingressBytes}}}}}","variables":{"account":account_id,"from":from,"to":to,"key":key_id,"scope":scope.id}})).send().await?;
+        let response=s.client.post("https://api.cloudflare.com/client/v4/graphql").bearer_auth(analytics_token).json(&json!({"query":"query($account:String!,$from:Time!,$to:Time!,$key:String!,$scope:String!){viewer{accounts(filter:{accountTag:$account}){callsTurnUsageAdaptiveGroups(limit:10000,filter:{datetime_geq:$from,datetime_leq:$to,keyId:$key,customIdentifier:$scope}){dimensions{customIdentifier}sum{egressBytes ingressBytes}}}}}","variables":{"account":account_id,"from":from,"to":to,"key":key_id,"scope":scope.id}})).send().await?;
         ensure!(response.status().is_success(), "TURN analytics unavailable");
         let body: Value = response.json().await?;
         ensure!(
@@ -667,7 +694,7 @@ mod tests {
             turns: vec![TurnProvider::Coturn {
                 id: "relay".into(),
                 urls: vec!["turn:relay.test:3478".into()],
-                secret_env: "TURN_SECRET".into(),
+                secret: "test-secret".into(),
             }],
             default_turn: Some("relay".into()),
             ..Default::default()
@@ -685,14 +712,14 @@ mod tests {
         empty_id.turns[0] = TurnProvider::Coturn {
             id: String::new(),
             urls: vec!["turn:relay.test:3478".into()],
-            secret_env: "TURN_SECRET".into(),
+            secret: "test-secret".into(),
         };
         assert!(Meter::open(&empty_id).is_err());
         let mut no_urls = cfg;
         no_urls.turns[0] = TurnProvider::Coturn {
             id: "relay".into(),
             urls: vec![],
-            secret_env: "TURN_SECRET".into(),
+            secret: "test-secret".into(),
         };
         assert!(Meter::open(&no_urls).is_err());
     }
@@ -719,6 +746,36 @@ mod tests {
         bad.observed_at_ms = 9;
         assert!(coturn_record(scope("relay"), &bad).is_err());
         assert!(coturn_record(scope("other"), &snapshot()).is_err());
+    }
+
+    #[test]
+    fn turn_provider_debug_redacts_config_secrets() {
+        let cfg = Config {
+            turns: vec![
+                TurnProvider::Coturn {
+                    id: "relay".into(),
+                    urls: vec!["turn:relay.test:3478".into()],
+                    secret: "coturn-shared-secret".into(),
+                },
+                TurnProvider::Cloudflare {
+                    id: "cloud".into(),
+                    account_id: "acc".into(),
+                    key_id: "key".into(),
+                    key_token: "cloudflare-key-token".into(),
+                    analytics_token: "cloudflare-analytics-token".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        let dump = format!("{cfg:?}");
+        assert!(dump.contains("[redacted]"));
+        for leaked in [
+            "coturn-shared-secret",
+            "cloudflare-key-token",
+            "cloudflare-analytics-token",
+        ] {
+            assert!(!dump.contains(leaked));
+        }
     }
 
     #[test]

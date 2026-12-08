@@ -1453,7 +1453,6 @@ async fn liveman_collects_attributed_node_usage_and_preserves_standard_rates() {
 async fn liveman_coturn_credentials_are_scoped_and_allocation_usage_is_imported() {
     let tmp = tempfile::tempdir().unwrap();
     let token = "turn-meter-test-token";
-    unsafe { std::env::set_var("LIVE777_TEST_COTURN_SECRET", "shared-turn-secret") };
     let mut cfg = liveman::config::Config::default();
     cfg.database.url = "sqlite::memory:".into();
     cfg.auth.tokens = vec![token.into()];
@@ -1462,7 +1461,7 @@ async fn liveman_coturn_credentials_are_scoped_and_allocation_usage_is_imported(
     cfg.usage.turns = vec![liveman::usage::TurnProvider::Coturn {
         id: "relay".into(),
         urls: vec!["turn:relay.example.test:3478?transport=udp".into()],
-        secret_env: "LIVE777_TEST_COTURN_SECRET".into(),
+        secret: "shared-turn-secret".into(),
     }];
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

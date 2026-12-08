@@ -79,7 +79,7 @@ rates_file = "/etc/live777/network-rates.json"
 kind = "coturn"
 id = "relay-eu"
 urls = ["turn:relay.example.com:3478?transport=udp"]
-secret_env = "COTURN_SHARED_SECRET"
+secret = "shared-turn-secret"
 
 # Alternative:
 # [[usage.turns]]
@@ -87,9 +87,13 @@ secret_env = "COTURN_SHARED_SECRET"
 # id = "relay-cloud"
 # account_id = "account-id"
 # key_id = "turn-key-id"
-# key_token_env = "CLOUDFLARE_TURN_KEY_TOKEN"
-# analytics_token_env = "CLOUDFLARE_ANALYTICS_TOKEN"
+# key_token = "turn-key-token"
+# analytics_token = "analytics-token"
 ```
+
+Provider secrets live in the operator-managed config file (the same as
+`auth.tokens`); they are redacted from Debug output, so config dumps and
+startup logs never print them.
 
 Configure `[usage]` on every node. Liveman polls all known nodes, including
 dynamically discovered ones, every five seconds. Data and source cursor/identity
@@ -163,11 +167,13 @@ lookback or replay deliberately if provider reporting is delayed further.
 Enable Coturn `redis-statsdb`, then run the `coturn-usage` binary:
 
 ```sh
-COTURN_USAGE_REDIS_URL=redis://127.0.0.1/ \
-COTURN_USAGE_INSTANCE_ID=turn-process-unique-id \
-COTURN_USAGE_PROVIDER_ID=relay-eu \
-COTURN_USAGE_DATABASE=/data/coturn-outbox.sqlite \
-LIVEMAN_URL=http://liveman:8888 LIVEMAN_TOKEN="$OPERATOR_TOKEN" coturn-usage
+coturn-usage \
+  --redis-url redis://127.0.0.1/ \
+  --instance-id turn-process-unique-id \
+  --provider-id relay-eu \
+  --database /data/coturn-outbox.sqlite \
+  --liveman-url http://liveman:8888 \
+  --liveman-token "$OPERATOR_TOKEN"
 ```
 
 Use a stable ID for each **Coturn process lifetime**; keep it across companion

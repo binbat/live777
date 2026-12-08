@@ -6,21 +6,38 @@ use anyhow::{Context as _, Result, ensure};
 use futures_util::StreamExt;
 use live777_usage::{Journal, Record, now_ms};
 
-fn required(name: &str) -> Result<String> {
-    std::env::var(name)
-        .ok()
-        .filter(|s| !s.is_empty())
-        .with_context(|| format!("{name} is required"))
+/// Companion configuration (the `coturn-usage` binary takes CLI flags).
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// Redis endpoint of Coturn's redis-statsdb.
+    pub redis_url: String,
+    /// Stable identity of the Coturn process lifetime: keep it across
+    /// companion restarts, change it when Coturn restarts.
+    pub instance_id: String,
+    /// Configured Coturn provider id on liveman (`[[usage.turns]]`).
+    pub provider_id: String,
+    /// Local durable outbox (SQLite journal file).
+    pub database: String,
+    /// liveman base URL.
+    pub liveman_url: String,
+    /// Operator token sent as Bearer.
+    pub liveman_token: String,
 }
+
+fn required(name: &str, value: &str) -> Result<String> {
+    ensure!(!value.is_empty(), "{name} is required");
+    Ok(value.to_string())
+}
+
 /// A standalone companion process. Instance identity must change with Coturn,
 /// but survive collector restarts; use a Pod UID plus Coturn restart generation.
-pub async fn run() -> Result<()> {
-    let redis_url = required("COTURN_USAGE_REDIS_URL")?;
-    let instance = required("COTURN_USAGE_INSTANCE_ID")?;
-    let provider = required("COTURN_USAGE_PROVIDER_ID")?;
-    let upstream = required("LIVEMAN_URL")?;
-    let token = required("LIVEMAN_TOKEN")?;
-    let db = Journal::open(required("COTURN_USAGE_DATABASE")?)?;
+pub async fn run(cfg: Config) -> Result<()> {
+    let redis_url = required("redis_url", &cfg.redis_url)?;
+    let instance = required("instance_id", &cfg.instance_id)?;
+    let provider = required("provider_id", &cfg.provider_id)?;
+    let upstream = required("liveman_url", &cfg.liveman_url)?;
+    let token = required("liveman_token", &cfg.liveman_token)?;
+    let db = Journal::open(required("database", &cfg.database)?)?;
     let sender_db = db.clone();
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
