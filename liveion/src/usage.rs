@@ -292,7 +292,6 @@ impl Tracker {
             t.record.ended_at_ms = Some(t.record.observed_at_ms);
             t.record.status = reason.unwrap_or("peer_lost").into();
         }
-        t.record.price();
         Some(Sample {
             id: id.into(),
             record: t.record.clone(),

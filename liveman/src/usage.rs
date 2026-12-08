@@ -1,4 +1,4 @@
-//! Unified node and TURN usage, standard cost calculation, and durable replay.
+//! Unified node and TURN usage metering and durable replay.
 use crate::AppState;
 use anyhow::{Context as _, Result, ensure};
 use axum::{
@@ -8,10 +8,10 @@ use axum::{
     routing::{get, post},
 };
 use http::StatusCode;
-use live777_usage::{Context, Page, Rate, Record, now_ms};
+use live777_usage::{Context, Page, Record, now_ms};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, time::Duration};
 pub mod coturn_collector;
 mod journal;
 
@@ -20,14 +20,12 @@ use journal::Journal;
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    pub rates_file: Option<String>,
     pub default_turn: Option<String>,
     pub turns: Vec<TurnProvider>,
 }
 impl std::fmt::Debug for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Config")
-            .field("rates_file", &self.rates_file)
             .field("default_turn", &self.default_turn)
             .field("turns", &self.turns)
             .finish()
@@ -105,7 +103,6 @@ fn validate_turn_config(cfg: &Config) -> Result<()> {
 #[derive(Clone)]
 pub(crate) struct Meter {
     pub journal: Journal,
-    rates: Arc<Vec<Rate>>,
 }
 impl Meter {
     /// The usage journal lives in liveman's configured database (the same
@@ -113,20 +110,9 @@ impl Meter {
     /// always available when the feature is compiled in.
     pub async fn open(cfg: &Config, db: sea_orm::DatabaseConnection) -> Result<Self> {
         validate_turn_config(cfg)?;
-        let rates = live777_usage::load_rates(cfg.rates_file.as_deref())?;
         Ok(Self {
             journal: Journal::open(db).await?,
-            rates: Arc::new(rates),
         })
-    }
-    async fn price(&self, record: &mut Record) -> Result<()> {
-        if let Some(old) = self.journal.get(&record.id).await? {
-            record.rates = old.rates;
-            record.price();
-        } else {
-            record.freeze_rates(&self.rates);
-        }
-        Ok(())
     }
 }
 #[derive(Serialize, Deserialize)]
@@ -210,7 +196,7 @@ pub(crate) async fn credentials(state: &AppState, r: CredentialsRequest) -> Resu
             response.json::<CredentialsBody>().await?.ice_servers
         }
     };
-    let mut record = Record {
+    let record = Record {
         id: format!("turn-scope:{}", scope.id),
         revision: 1,
         context: scope.context.clone(),
@@ -230,7 +216,6 @@ pub(crate) async fn credentials(state: &AppState, r: CredentialsRequest) -> Resu
         accounting_boundary: "turn-client-transport-provider-defined".into(),
         ..Default::default()
     };
-    meter.price(&mut record).await?;
     meter.journal.import(vec![record], None).await?;
     Ok(Credentials {
         scope_id: scope.id,
@@ -345,7 +330,7 @@ async fn import_coturn(s: &AppState, r: CoturnSnapshot) -> Result<()> {
             .context("unknown scope")?
             .1,
     )?;
-    let mut record = coturn_record(scope, &r)?;
+    let record = coturn_record(scope, &r)?;
     // A replayed snapshot was already applied; leave the record and the
     // marker revision untouched instead of churning the feed.
     if m.journal
@@ -355,13 +340,11 @@ async fn import_coturn(s: &AppState, r: CoturnSnapshot) -> Result<()> {
     {
         return Ok(());
     }
-    m.price(&mut record).await?;
     // The scope marker is diagnostic only; allocation records carry the cost.
     if let Some(mut marker) = m.journal.get(&format!("turn-scope:{}", r.scope_id)).await? {
         marker.revision += 1;
         marker.status = "observed".into();
         marker.completeness = "not_applicable".into();
-        marker.cost_status = "not_applicable".into();
         m.journal.import(vec![record, marker], None).await?;
     } else {
         m.journal.import(vec![record], None).await?;
@@ -529,9 +512,6 @@ async fn collect_nodes(s: &AppState) -> Result<()> {
                     ensure!(response.status().is_success(), "node usage unavailable");
                     page = response.json().await?;
                 }
-                for record in &mut page.records {
-                    m.price(record).await?;
-                }
                 m.journal
                     .import_with_state(
                         page.records,
@@ -634,7 +614,6 @@ async fn collect_cloudflare(s: &AppState) -> Result<()> {
             .insert("turn.client.egress.bytes".into(), egress);
         record.ended_at_ms = ended_at;
         // A stable analytics response is still not a provider invoice.
-        m.price(&mut record).await?;
         m.journal.import(vec![record], None).await?;
     }
     Ok(())
@@ -686,7 +665,6 @@ mod tests {
                 secret: "test-secret".into(),
             }],
             default_turn: Some("relay".into()),
-            ..Default::default()
         };
         assert!(Meter::open(&cfg, conn.clone()).await.is_ok());
         let mut unknown_default = cfg.clone();

@@ -1,7 +1,9 @@
-# Resource usage and standard costs
+# Resource usage
 
-Liveion observes media; liveman owns cluster collection, TURN provider adapters
-and standard network costs. This does not charge users or allocate invoices.
+Liveion observes media; liveman owns cluster collection and TURN provider
+adapters. live777 only meters traffic — pricing and billing belong to the
+consuming application. There are no rates, currencies, cost lines or
+invoices anywhere in this system.
 All endpoints require configured authentication and a wildcard operator token.
 No statistics endpoint exposes SDP, candidate addresses or TURN credentials.
 Usage endpoints bypass HTTP body trace logging, including credential issuance.
@@ -74,7 +76,6 @@ this is not a lossless packet-by-packet path event log.
 
 ```toml
 [usage]
-rates_file = "/etc/live777/network-rates.json"
 # default_turn = "relay-eu"
 
 [[usage.turns]]
@@ -114,11 +115,11 @@ database and manage storage explicitly. Consumers may replay from zero. Keep
 this operator API internal.
 
 Cascade sessions have `feature=cascade`, separate node identities and
-credential-stripped source/destination origins when known. Charge or allocate
+credential-stripped source/destination origins when known. Attribute
 infrastructure transfer once by an explicit direction (typically sender
 outbound); node work may include both endpoints. Applications supply opaque
 resource metadata for participant and internal AI-audio subscribers separately.
-An automatic cascade may have no application resource ID; keep that cost
+An automatic cascade may have no application resource ID; keep that traffic
 unallocated instead of guessing a meeting from a reusable stream name.
 
 ### TURN scopes
@@ -150,10 +151,9 @@ Canonical TURN metrics (directions viewed **from the TURN server**):
 | `turn.peer.egress.bytes` | TURN → peer/SFU |
 
 Do not sum all four as unique media bytes. Cloudflare only provides the client
-side and currently prices client egress, including authenticated TURN overhead;
-missing peer values are absent, not zero. Coturn exposes both sides. Hosting
-network costs may include outbound on both sides, and differ in IP overhead.
-Rate configuration must document that accounting boundary.
+side; missing peer values are absent, not zero. Coturn exposes both sides.
+Hosting network costs may include outbound on both sides, and differ in IP
+overhead; accounting configuration must document that boundary.
 
 Cloudflare GraphQL is queried by account/key/customIdentifier over the scope
 lifetime, with repeated lookback for 24 hours after credential expiry. Analytics
@@ -194,23 +194,3 @@ required. Coturn process crashes may lose final totals. This adapter reports
 allocation final totals, not live per-allocation billing. Prometheus is for
 monitoring; do not enable unbounded ephemeral username labels for accounting.
 
-## Cost rates
-
-A JSON array contains versioned `Rate` objects:
-
-```json
-[{"id":"example-v1","provider":"live777","model":"","feature":"media",
-  "metric":"sfu.transport.egress.bytes","currency":"CNY",
-  "unitQuantity":1000000000,"unitCostNanos":800000000}]
-```
-
-This is an **illustrative** rate, not a vendor quote. Provider matches a node
-measurement's provider (`live777`) or a configured TURN provider ID. Empty model
-or feature is a wildcard; more specific selectors override the same metric.
-Use decimal GB (1e9 bytes) or GiB (1073741824) explicitly. Amounts are integer
-billionths of the specified currency; calculate with u128, round once per
-cumulative record. Rates are frozen when a record is first seen. Never sum
-currencies or add token subset prices to their parent totals. Missing rates
-are `unpriced`, not free. Zero is valid only with an explicit zero-price rate.
-This is standard metered network cost, not actual provider invoices, monthly
-free allowances, fixed host rental, taxes, FX conversion or a retail multiplier.

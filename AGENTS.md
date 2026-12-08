@@ -427,13 +427,12 @@ cycle tests; they are the fastest way to exercise a local `live777` instance.
    -D warnings`, and `cargo nextest run --workspace` before finishing.
 
 Resource usage (opt-in `usage` feature): `libs/usage` owns provider-neutral
-measurements, versioned standard cost rates, and the thin append-only `wal`
-journal used by liveion nodes and the coturn-usage companion outbox (fsynced
-frames, ack-driven segment truncation). The center-side journal is
-`liveman::usage::journal`, on liveman's configured database via Sea-ORM —
-one database stack for the whole process, no rusqlite.
-`liveman/src/usage.rs` collects node records and Cloudflare TURN analytics;
-`src/bin/coturn-usage.rs` durably forwards native Coturn final allocation
-events. See [docs/guide/usage.md](docs/guide/usage.md). No balances, retail
-pricing, invoice allocation or automatic center-side retention are
-implemented.
+measurements and the thin append-only `wal` journal used by liveion nodes and
+the coturn-usage companion outbox (fsynced frames, ack-driven segment
+truncation). The center-side journal is `liveman::usage::journal`, on
+liveman's configured database via Sea-ORM — one database stack for the whole
+process, no rusqlite. `liveman/src/usage.rs` collects node records and
+Cloudflare TURN analytics; `src/bin/coturn-usage.rs` durably forwards native
+Coturn final allocation events. live777 only meters traffic — pricing and
+billing belong to the consuming application; there are no rates, currencies or
+cost lines here. See [docs/guide/usage.md](docs/guide/usage.md).

@@ -1385,23 +1385,20 @@ async fn session_usage_survives_close_and_is_operator_only() {
 
 #[cfg(feature = "usage")]
 #[tokio::test]
-async fn liveman_collects_attributed_node_usage_and_preserves_standard_rates() {
+async fn liveman_collects_attributed_node_usage() {
     init_liveion_test_environment();
     let tmp = tempfile::tempdir().unwrap();
     let token = "usage-cluster-test-token";
     let mut node = liveion::config::Config::default();
-    node.usage.database = Some(tmp.path().join("node.sqlite").display().to_string());
+    node.usage.database = Some(tmp.path().join("node.wal").display().to_string());
     node.usage.node_id = "cost-edge".into();
     node.auth.tokens = vec![token.into()];
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let node_addr = listener.local_addr().unwrap();
     tokio::spawn(liveion::serve(node, listener, shutdown_signal()));
-    let rate_file = tmp.path().join("rates.json");
-    std::fs::write(&rate_file,r#"[{"id":"network-v1","provider":"live777","model":"","feature":"media","metric":"sfu.transport.ingress.bytes","currency":"CNY","unitQuantity":1000000000,"unitCostNanos":800000000}]"#).unwrap();
     let mut cfg = liveman::config::Config::default();
     cfg.database.url = "sqlite::memory:".into();
     cfg.auth.tokens = vec![token.into()];
-    cfg.usage.rates_file = Some(rate_file.display().to_string());
     cfg.nodes = vec![liveman::config::Node {
         alias: "edge".into(),
         url: format!("http://{node_addr}"),
@@ -1434,7 +1431,6 @@ async fn liveman_collects_attributed_node_usage_and_preserves_standard_rates() {
             })
         }) {
             assert_eq!(r["nodeId"], "cost-edge");
-            assert_eq!(r["costs"][0]["rate"]["id"], "network-v1");
             assert_eq!(r["context"]["participantId"], "speaker-test");
             break;
         }
@@ -1563,7 +1559,7 @@ async fn liveman_coturn_credentials_are_scoped_and_allocation_usage_is_imported(
                 .starts_with("turn-scope:")
         })
         .unwrap();
-    assert_eq!(marker["costStatus"], "not_applicable");
+    assert_eq!(marker["status"], "observed");
 
     let mut invalid = snapshot.clone();
     invalid["allocationId"] = "bad/id".into();
