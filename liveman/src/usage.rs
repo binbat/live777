@@ -20,13 +20,11 @@ use journal::Journal;
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    pub default_turn: Option<String>,
     pub turns: Vec<TurnProvider>,
 }
 impl std::fmt::Debug for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Config")
-            .field("default_turn", &self.default_turn)
             .field("turns", &self.turns)
             .finish()
     }
@@ -92,12 +90,6 @@ fn validate_turn_config(cfg: &Config) -> Result<()> {
             ensure!(!urls.is_empty(), "Coturn provider without TURN urls");
         }
     }
-    if let Some(id) = &cfg.default_turn {
-        ensure!(
-            cfg.turns.iter().any(|p| p.id() == id),
-            "unknown default TURN provider"
-        );
-    }
     Ok(())
 }
 #[derive(Clone)]
@@ -143,11 +135,7 @@ pub(crate) async fn credentials(state: &AppState, r: CredentialsRequest) -> Resu
         "resourceId is required for TURN attribution"
     );
     let meter = &state.usage;
-    let id = r
-        .provider_id
-        .as_ref()
-        .or(state.config.usage.default_turn.as_ref())
-        .context("no TURN provider selected")?;
+    let id = r.provider_id.context("TURN provider id is required")?;
     let provider = state
         .config
         .usage
@@ -232,7 +220,6 @@ struct CredentialsBody {
 struct UsageQuery {
     #[serde(default)]
     cursor: u64,
-    resource_id: Option<String>,
     limit: Option<usize>,
 }
 fn operator(s: &AppState) -> bool {
@@ -249,11 +236,7 @@ async fn index(State(s): State<AppState>, Query(q): Query<UsageQuery>) -> Respon
         return StatusCode::FORBIDDEN.into_response();
     }
     let m = &s.usage;
-    match m
-        .journal
-        .page(q.cursor, q.resource_id, q.limit.unwrap_or(256))
-        .await
-    {
+    match m.journal.page(q.cursor, q.limit.unwrap_or(256)).await {
         Ok(mut p) => {
             for source in ["nodes", "turn"] {
                 let key = format!("health:{source}");
@@ -729,12 +712,8 @@ mod tests {
                 urls: vec!["turn:relay.test:3478".into()],
                 secret: "test-secret".into(),
             }],
-            default_turn: Some("relay".into()),
         };
         assert!(Meter::open(&cfg, conn.clone()).await.is_ok());
-        let mut unknown_default = cfg.clone();
-        unknown_default.default_turn = Some("missing".into());
-        assert!(Meter::open(&unknown_default, conn.clone()).await.is_err());
         let mut empty_id = cfg.clone();
         empty_id.turns[0] = TurnProvider::Coturn {
             id: String::new(),
@@ -792,7 +771,6 @@ mod tests {
                     analytics_token: "cloudflare-analytics-token".into(),
                 },
             ],
-            ..Default::default()
         };
         let dump = format!("{cfg:?}");
         assert!(dump.contains("[redacted]"));

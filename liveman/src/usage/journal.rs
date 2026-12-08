@@ -66,9 +66,8 @@ impl Journal {
         let schema = [
             "CREATE TABLE IF NOT EXISTS usage_meta (id INTEGER PRIMARY KEY, sequence BIGINT NOT NULL)",
             "INSERT INTO usage_meta (id,sequence) VALUES(1,0) ON CONFLICT(id) DO NOTHING",
-            "CREATE TABLE IF NOT EXISTS usage_records (id TEXT PRIMARY KEY, revision BIGINT NOT NULL, sequence BIGINT NOT NULL, resource TEXT NOT NULL, body TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS usage_records (id TEXT PRIMARY KEY, revision BIGINT NOT NULL, sequence BIGINT NOT NULL, body TEXT NOT NULL)",
             "CREATE INDEX IF NOT EXISTS usage_sequence ON usage_records(sequence)",
-            "CREATE INDEX IF NOT EXISTS usage_resource ON usage_records(resource)",
             "CREATE TABLE IF NOT EXISTS usage_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
         ];
         for s in schema {
@@ -202,12 +201,11 @@ impl Journal {
                 .context("usage_meta row missing")?? as u64;
             let body = serde_json::to_string(&record)?;
             txn.execute(stmt(
-                "INSERT INTO usage_records VALUES(?1,?2,?3,?4,?5) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,sequence=excluded.sequence,resource=excluded.resource,body=excluded.body",
+                "INSERT INTO usage_records(id,revision,sequence,body) VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,sequence=excluded.sequence,body=excluded.body",
                 vec![
                     v_str(record.id),
                     v_u64(record.revision),
                     v_u64(seq),
-                    v_str(record.context.resource_id),
                     v_str(body),
                 ],
             ))
@@ -216,18 +214,13 @@ impl Journal {
         txn.commit().await?;
         Ok(())
     }
-    pub async fn page(&self, after: u64, resource: Option<String>, limit: usize) -> Result<Page> {
+    pub async fn page(&self, after: u64, limit: usize) -> Result<Page> {
         ensure!(after <= i64::MAX as u64, "invalid cursor");
         let limit = limit.clamp(1, 1000);
-        let resource_values = resource.map(v_str);
-        let mut values = vec![v_u64(after)];
-        let res_value = resource_values.clone().unwrap_or(Value::String(None));
-        values.push(res_value.clone());
-        values.push(v_u64((limit + 1) as u64));
         let rows = self
             .query(
-                "SELECT sequence,body FROM usage_records WHERE sequence>?1 AND (?2 IS NULL OR resource=?2) ORDER BY sequence LIMIT ?3",
-                values,
+                "SELECT sequence,body FROM usage_records WHERE sequence>?1 ORDER BY sequence LIMIT ?2",
+                vec![v_u64(after), v_u64((limit + 1) as u64)],
             )
             .await?;
         let more = rows.len() > limit;
@@ -251,50 +244,41 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use live777_usage::Context;
     use sea_orm::Database;
 
     async fn journal() -> Journal {
         let db = Database::connect("sqlite::memory:").await.unwrap();
         Journal::open(db).await.unwrap()
     }
-    fn record(id: &str, revision: u64, resource: &str) -> Record {
+    fn record(id: &str, revision: u64) -> Record {
         Record {
             id: id.into(),
             revision,
-            context: Context {
-                resource_id: resource.into(),
-                ..Default::default()
-            },
             ..Default::default()
         }
     }
 
     #[tokio::test]
-    async fn journal_filters_pages_caps_limits_and_rolls_back_invalid_batches() {
+    async fn journal_pages_cap_limits_and_rolls_back_invalid_batches() {
         let db = journal().await;
         db.import_with_state(
-            vec![
-                record("a", 1, "one"),
-                record("b", 1, "two"),
-                record("c", 1, "one"),
-            ],
+            vec![record("a", 1), record("b", 1), record("c", 1)],
             vec![("identity".into(), "old".into())],
         )
         .await
         .unwrap();
-        let page = db.page(0, Some("one".into()), 1).await.unwrap();
+        let page = db.page(0, 1).await.unwrap();
         assert_eq!(page.records.len(), 1);
         assert!(page.has_more);
-        assert!(db.page(u64::MAX, None, 5).await.is_err());
-        assert!(db.page(0, None, 0).await.unwrap().records.len() <= 1);
+        assert!(db.page(u64::MAX, 5).await.is_err());
+        assert!(db.page(0, 0).await.unwrap().records.len() <= 1);
         assert_eq!(
             db.states("ident").await.unwrap(),
             vec![("identity".into(), "old".into())]
         );
         assert!(
             db.import_with_state(
-                vec![record("bad", 0, "one")],
+                vec![record("bad", 0)],
                 vec![("identity".into(), "new".into())]
             )
             .await
@@ -314,25 +298,22 @@ mod tests {
         );
         let db = Database::connect(&path).await.unwrap();
         let db = Journal::open(db).await.unwrap();
-        db.import(vec![record("one", 1, "one")]).await.unwrap();
-        db.import(vec![record("one", 1, "one")]).await.unwrap();
-        let page = db.page(0, None, 10).await.unwrap();
+        db.import(vec![record("one", 1)]).await.unwrap();
+        db.import(vec![record("one", 1)]).await.unwrap();
+        let page = db.page(0, 10).await.unwrap();
         assert_eq!(page.records.len(), 1);
         assert_eq!(page.records[0].revision, 1);
-        let first = db.page(0, None, 1).await.unwrap();
+        let first = db.page(0, 1).await.unwrap();
         assert_eq!(first.records.len(), 1);
-        let mut r = record("one", 2, "one");
+        let mut r = record("one", 2);
         r.measurements.insert("bytes".into(), 42);
         db.import(vec![r]).await.unwrap();
         drop(db);
         let db = Database::connect(&path).await.unwrap();
         let db = Journal::open(db).await.unwrap();
-        let next = db.page(first.cursor, None, 1).await.unwrap();
+        let next = db.page(first.cursor, 1).await.unwrap();
         assert_eq!(next.records.len(), 1);
         assert_eq!(next.records[0].measurements["bytes"], 42);
-        assert_eq!(
-            db.page(next.cursor, None, 1).await.unwrap().records.len(),
-            0
-        );
+        assert_eq!(db.page(next.cursor, 1).await.unwrap().records.len(), 0);
     }
 }

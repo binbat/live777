@@ -23,7 +23,7 @@ node_id = "edge-1" # stable, unique node identity
 ```
 
 `GET /api/usage?cursor=0&limit=256` returns `records`, `cursor`, `hasMore`,
-`journalId`, and `warnings`. Optional `resourceId` filters the results.
+`journalId`, and `warnings`.
 Optional `ack` is the consumer's committed cursor: journal segments fully
 below it are deleted on the next poll, so an acknowledged consumer shrinks
 the edge journal instead of growing it forever. A journal nobody acks is
@@ -72,9 +72,6 @@ this is not a lossless packet-by-packet path event log.
 ## Liveman
 
 ```toml
-[usage]
-# default_turn = "relay-eu"
-
 [[usage.turns]]
 kind = "coturn"
 id = "relay-eu"

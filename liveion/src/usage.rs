@@ -331,7 +331,6 @@ fn node_origin(url: &str) -> Option<String> {
 pub(crate) struct Query {
     #[serde(default)]
     pub cursor: u64,
-    pub resource_id: Option<String>,
     pub limit: Option<usize>,
     /// The consumer's committed cursor: segments fully below it are deleted,
     /// so an acknowledged poll shrinks the journal instead of growing it.
@@ -348,11 +347,7 @@ pub(crate) async fn index(
     let Some(t) = &s.stream_manager.usage else {
         return http::StatusCode::NOT_FOUND.into_response();
     };
-    match t
-        .journal
-        .page(q.cursor, q.resource_id, q.limit.unwrap_or(256))
-        .await
-    {
+    match t.journal.page(q.cursor, q.limit.unwrap_or(256)).await {
         Ok(page) => {
             if let Some(ack) = q.ack
                 && let Err(e) = t.journal.truncate(ack).await
@@ -423,7 +418,7 @@ mod tests {
         .unwrap()
         .unwrap();
         tracker.shutdown().await;
-        let recovered = db.page(0, None, 10).await.unwrap().records.remove(0);
+        let recovered = db.page(0, 10).await.unwrap().records.remove(0);
         assert_eq!(recovered.status, "interrupted");
         assert_eq!(recovered.completeness, "incomplete");
         assert_eq!(recovered.revision, 2);

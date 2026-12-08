@@ -189,11 +189,11 @@ impl Wal {
         .await
     }
     /// Latest cumulative records (highest revision per id), in frame order.
-    pub async fn page(&self, after: u64, resource: Option<String>, limit: usize) -> Result<Page> {
+    pub async fn page(&self, after: u64, limit: usize) -> Result<Page> {
         let limit = limit.clamp(1, 1000);
         let generation = self.generation();
         self.run(move |inner| {
-            let (records, cursor, more) = fold(inner, after, resource, limit)?;
+            let (records, cursor, more) = fold(inner, after, limit)?;
             let warnings = if inner.unacked_loss {
                 vec!["journal_truncated_unacked".to_string()]
             } else {
@@ -206,24 +206,6 @@ impl Wal {
                 journal_id: generation,
                 warnings,
             })
-        })
-        .await
-    }
-    /// Latest revision of one record, folded from the un-acked window.
-    pub async fn get(&self, id: &str) -> Result<Option<Record>> {
-        let id = id.to_string();
-        self.run(move |inner| {
-            let mut found: Option<Record> = None;
-            fold_each(inner, 0, |_, record| {
-                if record.id == id
-                    && found
-                        .as_ref()
-                        .is_none_or(|old| record.revision > old.revision)
-                {
-                    found = Some(record);
-                }
-            })?;
-            Ok(found)
         })
         .await
     }
@@ -381,12 +363,7 @@ fn fold_each(inner: &Inner, after: u64, mut f: impl FnMut(u64, Record)) -> Resul
     Ok(())
 }
 
-fn fold(
-    inner: &Inner,
-    after: u64,
-    resource: Option<String>,
-    limit: usize,
-) -> Result<(Vec<Record>, u64, bool)> {
+fn fold(inner: &Inner, after: u64, limit: usize) -> Result<(Vec<Record>, u64, bool)> {
     let mut latest: HashMap<String, (u64, Record)> = HashMap::new();
     let mut cursor = after;
     let mut more = false;
@@ -408,13 +385,6 @@ fn fold(
                 serde_json::from_slice(&buf[pos + 12..pos + 12 + len]).context("invalid frame")?;
             pos += 12 + len;
             if seq <= after {
-                continue;
-            }
-            if resource
-                .as_ref()
-                .is_some_and(|r| r != &record.context.resource_id)
-            {
-                cursor = seq;
                 continue;
             }
             // A new id beyond the page limit: defer it and everything after
@@ -443,16 +413,11 @@ fn fold(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Context;
 
-    fn record(id: &str, revision: u64, resource: &str) -> Record {
+    fn record(id: &str, revision: u64) -> Record {
         Record {
             id: id.into(),
             revision,
-            context: Context {
-                resource_id: resource.into(),
-                ..Default::default()
-            },
             status: "active".into(),
             ..Default::default()
         }
@@ -463,13 +428,13 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let wal = Wal::open(tmp.path()).unwrap();
         let generation = wal.generation();
-        wal.append(vec![record("a", 1, "one"), record("b", 1, "two")])
+        wal.append(vec![record("a", 1), record("b", 1)])
             .await
             .unwrap();
-        let mut newer = record("a", 2, "one");
+        let mut newer = record("a", 2);
         newer.measurements.insert("bytes".into(), 9);
         wal.append(vec![newer]).await.unwrap();
-        let page = wal.page(0, None, 10).await.unwrap();
+        let page = wal.page(0, 10).await.unwrap();
         assert_eq!(page.records.len(), 2);
         // Page order follows the winning frame's sequence: b@1 (seq 2) came
         // before a@2 (seq 3).
@@ -480,17 +445,12 @@ mod tests {
         assert_eq!(page.cursor, 3);
         assert!(!page.has_more);
         assert_eq!(page.journal_id, generation);
-        assert_eq!(wal.get("a").await.unwrap().unwrap().revision, 2);
-        // Filtered pages and pagination by sequence.
-        let filtered = wal.page(0, Some("one".into()), 1).await.unwrap();
-        assert_eq!(filtered.records.len(), 1);
-        assert_eq!(filtered.records[0].id, "a");
         // Reopen: sequences continue, no duplicate first seq.
         drop(wal);
         let wal = Wal::open(tmp.path()).unwrap();
         assert_eq!(wal.generation(), generation);
-        wal.append(vec![record("c", 1, "one")]).await.unwrap();
-        let page = wal.page(0, None, 10).await.unwrap();
+        wal.append(vec![record("c", 1)]).await.unwrap();
+        let page = wal.page(0, 10).await.unwrap();
         assert_eq!(page.records.len(), 3);
         assert_eq!(page.cursor, 4);
     }
@@ -501,7 +461,7 @@ mod tests {
         // Tiny segments so rotation is exercised quickly.
         let wal = Wal::open_with(tmp.path(), 128, 4).unwrap();
         for i in 1..=8u64 {
-            let mut r = record(&format!("s{i}"), 1, "one");
+            let mut r = record(&format!("s{i}"), 1);
             r.measurements.insert("bytes".into(), i);
             wal.append(vec![r]).await.unwrap();
         }
@@ -509,19 +469,17 @@ mod tests {
         assert!(deleted >= 1);
         // Fold still works across the truncation boundary: sequence 4 was
         // acked, so only later frames remain visible after the cursor.
-        let page = wal.page(4, None, 100).await.unwrap();
+        let page = wal.page(4, 100).await.unwrap();
         assert!(!page.records.is_empty());
         // Hard cap: ack=0 (no consumer), rotations must drop the oldest.
         for i in 9..=16u64 {
-            wal.append(vec![record(&format!("s{i}"), 1, "one")])
-                .await
-                .unwrap();
+            wal.append(vec![record(&format!("s{i}"), 1)]).await.unwrap();
         }
         let deleted = wal.truncate(0).await.unwrap();
         assert!(deleted >= 1);
         // The forced drop is visible to consumers as a warning, not a silent
         // replay gap.
-        let page = wal.page(0, None, 100).await.unwrap();
+        let page = wal.page(0, 100).await.unwrap();
         assert_eq!(page.warnings, ["journal_truncated_unacked"]);
     }
 
@@ -529,7 +487,7 @@ mod tests {
     async fn torn_tail_is_truncated_on_reopen() {
         let tmp = tempfile::tempdir().unwrap();
         let wal = Wal::open(tmp.path()).unwrap();
-        wal.append(vec![record("a", 1, "one")]).await.unwrap();
+        wal.append(vec![record("a", 1)]).await.unwrap();
         let seg = tmp.path().join("seg-0000000000000001.log");
         // Garbage appended after a clean frame (interrupted write).
         std::fs::write(&seg, {
@@ -540,10 +498,10 @@ mod tests {
         .unwrap();
         drop(wal);
         let wal = Wal::open(tmp.path()).unwrap();
-        let page = wal.page(0, None, 10).await.unwrap();
+        let page = wal.page(0, 10).await.unwrap();
         assert_eq!(page.records.len(), 1);
-        wal.append(vec![record("b", 1, "one")]).await.unwrap();
-        let page = wal.page(0, None, 10).await.unwrap();
+        wal.append(vec![record("b", 1)]).await.unwrap();
+        let page = wal.page(0, 10).await.unwrap();
         assert_eq!(page.records.len(), 2);
     }
 
@@ -551,15 +509,15 @@ mod tests {
     async fn page_limit_defers_new_ids_without_losing_them() {
         let tmp = tempfile::tempdir().unwrap();
         let wal = Wal::open(tmp.path()).unwrap();
-        wal.append(vec![record("a", 1, "one"), record("b", 1, "one")])
+        wal.append(vec![record("a", 1), record("b", 1)])
             .await
             .unwrap();
-        wal.append(vec![record("c", 1, "one")]).await.unwrap();
-        let first = wal.page(0, None, 2).await.unwrap();
+        wal.append(vec![record("c", 1)]).await.unwrap();
+        let first = wal.page(0, 2).await.unwrap();
         assert_eq!(first.records.len(), 2);
         assert!(first.has_more);
         assert_eq!(first.cursor, 2);
-        let second = wal.page(first.cursor, None, 2).await.unwrap();
+        let second = wal.page(first.cursor, 2).await.unwrap();
         assert_eq!(second.records.len(), 1);
         assert_eq!(second.records[0].id, "c");
         assert!(!second.has_more);

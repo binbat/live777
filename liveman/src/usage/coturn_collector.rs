@@ -105,7 +105,7 @@ pub async fn run(cfg: Config) -> Result<()> {
 /// Upload one page of outbox snapshots as a single batch; the cursor only
 /// advances after the batch is accepted.
 async fn deliver(db: &Wal, client: &reqwest::Client, url: &str, token: &str) -> Result<()> {
-    let page = db.page(db.cursor("delivered").await?, None, 256).await?;
+    let page = db.page(db.cursor("delivered").await?, 256).await?;
     if page.records.is_empty() {
         return Ok(());
     }

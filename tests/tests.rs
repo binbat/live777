@@ -1460,7 +1460,6 @@ async fn liveman_coturn_credentials_are_scoped_and_allocation_usage_is_imported(
     let mut cfg = liveman::config::Config::default();
     cfg.database.url = "sqlite::memory:".into();
     cfg.auth.tokens = vec![token.into()];
-    cfg.usage.default_turn = Some("relay".into());
     cfg.usage.turns = vec![liveman::usage::TurnProvider::Coturn {
         id: "relay".into(),
         urls: vec!["turn:relay.example.test:3478?transport=udp".into()],
@@ -1474,7 +1473,8 @@ async fn liveman_coturn_credentials_are_scoped_and_allocation_usage_is_imported(
     let client = reqwest::Client::new();
     let credentials_url = format!("http://{addr}/api/usage/turn/credentials");
     let request = serde_json::json!({
-        "context":{"resourceId":"meeting-turn","participantId":"speaker-1","purpose":"camera"}
+        "context":{"resourceId":"meeting-turn","participantId":"speaker-1","purpose":"camera"},
+        "providerId":"relay"
     });
     assert_eq!(
         client
