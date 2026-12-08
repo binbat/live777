@@ -151,22 +151,11 @@ ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS} \
     RUSTFLAGS='-C target-feature=-crt-static'
 WORKDIR /app
 COPY . .
-RUN arch="$(apk --print-arch)" && \
-    base="https://dl-cdn.alpinelinux.org/alpine/v3.22/main/${arch}" && \
-    for spec in libucontext:1.3.2-r0 libucontext-dev:1.3.2-r0 \
-        libunwind:1.8.1-r0 libunwind-dev:1.8.1-r0 libunwind-static:1.8.1-r0 \
-        xz:5.8.4-r0 xz-dev:5.8.4-r0 xz-static:5.8.4-r0; do \
-        package=${spec%%:*}; version=${spec#*:}; \
-        curl -fsSL --retry 8 --retry-all-errors --retry-delay 1 \
-            -o "/tmp/${package}.apk" "${base}/${package}-${version}.apk"; \
-    done && \
-    apk add --no-network \
-        /tmp/libucontext.apk /tmp/libucontext-dev.apk \
-        /tmp/libunwind.apk /tmp/libunwind-dev.apk /tmp/libunwind-static.apk \
-        /tmp/xz.apk /tmp/xz-dev.apk /tmp/xz-static.apk && \
-    rm -f /tmp/libucontext.apk /tmp/libucontext-dev.apk \
-        /tmp/libunwind.apk /tmp/libunwind-dev.apk /tmp/libunwind-static.apk \
-        /tmp/xz.apk /tmp/xz-dev.apk /tmp/xz-static.apk
+# Keep static archives and their shared development-library dependencies on the
+# same rolling Alpine revision as the rust:alpine base image. Downloading pinned
+# APK files from the stable repository can mix revisions (for example xz-dev
+# 5.8.4 with the image's xz-libs 5.8.5) and make apk reject the layer.
+RUN apk add --no-cache libucontext-dev libunwind-static xz-static
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/app/target \
     test "$(rustc -vV | awk '/^host:/ {print $2}')" = "${TARGET}" && \
