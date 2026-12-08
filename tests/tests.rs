@@ -8,6 +8,7 @@ use rtc::rtp_transceiver::rtp_sender::{
 };
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
+#[cfg(any(feature = "rsmpeg", feature = "metrics"))]
 use tokio_util::sync::CancellationToken;
 use webrtc::media_stream::MediaStreamTrack;
 use webrtc::media_stream::track_local::TrackLocal;
@@ -563,6 +564,7 @@ async fn test_livetwo_whipinto_synth_input() {
 /// Parse one counter out of a Prometheus text exposition. `name` is the
 /// full series key, including any label set (e.g.
 /// `live777_rtp_bytes_total{direction="in"}`).
+#[cfg(feature = "metrics")]
 fn metric_value(body: &str, name: &str) -> Option<u64> {
     body.lines()
         .filter(|line| !line.starts_with('#'))
@@ -575,7 +577,7 @@ fn metric_value(body: &str, name: &str) -> Option<u64> {
 /// Issue #252: stream statistics. A synthetic publisher plus a WHEP
 /// subscriber must produce non-zero in/out counters, bitrates and
 /// server-wide Prometheus totals after the stats tick samples the traffic.
-#[cfg(feature = "rsmpeg")]
+#[cfg(all(feature = "rsmpeg", feature = "metrics"))]
 #[tokio::test]
 async fn test_liveion_stream_stats() {
     init_liveion_test_environment();
@@ -726,6 +728,7 @@ async fn fetch_stream(addr: &SocketAddr) -> Option<api::response::Stream> {
 }
 
 /// Fetch the `/metrics` Prometheus exposition from a test liveion server.
+#[cfg(feature = "metrics")]
 async fn fetch_metrics(addr: &SocketAddr) -> String {
     reqwest::get(format!("http://{addr}{}", api::path::METRICS))
         .await
@@ -934,6 +937,7 @@ impl RawPublisher {
 /// churn and republishes — each departing flow's un-sampled tail is folded
 /// into the totals instead of resetting them — and a direction whose media
 /// stopped decays to a zero bitrate on the next stats tick.
+#[cfg(feature = "metrics")]
 #[tokio::test]
 async fn test_liveion_stream_stats_churn() {
     init_liveion_test_environment();
@@ -1280,6 +1284,7 @@ async fn test_liveion_runtime_targets_api() {
     assert!(body["targets"].as_array().unwrap().is_empty());
 }
 
+#[cfg(feature = "usage")]
 #[tokio::test]
 async fn session_usage_survives_close_and_is_operator_only() {
     init_liveion_test_environment();
@@ -1363,6 +1368,7 @@ async fn session_usage_survives_close_and_is_operator_only() {
     publisher.stop().await;
 }
 
+#[cfg(feature = "usage")]
 #[tokio::test]
 async fn liveman_collects_attributed_node_usage_and_preserves_standard_rates() {
     init_liveion_test_environment();
@@ -1427,6 +1433,7 @@ async fn liveman_collects_attributed_node_usage_and_preserves_standard_rates() {
     publisher.stop().await;
 }
 
+#[cfg(feature = "usage")]
 #[tokio::test]
 async fn liveman_coturn_credentials_are_scoped_and_allocation_usage_is_imported() {
     let tmp = tempfile::tempdir().unwrap();

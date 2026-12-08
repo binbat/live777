@@ -495,8 +495,11 @@ are forwarded to the publisher via `send_rtcp_to_publish`.
 ## Usage metering
 
 `src/usage.rs` samples transport counters into the shared `libs/usage` SQLite
-journal when `[usage].database` and a stable `node_id` are set. Peer registration
-and removal in `forward/internal.rs` cover WHIP/WHEP and cascade lifetimes.
-`GET /api/usage` is an authenticated operator feed; never expose raw getStats
-(which contains addresses and ICE credentials). See `docs/usage.md` for counter
-boundaries, path/reset limitations, restart recovery, and liveman TURN adapters.
+journal when built with the `usage` feature and `[usage].database` plus a
+stable `node_id` are set. Peer registration and removal in
+`forward/internal.rs` cover WHIP/WHEP and cascade lifetimes. Checkpoint ticks
+persist all sampled records in one transaction (synchronous=FULL commits are
+fsync-bound). `GET /api/usage` is an authenticated operator feed; never expose
+raw getStats (which contains addresses and ICE credentials). See
+`docs/usage.md` for counter boundaries, path/reset limitations, restart
+recovery, and liveman TURN adapters.

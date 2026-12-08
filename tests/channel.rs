@@ -111,6 +111,7 @@ fn dc_target(listen: u16, target: u16, label: &str) -> liveion::config::TargetCo
     }
 }
 
+#[cfg(feature = "metrics")]
 #[tokio::test]
 async fn test_whepfrom_datachannel_udp_forwarding() {
     METRICS_REGISTER.call_once(liveion::metrics_register);

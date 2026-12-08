@@ -3,7 +3,9 @@ use std::{future::Future, sync::Arc};
 #[cfg(feature = "net4mqtt")]
 use std::time::Duration;
 
-use axum::{Router, extract::Request, middleware, response::IntoResponse, routing::get};
+#[cfg(any(feature = "metrics", feature = "usage"))]
+use axum::routing::get;
+use axum::{Router, extract::Request, middleware, response::IntoResponse};
 use http::{StatusCode, Uri};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -12,7 +14,6 @@ use tracing::{Level, error, info_span};
 
 use crate::config::Config;
 use crate::route::{AppState, admin, info, session, whep, whip};
-use api::path;
 use auth::{AuthState, access::access_middleware, validate_middleware};
 use error::AppError;
 
@@ -48,6 +49,7 @@ mod target;
 mod target_rtp;
 #[cfg(feature = "target-rtsp")]
 mod target_rtsp;
+#[cfg(feature = "usage")]
 mod usage;
 
 #[cfg(feature = "recorder")]
@@ -116,7 +118,16 @@ where
             .merge(whep::route())
             .merge(session::route())
             .merge(admin::route())
-            .route("/api/usage", get(usage::index))
+            .merge({
+                #[cfg(feature = "usage")]
+                {
+                    Router::new().route("/api/usage", get(usage::index))
+                }
+                #[cfg(not(feature = "usage"))]
+                {
+                    Router::new()
+                }
+            })
             .merge(crate::route::stream::route())
             .merge(crate::route::recorder::route())
             .merge(crate::route::target::route())
@@ -138,7 +149,16 @@ where
     );
 
     let app = app
-        .route(path::METRICS, get(metrics))
+        .merge({
+            #[cfg(feature = "metrics")]
+            {
+                Router::new().route(api::path::METRICS, get(metrics))
+            }
+            #[cfg(not(feature = "metrics"))]
+            {
+                Router::new()
+            }
+        })
         .merge(info::route())
         .with_state(app_state.clone())
         .layer(cfg.http.cors.layer())
@@ -346,6 +366,7 @@ where
         }
     }
 
+    #[cfg(feature = "usage")]
     let usage_manager = app_state.stream_manager.clone();
     #[cfg(feature = "source")]
     let stream_manager = app_state.stream_manager.clone();
@@ -354,6 +375,7 @@ where
         .with_graceful_shutdown(async move {
             signal.await;
             tracing::info!("Shutdown signal received");
+            #[cfg(feature = "usage")]
             if let Some(usage) = &usage_manager.usage {
                 usage.shutdown().await;
             }
@@ -392,44 +414,48 @@ async fn static_handler(_: Uri) -> impl IntoResponse {
 }
 
 pub fn metrics_register() {
-    metrics::REGISTRY
-        .register(Box::new(metrics::STREAM.clone()))
-        .unwrap();
-    metrics::REGISTRY
-        .register(Box::new(metrics::PUBLISH.clone()))
-        .unwrap();
-    metrics::REGISTRY
-        .register(Box::new(metrics::SUBSCRIBE.clone()))
-        .unwrap();
-    metrics::REGISTRY
-        .register(Box::new(metrics::REFORWARD.clone()))
-        .unwrap();
-    metrics::REGISTRY
-        .register(Box::new(metrics::RTP_BYTES_TOTAL.clone()))
-        .unwrap();
-    metrics::REGISTRY
-        .register(Box::new(metrics::RTCP_PACKETS_TOTAL.clone()))
-        .unwrap();
-    metrics::REGISTRY
-        .register(Box::new(metrics::STREAM_RTP_BYTES_TOTAL.clone()))
-        .unwrap();
-    metrics::REGISTRY
-        .register(Box::new(metrics::STREAM_SESSIONS.clone()))
-        .unwrap();
-    metrics::REGISTRY
-        .register(Box::new(metrics::DATACHANNEL_MESSAGES_TOTAL.clone()))
-        .unwrap();
-    metrics::REGISTRY
-        .register(Box::new(metrics::DATACHANNEL_BYTES_TOTAL.clone()))
-        .unwrap();
-    metrics::REGISTRY
-        .register(Box::new(metrics::DATACHANNEL_DROPPED_TOTAL.clone()))
-        .unwrap();
-    metrics::REGISTRY
-        .register(Box::new(metrics::STREAM_DATACHANNEL_BYTES_TOTAL.clone()))
-        .unwrap();
+    #[cfg(feature = "metrics")]
+    {
+        metrics::REGISTRY
+            .register(Box::new(metrics::STREAM.clone()))
+            .unwrap();
+        metrics::REGISTRY
+            .register(Box::new(metrics::PUBLISH.clone()))
+            .unwrap();
+        metrics::REGISTRY
+            .register(Box::new(metrics::SUBSCRIBE.clone()))
+            .unwrap();
+        metrics::REGISTRY
+            .register(Box::new(metrics::REFORWARD.clone()))
+            .unwrap();
+        metrics::REGISTRY
+            .register(Box::new(metrics::RTP_BYTES_TOTAL.clone()))
+            .unwrap();
+        metrics::REGISTRY
+            .register(Box::new(metrics::RTCP_PACKETS_TOTAL.clone()))
+            .unwrap();
+        metrics::REGISTRY
+            .register(Box::new(metrics::STREAM_RTP_BYTES_TOTAL.clone()))
+            .unwrap();
+        metrics::REGISTRY
+            .register(Box::new(metrics::STREAM_SESSIONS.clone()))
+            .unwrap();
+        metrics::REGISTRY
+            .register(Box::new(metrics::DATACHANNEL_MESSAGES_TOTAL.clone()))
+            .unwrap();
+        metrics::REGISTRY
+            .register(Box::new(metrics::DATACHANNEL_BYTES_TOTAL.clone()))
+            .unwrap();
+        metrics::REGISTRY
+            .register(Box::new(metrics::DATACHANNEL_DROPPED_TOTAL.clone()))
+            .unwrap();
+        metrics::REGISTRY
+            .register(Box::new(metrics::STREAM_DATACHANNEL_BYTES_TOTAL.clone()))
+            .unwrap();
+    }
 }
 
+#[cfg(feature = "metrics")]
 async fn metrics() -> String {
     metrics::ENCODER
         .encode_to_string(&metrics::REGISTRY.gather())

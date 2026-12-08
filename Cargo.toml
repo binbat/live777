@@ -66,6 +66,11 @@ path = "src/bin/livewrk.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "coturn-usage"
+path = "src/bin/coturn-usage.rs"
+required-features = ["usage"]
+
 [workspace]
 members = [
     ".",
@@ -155,7 +160,7 @@ wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client"] }
 
 [dependencies]
-liveion = { path = "liveion" }
+liveion = { path = "liveion", default-features = false }
 liveman = { path = "liveman" }
 livetwo = { path = "livetwo", features = ["multicast"] }
 net4mqtt = { path = "libs/net4mqtt" }
@@ -185,6 +190,14 @@ toml = "1.0"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [features]
+# Default keeps /metrics available as it has always been; build with
+# --no-default-features to compile the counters out to no-ops.
+default = ["metrics"]
+# Prometheus /metrics endpoint and its forwarding-path counters.
+metrics = ["liveion/metrics"]
+# Durable per-session usage metering, TURN cost collection and credential
+# issuance, and the operator /api/usage feeds (see docs/usage.md).
+usage = ["liveion/usage", "liveman/usage"]
 source = ["liveion/source"]
 cascade = ["liveion/cascade"]
 webui = ["liveion/webui", "liveman/webui"]

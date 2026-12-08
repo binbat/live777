@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Default, Clone, Deserialize, Serialize)]
 pub struct Config {
+    #[cfg(feature = "usage")]
     #[serde(default)]
     pub usage: crate::usage::Config,
     #[serde(default)]

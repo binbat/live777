@@ -65,6 +65,7 @@ export const en: LocaleConfig = {
                             { text: 'Live777 API', link: 'live777-api' },
                             { text: 'LiveMan API', link: 'liveman-api' },
                             { text: 'Monitoring', link: 'monitoring' },
+                            { text: 'Resource Usage', link: '/usage' },
                         ]
                     }
                 ]

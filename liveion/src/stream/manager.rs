@@ -103,6 +103,7 @@ struct VirtualSubscriber {
 
 #[derive(Clone)]
 pub struct Manager {
+    #[cfg(feature = "usage")]
     pub(crate) usage: Option<Arc<crate::usage::Tracker>>,
     stream_map: Arc<RwLock<HashMap<String, PeerForward>>>,
     config: ManagerConfig,
@@ -246,6 +247,7 @@ pub type Response = (RTCSessionDescription, String);
 
 impl Manager {
     pub async fn new(config: Config, cancel: CancellationToken) -> Self {
+        #[cfg(feature = "usage")]
         let usage = crate::usage::Tracker::start(&config.usage, cancel.clone())
             .await
             .expect("invalid usage configuration");
@@ -291,6 +293,7 @@ impl Manager {
         ));
 
         let manager = Manager {
+            #[cfg(feature = "usage")]
             usage,
             stream_map,
             config: cfg,
@@ -708,7 +711,10 @@ impl Manager {
             strategy,
             self.event_sender.clone(),
         );
-        *forward.internal.usage.lock().unwrap() = self.usage.clone();
+        #[cfg(feature = "usage")]
+        {
+            *forward.internal.usage.lock().unwrap() = self.usage.clone();
+        }
         forward
     }
 

@@ -5,6 +5,7 @@ use iceserver::IceServer;
 
 #[derive(Debug, Default, Clone, Deserialize, Serialize)]
 pub struct Config {
+    #[cfg(feature = "usage")]
     #[serde(default)]
     pub usage: crate::usage::Config,
     #[serde(default)]
@@ -348,6 +349,13 @@ impl Config {
                 "cascade.mode = \"pull\" cannot reach net4mqtt-discovered nodes: their *.{} addresses only resolve through liveman's own SOCKS proxy, so a pull cascade sourcing such a node will fail (use \"push\" for NAT-ed nodes)",
                 net4mqtt.domain
             );
+        }
+        // Managed TURN makes every attributed WHIP/WHEP POST depend on the
+        // usage meter being present, so a partial config must fail startup
+        // instead of failing signaling at runtime.
+        #[cfg(feature = "usage")]
+        if self.usage.default_turn.is_some() && self.usage.database.is_none() {
+            anyhow::bail!("usage.default_turn requires usage.database to be set");
         }
         Ok(())
     }

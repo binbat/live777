@@ -307,6 +307,7 @@ pub(crate) async fn request_proxy(
     mut req: Request,
     target: &Server,
 ) -> Result<Response> {
+    #[cfg(feature = "usage")]
     let managed_turn = if req.method() == http::Method::POST
         && (req.uri().path().starts_with("/whip/") || req.uri().path().starts_with("/whep/"))
         && state.config.usage.default_turn.is_some()
@@ -364,7 +365,11 @@ pub(crate) async fn request_proxy(
         .execute(req)
         .await
         .map_err(|_| AppError::RequestProxyError)?;
+    #[cfg(feature = "usage")]
     let mut res = http::Response::from(res);
+    #[cfg(not(feature = "usage"))]
+    let res = http::Response::from(res);
+    #[cfg(feature = "usage")]
     if res.status().is_success()
         && let Some(turn) = managed_turn
     {

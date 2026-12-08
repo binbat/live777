@@ -21,6 +21,12 @@ struct Tracked {
     peer: Weak<dyn PeerConnection>,
     record: Record,
 }
+/// A sampled record awaiting persistence, with its removal flag.
+struct Sample {
+    id: String,
+    record: Record,
+    finished: bool,
+}
 pub(crate) struct Tracker {
     pub journal: Journal,
     node: String,
@@ -68,9 +74,13 @@ impl Tracker {
                 tokio::select! { _=tokio::time::sleep(Duration::from_secs(2))=>{}, _=cancel.cancelled()=>break }
                 let Some(t) = weak.upgrade() else { break };
                 let ids: Vec<_> = t.peers.lock().unwrap().keys().cloned().collect();
+                let mut outcomes = Vec::new();
                 for id in ids {
-                    t.sample(&id, None).await;
+                    if let Some(outcome) = t.sample(&id, None).await {
+                        outcomes.push(outcome);
+                    }
                 }
+                t.persist(outcomes).await;
             }
         });
         Ok(Some(tracker))
@@ -139,14 +149,44 @@ impl Tracker {
         Ok(())
     }
     pub async fn finish(&self, id: &str, reason: &str) {
-        self.sample(id, Some(reason)).await;
+        if let Some(outcome) = self.sample(id, Some(reason)).await {
+            self.persist(vec![outcome]).await;
+        }
     }
-    async fn sample(&self, id: &str, reason: Option<&str>) {
-        let tracked = self.peers.lock().unwrap().get(id).cloned();
-        let Some(tracked) = tracked else { return };
+    /// Persist a checkpoint's outcomes in one transaction: with
+    /// synchronous=FULL each commit is an fsync, so per-record imports would
+    /// scale fsyncs with the peer count.
+    async fn persist(&self, outcomes: Vec<Sample>) {
+        if outcomes.is_empty() {
+            return;
+        }
+        let records = outcomes.iter().map(|o| o.record.clone()).collect();
+        match self.journal.import(records, None).await {
+            Ok(()) => {
+                for outcome in outcomes {
+                    if outcome.finished {
+                        self.peers.lock().unwrap().remove(&outcome.id);
+                    }
+                }
+            }
+            Err(_) => {
+                tracing::error!("usage checkpoint failed; records retained for retry");
+                for outcome in outcomes {
+                    let tracked = self.peers.lock().unwrap().get(&outcome.id).cloned();
+                    if let Some(tracked) = tracked {
+                        let mut t = tracked.lock().await;
+                        t.record.status = "active".into();
+                        t.record.completeness = "incomplete".into();
+                    }
+                }
+            }
+        }
+    }
+    async fn sample(&self, id: &str, reason: Option<&str>) -> Option<Sample> {
+        let tracked = self.peers.lock().unwrap().get(id).cloned()?;
         let mut t = tracked.lock().await;
         if t.record.status != "active" {
-            return;
+            return None;
         }
         let peer = t.peer.upgrade();
         if let Some(peer) = &peer {
@@ -253,17 +293,11 @@ impl Tracker {
             t.record.status = reason.unwrap_or("peer_lost").into();
         }
         t.record.price();
-        match self.journal.import(vec![t.record.clone()], None).await {
-            Ok(()) if finished => {
-                self.peers.lock().unwrap().remove(id);
-            }
-            Ok(()) => {}
-            Err(_) => {
-                tracing::error!("usage checkpoint failed; record retained for retry");
-                t.record.status = "active".into();
-                t.record.completeness = "incomplete".into();
-            }
-        }
+        Some(Sample {
+            id: id.into(),
+            record: t.record.clone(),
+            finished,
+        })
     }
     pub async fn shutdown(&self) {
         let ids: Vec<_> = self.peers.lock().unwrap().keys().cloned().collect();

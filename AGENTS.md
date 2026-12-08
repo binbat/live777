@@ -130,6 +130,8 @@ just build                                     # web + Rust release
 
 | Feature | Purpose |
 |---|---|
+| `metrics` | Prometheus `/metrics` endpoint + forwarding counters (default feature; disable with `--no-default-features` to compile counters out to no-ops) |
+| `usage` | durable per-session usage metering, TURN cost collection/credentials, operator `/api/usage` feeds; inactive unless `[usage].database` is set (see docs/usage.md) |
 | `webui` | embed static WebUI assets |
 | `cascade` | cluster cascading via `libwish` |
 | `net4mqtt` | MQTT-based tunneling |
@@ -150,7 +152,7 @@ just build                                     # web + Rust release
 | `whepwright` | Playwright-based browser WHEP test harness |
 
 Native capture/encoder features require Linux. On macOS/Windows CI the project
-builds with `source-all,webui,net4mqtt,recorder,cascade,whepwright,target-whip,target-rtp,target-rtsp`
+builds with `source-all,webui,net4mqtt,recorder,cascade,whepwright,target-whip,target-rtp,target-rtsp,usage`
 instead of `--all-features`.
 
 ### Cross-Compilation
@@ -264,7 +266,7 @@ FFmpeg, sockets, or browsers are forced serial (`serial-integration` group).
 ```bash
 # full workspace with coverage, matching the CI feature set
 cargo llvm-cov nextest --profile ci --workspace \
-  --features source-all,webui,net4mqtt,recorder,cascade,rsmpeg,whepwright,rtsp,target-whip,target-rtp,target-rtsp \
+  --features source-all,webui,net4mqtt,recorder,cascade,rsmpeg,whepwright,rtsp,target-whip,target-rtp,target-rtsp,usage \
   --lcov --output-path lcov.info
 
 # without coverage
@@ -362,7 +364,8 @@ Notes:
 - **systemd**: service units in `conf/live777.service` and
   `conf/liveman.service`.
 - **Monitoring**: `compose.monitoring.yml` brings up Prometheus + Grafana
-  scraping live777's always-on `/metrics`; scrape config in
+  scraping live777's `/metrics` (served by the default `metrics` feature);
+  scrape config in
   `conf/monitoring/prometheus.yml`, provisioned datasource and the `live777
   overview` dashboard under `conf/monitoring/grafana/`; `just monitoring-up`
   / `monitoring-down`. liveman has no Prometheus endpoint — scrape the
@@ -423,9 +426,10 @@ cycle tests; they are the fastest way to exercise a local `live777` instance.
 7. Run `cargo fmt --all -- --check`, `cargo clippy --all-targets --workspace --
    -D warnings`, and `cargo nextest run --workspace` before finishing.
 
-Resource usage: `libs/usage` owns provider-neutral measurements, versioned
-standard cost rates and a replayable SQLite journal (rusqlite 0.32 matches the
-workspace's libsqlite3-sys 0.30). `liveman/src/usage.rs` collects node records and
-Cloudflare TURN analytics; `src/bin/coturn-usage.rs` durably forwards native
-Coturn final allocation events. See [docs/usage.md](docs/usage.md). No balances,
-retail pricing, invoice allocation or automatic retention are implemented.
+Resource usage (opt-in `usage` feature): `libs/usage` owns provider-neutral
+measurements, versioned standard cost rates and a replayable SQLite journal
+(rusqlite 0.32 matches the workspace's libsqlite3-sys 0.30).
+`liveman/src/usage.rs` collects node records and Cloudflare TURN analytics;
+`src/bin/coturn-usage.rs` durably forwards native Coturn final allocation
+events. See [docs/usage.md](docs/usage.md). No balances, retail pricing,
+invoice allocation or automatic retention are implemented.

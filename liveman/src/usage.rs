@@ -7,7 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use http::{HeaderMap, StatusCode};
+use http::StatusCode;
 use live777_usage::{Context, Journal, Page, Rate, Record, now_ms};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -52,8 +52,18 @@ fn validate_turn_config(cfg: &Config) -> Result<()> {
             !provider.id().is_empty() && provider.id().len() <= 64,
             "invalid TURN provider id"
         );
+        if let TurnProvider::Coturn { urls, .. } = provider {
+            ensure!(!urls.is_empty(), "Coturn provider without TURN urls");
+        }
     }
     if let Some(id) = &cfg.default_turn {
+        // Managed TURN makes every attributed WHIP/WHEP POST depend on the
+        // meter; a partial config must fail startup instead of failing
+        // signaling at runtime.
+        ensure!(
+            cfg.database.is_some(),
+            "usage.default_turn requires usage.database"
+        );
         ensure!(
             cfg.turns.iter().any(|p| p.id() == id),
             "unknown default TURN provider"
@@ -68,11 +78,11 @@ pub(crate) struct Meter {
 }
 impl Meter {
     pub fn open(cfg: &Config) -> Result<Option<Self>> {
+        validate_turn_config(cfg)?;
         let Some(path) = &cfg.database else {
             return Ok(None);
         };
         let rates = live777_usage::load_rates(cfg.rates_file.as_deref())?;
-        validate_turn_config(cfg)?;
         Ok(Some(Self {
             journal: Journal::open(path)?,
             rates: Arc::new(rates),
@@ -286,12 +296,8 @@ pub struct CoturnSnapshot {
     pub peer_ingress_bytes: Option<u64>,
     pub peer_egress_bytes: Option<u64>,
 }
-async fn ingest_coturn(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Json(r): Json<CoturnSnapshot>,
-) -> Response {
-    if !operator(&s) || headers.get("content-type").is_none() {
+async fn ingest_coturn(State(s): State<AppState>, Json(r): Json<CoturnSnapshot>) -> Response {
+    if !operator(&s) {
         return StatusCode::FORBIDDEN.into_response();
     }
     match import_coturn(&s, r).await {
@@ -321,6 +327,15 @@ async fn import_coturn(s: &AppState, r: CoturnSnapshot) -> Result<()> {
             .1,
     )?;
     let mut record = coturn_record(scope, &r)?;
+    // A replayed snapshot was already applied; leave the record and the
+    // marker revision untouched instead of churning the feed.
+    if m.journal
+        .get(&record.id)
+        .await?
+        .is_some_and(|old| old.revision >= r.revision)
+    {
+        return Ok(());
+    }
     m.price(&mut record).await?;
     // The scope marker is diagnostic only; allocation records carry the cost.
     if let Some(mut marker) = m.journal.get(&format!("turn-scope:{}", r.scope_id)).await? {
@@ -567,16 +582,27 @@ async fn collect_cloudflare(s: &AppState) -> Result<()> {
         let Some(mut record) = m.journal.get(&id).await? else {
             continue;
         };
+        let completeness = if now_ms() < scope.started_at_ms + 30_000 {
+            "pending"
+        } else {
+            "complete"
+        };
+        let ended_at = (now_ms() > scope.expires_at_ms).then_some(scope.expires_at_ms);
+        // Analytics is polled every few seconds for the whole scope lifetime;
+        // skip the import (and its revision) when nothing observed changed.
+        let unchanged = record.status == "provider_reported"
+            && record.completeness == completeness
+            && record.ended_at_ms == ended_at
+            && record.measurements.get("turn.client.ingress.bytes") == Some(&ingress)
+            && record.measurements.get("turn.client.egress.bytes") == Some(&egress);
+        if unchanged {
+            continue;
+        }
         record.revision += 1;
         record.observed_at_ms = now_ms();
         record.model = "cloudflare-turn".into();
         record.status = "provider_reported".into();
-        record.completeness = if now_ms() < scope.started_at_ms + 30_000 {
-            "pending"
-        } else {
-            "complete"
-        }
-        .into();
+        record.completeness = completeness.into();
         record.accounting_boundary =
             "cloudflare-turn-client-transport-including-turn-overhead".into();
         record
@@ -585,9 +611,7 @@ async fn collect_cloudflare(s: &AppState) -> Result<()> {
         record
             .measurements
             .insert("turn.client.egress.bytes".into(), egress);
-        if now_ms() > scope.expires_at_ms {
-            record.ended_at_ms = Some(scope.expires_at_ms);
-        }
+        record.ended_at_ms = ended_at;
         // A stable analytics response is still not a provider invoice.
         m.price(&mut record).await?;
         m.journal.import(vec![record], None).await?;
@@ -648,13 +672,25 @@ mod tests {
         let mut unknown_default = cfg.clone();
         unknown_default.default_turn = Some("missing".into());
         assert!(Meter::open(&unknown_default).is_err());
-        let mut empty_id = cfg;
+        // Managed TURN without a journal would fail attributed signaling at
+        // runtime, so the partial config is rejected up front.
+        let mut no_database = cfg.clone();
+        no_database.database = None;
+        assert!(Meter::open(&no_database).is_err());
+        let mut empty_id = cfg.clone();
         empty_id.turns[0] = TurnProvider::Coturn {
             id: String::new(),
-            urls: vec![],
+            urls: vec!["turn:relay.test:3478".into()],
             secret_env: "TURN_SECRET".into(),
         };
         assert!(Meter::open(&empty_id).is_err());
+        let mut no_urls = cfg;
+        no_urls.turns[0] = TurnProvider::Coturn {
+            id: "relay".into(),
+            urls: vec![],
+            secret_env: "TURN_SECRET".into(),
+        };
+        assert!(Meter::open(&no_urls).is_err());
     }
 
     #[test]

@@ -6,6 +6,11 @@ All endpoints require configured authentication and a wildcard operator token.
 No statistics endpoint exposes SDP, candidate addresses or TURN credentials.
 Usage endpoints bypass HTTP body trace logging, including credential issuance.
 
+Everything on this page is compiled only with the `usage` feature (`--features
+usage`); it is off by default and active only where `[usage].database` is set.
+Without the feature, WHIP/WHEP signaling is byte-identical to a build before
+metering existed.
+
 ## Liveion
 
 ```toml
@@ -20,7 +25,9 @@ node_id = "edge-1" # stable, unique node identity
 `resourceId`, `participantId`, `purpose`, and `operationId`. Values are opaque
 ASCII identifiers (128 bytes each); metadata grants no permissions. Application
 proxies must replace browser-supplied metadata with server-authorized values.
-The record retains session/stream/role, node/boot identities and close reason.
+When metering is enabled, a malformed header is a fail-closed `400`; when
+disabled, the header is ignored. The record retains session/stream/role,
+node/boot identities and close reason.
 
 Measurements are cumulative:
 
@@ -40,7 +47,8 @@ transport totals, excluded from path counters; the residual is not advertised
 as an exact STUN-only measurement. Candidate-pair counter resets mark the
 record incomplete rather than attributing an entire session to its last path.
 
-Checkpoints run every two seconds, outside RTP forwarding. Every registered
+Checkpoints run every two seconds, outside RTP forwarding, persisting all
+sampled records in one SQLite transaction. Every registered
 publisher/subscriber (including cascade peers) is sampled and finalized through
 the shared removal funnels; explicit deletion, replacement, timeout and stream
 teardown retain records. Graceful shutdown closes and samples remaining peers.
@@ -107,6 +115,9 @@ meetings. Cloudflare gets `customIdentifier=scopeId`; Coturn gets an expiring
 `timestamp:scopeId` username. A scope may have several allocations.
 When `default_turn` is set, attributed WHIP/WHEP requests through liveman
 receive managed TURN credentials in their ICE Link headers automatically.
+`default_turn` requires `[usage].database`; liveman refuses to start with a
+partial config, and attributed signaling depends on the TURN provider being
+reachable (unattributed requests retain legacy ICE behavior).
 For clients requiring ICE servers before the offer, call the credential API
 first. Unattributed requests retain legacy ICE behavior.
 
