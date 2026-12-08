@@ -73,7 +73,6 @@ pub struct Record {
     pub feature: String,
     pub provider: String,
     pub model: String,
-    pub provider_request_id: String,
     pub node_id: String,
     pub boot_id: String,
     pub session_id: String,

@@ -19,9 +19,10 @@ pub async fn print_request_response(
     let method = req.method().clone();
     let uri = req.uri().clone();
 
-    // Metering endpoints can issue TURN credentials; do not buffer or trace
-    // their request/response bodies, even with trace logging enabled.
-    if ["/api/usage", "/whip/", "/whep/", "/session/"]
+    // Credentials must never be buffered or traced, even with trace logging
+    // enabled: `/api/usage` issues TURN credentials in response bodies, and
+    // proxied WHIP/WHEP responses carry ICE credentials in Link headers.
+    if ["/api/usage", "/whip/", "/whep/"]
         .iter()
         .any(|prefix| uri.path().starts_with(prefix))
     {

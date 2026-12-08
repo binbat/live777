@@ -216,7 +216,7 @@ pub(crate) async fn credentials(state: &AppState, r: CredentialsRequest) -> Resu
         accounting_boundary: "turn-client-transport-provider-defined".into(),
         ..Default::default()
     };
-    meter.journal.import(vec![record], None).await?;
+    meter.journal.import(vec![record]).await?;
     Ok(Credentials {
         scope_id: scope.id,
         ice_servers: servers,
@@ -340,14 +340,14 @@ async fn import_coturn(s: &AppState, r: CoturnSnapshot) -> Result<()> {
     {
         return Ok(());
     }
-    // The scope marker is diagnostic only; allocation records carry the cost.
+    // The scope marker is diagnostic only; allocation records carry the usage.
     if let Some(mut marker) = m.journal.get(&format!("turn-scope:{}", r.scope_id)).await? {
         marker.revision += 1;
         marker.status = "observed".into();
         marker.completeness = "not_applicable".into();
-        m.journal.import(vec![record, marker], None).await?;
+        m.journal.import(vec![record, marker]).await?;
     } else {
-        m.journal.import(vec![record], None).await?;
+        m.journal.import(vec![record]).await?;
     }
     Ok(())
 }
@@ -515,7 +515,6 @@ async fn collect_nodes(s: &AppState) -> Result<()> {
                 m.journal
                     .import_with_state(
                         page.records,
-                        None,
                         vec![
                             (identity_key, page.journal_id),
                             (format!("node-cursor:{source}"), page.cursor.to_string()),
@@ -614,7 +613,7 @@ async fn collect_cloudflare(s: &AppState) -> Result<()> {
             .insert("turn.client.egress.bytes".into(), egress);
         record.ended_at_ms = ended_at;
         // A stable analytics response is still not a provider invoice.
-        m.journal.import(vec![record], None).await?;
+        m.journal.import(vec![record]).await?;
     }
     Ok(())
 }

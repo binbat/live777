@@ -1,5 +1,6 @@
 //! Durable Coturn usage companion: forwards native Coturn final allocation
-//! events from Redis to liveman with a durable local outbox. See docs/usage.md.
+//! events from Redis to liveman with a durable local outbox. See
+//! docs/guide/usage.md.
 use clap::Parser;
 
 #[derive(Parser, Debug)]

@@ -1396,7 +1396,7 @@ async fn liveman_collects_attributed_node_usage() {
     let token = "usage-cluster-test-token";
     let mut node = liveion::config::Config::default();
     node.usage.database = Some(tmp.path().join("node.wal").display().to_string());
-    node.usage.node_id = "cost-edge".into();
+    node.usage.node_id = "usage-edge".into();
     node.auth.tokens = vec![token.into()];
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let node_addr = listener.local_addr().unwrap();
@@ -1435,7 +1435,7 @@ async fn liveman_collects_attributed_node_usage() {
                     > 5000
             })
         }) {
-            assert_eq!(r["nodeId"], "cost-edge");
+            assert_eq!(r["nodeId"], "usage-edge");
             assert!(
                 r["context"]["participantId"]
                     .as_str()

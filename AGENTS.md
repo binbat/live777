@@ -131,7 +131,7 @@ just build                                     # web + Rust release
 | Feature | Purpose |
 |---|---|
 | `metrics` | Prometheus `/metrics` endpoint + forwarding counters (default feature; disable with `--no-default-features` to compile counters out to no-ops) |
-| `usage` | durable per-session usage metering, TURN cost collection/credentials, operator `/api/usage` feeds; inactive unless `[usage].database` is set (see docs/guide/usage.md) |
+| `usage` | durable per-session usage metering, TURN usage collection and credential issuance, operator `/api/usage` feeds; on liveion inactive unless `[usage].database` is set, on liveman always active via `database.url` (see docs/guide/usage.md) |
 | `webui` | embed static WebUI assets |
 | `cascade` | cluster cascading via `libwish` |
 | `net4mqtt` | MQTT-based tunneling |

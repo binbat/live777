@@ -70,7 +70,6 @@ impl Journal {
             "CREATE INDEX IF NOT EXISTS usage_sequence ON usage_records(sequence)",
             "CREATE INDEX IF NOT EXISTS usage_resource ON usage_records(resource)",
             "CREATE TABLE IF NOT EXISTS usage_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
-            "CREATE TABLE IF NOT EXISTS usage_cursors (source TEXT PRIMARY KEY, cursor BIGINT NOT NULL)",
         ];
         for s in schema {
             db.execute(Statement::from_string(backend, s)).await?;
@@ -141,20 +140,14 @@ impl Journal {
             None => Ok(None),
         }
     }
-    /// Import source revisions atomically. Replays and out-of-order updates are
-    /// ignored; the cursor is advanced in the SAME transaction as the records.
-    pub async fn import(
-        &self,
-        records: Vec<Record>,
-        source_cursor: Option<(String, u64)>,
-    ) -> Result<()> {
-        self.import_with_state(records, source_cursor, Vec::new())
-            .await
+    /// Import source revisions atomically; replays and out-of-order updates
+    /// are ignored. Node cursors ride `usage_state` via `import_with_state`.
+    pub async fn import(&self, records: Vec<Record>) -> Result<()> {
+        self.import_with_state(records, Vec::new()).await
     }
     pub async fn import_with_state(
         &self,
         records: Vec<Record>,
-        source_cursor: Option<(String, u64)>,
         state: Vec<(String, String)>,
     ) -> Result<()> {
         let txn = self.db.begin().await?;
@@ -211,30 +204,8 @@ impl Journal {
             ))
             .await?;
         }
-        if let Some((source, cursor)) = source_cursor {
-            txn.execute(stmt(
-                "INSERT INTO usage_cursors VALUES(?1,?2) ON CONFLICT(source) DO UPDATE SET cursor=MAX(cursor,excluded.cursor)",
-                vec![v_str(source), v_u64(cursor)],
-            ))
-            .await?;
-        }
         txn.commit().await?;
         Ok(())
-    }
-    /// Part of the shared journal contract; liveman tracks node cursors via
-    /// `states` instead, so this is unused here but kept for parity.
-    #[allow(dead_code)]
-    pub async fn cursor(&self, source: &str) -> Result<u64> {
-        let row = self
-            .query(
-                "SELECT cursor FROM usage_cursors WHERE source=?1",
-                vec![v_str(source.into())],
-            )
-            .await?;
-        match row.first() {
-            Some(r) => Ok(r.try_get::<i64>("", "cursor")? as u64),
-            None => Ok(0),
-        }
     }
     pub async fn page(&self, after: u64, resource: Option<String>, limit: usize) -> Result<Page> {
         ensure!(after <= i64::MAX as u64, "invalid cursor");
@@ -299,7 +270,6 @@ mod tests {
                 record("b", 1, "two"),
                 record("c", 1, "one"),
             ],
-            Some(("source".into(), 10)),
             vec![("identity".into(), "old".into())],
         )
         .await
@@ -316,18 +286,16 @@ mod tests {
         assert!(
             db.import_with_state(
                 vec![record("bad", 0, "one")],
-                Some(("source".into(), 99)),
                 vec![("identity".into(), "new".into())]
             )
             .await
             .is_err()
         );
-        assert_eq!(db.cursor("source").await.unwrap(), 10);
         assert_eq!(db.states("identity").await.unwrap()[0].1, "old");
     }
 
     #[tokio::test]
-    async fn replay_restart_and_cursor_are_idempotent() {
+    async fn replay_and_restart_are_idempotent() {
         let tmp = tempfile::tempdir().unwrap();
         let path = format!(
             "sqlite://{}?mode=rwc",
@@ -335,18 +303,16 @@ mod tests {
         );
         let db = Database::connect(&path).await.unwrap();
         let db = Journal::open(db).await.unwrap();
-        db.import(vec![record("one", 1, "one")], Some(("node".into(), 7)))
-            .await
-            .unwrap();
-        db.import(vec![record("one", 1, "one")], Some(("node".into(), 6)))
-            .await
-            .unwrap();
-        assert_eq!(db.cursor("node").await.unwrap(), 7);
+        db.import(vec![record("one", 1, "one")]).await.unwrap();
+        db.import(vec![record("one", 1, "one")]).await.unwrap();
+        let page = db.page(0, None, 10).await.unwrap();
+        assert_eq!(page.records.len(), 1);
+        assert_eq!(page.records[0].revision, 1);
         let first = db.page(0, None, 1).await.unwrap();
         assert_eq!(first.records.len(), 1);
         let mut r = record("one", 2, "one");
         r.measurements.insert("bytes".into(), 42);
-        db.import(vec![r], None).await.unwrap();
+        db.import(vec![r]).await.unwrap();
         drop(db);
         let db = Database::connect(&path).await.unwrap();
         let db = Journal::open(db).await.unwrap();

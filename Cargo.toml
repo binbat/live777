@@ -195,7 +195,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 default = ["metrics"]
 # Prometheus /metrics endpoint and its forwarding-path counters.
 metrics = ["liveion/metrics"]
-# Durable per-session usage metering, TURN cost collection and credential
+# Durable per-session usage metering, TURN usage collection and credential
 # issuance, and the operator /api/usage feeds (see docs/guide/usage.md).
 usage = ["liveion/usage", "liveman/usage"]
 source = ["liveion/source"]

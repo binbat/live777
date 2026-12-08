@@ -158,9 +158,8 @@ impl Tracker {
             self.persist(vec![outcome]).await;
         }
     }
-    /// Persist a checkpoint's outcomes in one transaction: with
-    /// synchronous=FULL each commit is an fsync, so per-record imports would
-    /// scale fsyncs with the peer count.
+    /// Persist a checkpoint's outcomes in one batch: the WAL fsyncs once per
+    /// append, so per-record imports would scale fsyncs with the peer count.
     async fn persist(&self, outcomes: Vec<Sample>) {
         if outcomes.is_empty() {
             return;
