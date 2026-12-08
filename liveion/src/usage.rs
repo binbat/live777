@@ -34,7 +34,15 @@ pub(crate) struct Tracker {
     peers: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Tracked>>>>,
 }
 impl Tracker {
-    pub async fn start(cfg: &Config, cancel: CancellationToken) -> Result<Option<Arc<Self>>> {
+    /// Start tracking with an optional shared tick: when the caller supplies a
+    /// stats-tick watcher, checkpoints ride that cadence (the manager's 2 s
+    /// stats tick) instead of a private timer — one sampling pipeline feeding
+    /// both the metrics and the usage plane.
+    pub async fn start(
+        cfg: &Config,
+        cancel: CancellationToken,
+        tick: Option<tokio::sync::watch::Receiver<u64>>,
+    ) -> Result<Option<Arc<Self>>> {
         let Some(path) = &cfg.database else {
             return Ok(None);
         };
@@ -70,8 +78,23 @@ impl Tracker {
         });
         let weak = Arc::downgrade(&tracker);
         tokio::spawn(async move {
+            let mut tick = tick;
             loop {
-                tokio::select! { _=tokio::time::sleep(Duration::from_secs(2))=>{}, _=cancel.cancelled()=>break }
+                match &mut tick {
+                    Some(rx) => {
+                        tokio::select! {
+                            result = rx.changed() => {
+                                if result.is_err() {
+                                    break;
+                                }
+                            }
+                            _ = cancel.cancelled() => break,
+                        }
+                    }
+                    None => {
+                        tokio::select! { _=tokio::time::sleep(Duration::from_secs(2))=>{}, _=cancel.cancelled()=>break }
+                    }
+                }
                 let Some(t) = weak.upgrade() else { break };
                 let ids: Vec<_> = t.peers.lock().unwrap().keys().cloned().collect();
                 let mut outcomes = Vec::new();
@@ -410,7 +433,7 @@ mod tests {
     async fn tracker_is_optional_requires_node_identity_and_recovers_active_rows() {
         let cancel = CancellationToken::new();
         assert!(
-            Tracker::start(&Config::default(), cancel.clone())
+            Tracker::start(&Config::default(), cancel.clone(), None)
                 .await
                 .unwrap()
                 .is_none()
@@ -419,7 +442,11 @@ mod tests {
             database: Some("ignored".into()),
             ..Default::default()
         };
-        assert!(Tracker::start(&missing_id, cancel.clone()).await.is_err());
+        assert!(
+            Tracker::start(&missing_id, cancel.clone(), None)
+                .await
+                .is_err()
+        );
 
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("usage.wal");
@@ -440,6 +467,7 @@ mod tests {
                 node_id: "node".into(),
             },
             cancel,
+            None,
         )
         .await
         .unwrap()

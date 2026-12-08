@@ -499,7 +499,8 @@ append-only journal (fsynced frames; ack-driven segment truncation; no
 database dependency) when built with the `usage` feature and
 `[usage].database` plus a stable `node_id` are set. Peer registration and
 removal in `forward/internal.rs` cover WHIP/WHEP and cascade lifetimes.
-Checkpoint ticks persist all sampled records in one fsynced batch.
+Checkpoint ticks ride the manager stats tick (one 2 s sampling loop shared
+with the metrics plane) and persist all sampled records in one fsynced batch.
 `GET /api/usage` is an authenticated operator feed; never expose
 raw getStats (which contains addresses and ICE credentials). See
 `docs/guide/usage.md` for counter boundaries, path/reset limitations, restart

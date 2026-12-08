@@ -62,8 +62,9 @@ transport totals, excluded from path counters; the residual is not advertised
 as an exact STUN-only measurement. Candidate-pair counter resets mark the
 record incomplete rather than attributing an entire session to its last path.
 
-Checkpoints run every two seconds, outside RTP forwarding, persisting all
-sampled records as one fsynced batch of frames per tick. Every registered
+Checkpoints ride the manager's two-second stats tick — one sampling loop
+feeding both the metrics and the usage plane — persisting all sampled
+records as one fsynced batch of frames per tick. Every registered
 publisher/subscriber (including cascade peers) is sampled and finalized through
 the shared removal funnels; explicit deletion, replacement, timeout and stream
 teardown retain records. Graceful shutdown closes and samples remaining peers.

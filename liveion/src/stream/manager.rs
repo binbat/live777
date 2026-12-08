@@ -247,8 +247,11 @@ pub type Response = (RTCSessionDescription, String);
 
 impl Manager {
     pub async fn new(config: Config, cancel: CancellationToken) -> Self {
+        let (stats_version, _) = watch::channel(0u64);
         #[cfg(feature = "usage")]
-        let usage = crate::usage::Tracker::start(&config.usage, cancel.clone())
+        let stats_rx = stats_version.subscribe();
+        #[cfg(feature = "usage")]
+        let usage = crate::usage::Tracker::start(&config.usage, cancel.clone(), Some(stats_rx))
             .await
             .expect("invalid usage configuration");
         let cfg = ManagerConfig::from_config(config.clone());
@@ -282,7 +285,6 @@ impl Manager {
             cancel.clone(),
         ));
 
-        let (stats_version, _) = watch::channel(0u64);
         let virtual_subscribers: Arc<RwLock<HashMap<String, Vec<VirtualSubscriber>>>> =
             Default::default();
         tokio::spawn(Self::stats_tick(
