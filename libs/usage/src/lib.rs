@@ -1,14 +1,24 @@
 //! Provider-neutral, replayable resource measurements and standard usage costs.
 //! No wallets, retail markups, currency conversion or invoice allocation.
-use anyhow::{Context as _, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, params};
+//!
+//! Two storage backends share these types:
+//! - [`wal`]: the thin edge journal — append-only segments, one fsync per
+//!   batch, self-cleaning via consumer acks. Used by liveion nodes.
+//! - [`Journal`] (`sqlite-journal` feature): the thick center database —
+//!   upsert/idempotent imports, indexed paging, cursor+data atomic commits.
+//!   Used by liveman.
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    path::Path,
-    sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+#[cfg(feature = "sqlite-journal")]
+mod journal;
+pub mod wal;
+#[cfg(feature = "sqlite-journal")]
+pub use journal::Journal;
 
 pub fn load_rates(path: Option<&str>) -> Result<Vec<Rate>> {
     let Some(path) = path else {
@@ -204,139 +214,6 @@ pub struct Page {
     pub warnings: Vec<String>,
 }
 
-/// Current cumulative records, ordered by the last committed change. Updates
-/// replace a record; consumers upsert by id/revision, never add snapshots.
-#[derive(Clone)]
-pub struct Journal(Arc<Mutex<Connection>>, Arc<str>);
-impl Journal {
-    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
-        if path != Path::new(":memory:")
-            && let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        let db = Connection::open(path)?;
-        db.busy_timeout(std::time::Duration::from_secs(5))?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
-          CREATE TABLE IF NOT EXISTS usage_meta (id INTEGER PRIMARY KEY CHECK(id=1), sequence INTEGER NOT NULL);
-          INSERT OR IGNORE INTO usage_meta VALUES(1,0);
-          CREATE TABLE IF NOT EXISTS usage_records (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, sequence INTEGER NOT NULL, resource TEXT NOT NULL, body TEXT NOT NULL);
-          CREATE INDEX IF NOT EXISTS usage_sequence ON usage_records(sequence);
-          CREATE INDEX IF NOT EXISTS usage_resource ON usage_records(resource);
-          CREATE TABLE IF NOT EXISTS usage_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-          CREATE TABLE IF NOT EXISTS usage_cursors (source TEXT PRIMARY KEY, cursor INTEGER NOT NULL);")?;
-        db.execute(
-            "INSERT OR IGNORE INTO usage_state VALUES('journal-id',lower(hex(randomblob(16))))",
-            [],
-        )?;
-        let identity: String = db.query_row(
-            "SELECT value FROM usage_state WHERE key='journal-id'",
-            [],
-            |r| r.get(0),
-        )?;
-        Ok(Self(Arc::new(Mutex::new(db)), identity.into()))
-    }
-    async fn run<T: Send + 'static>(
-        &self,
-        f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        let db = self.0.clone();
-        tokio::task::spawn_blocking(move || {
-            f(&mut *db
-                .lock()
-                .map_err(|_| anyhow::anyhow!("usage database poisoned"))?)
-        })
-        .await?
-    }
-    pub async fn set_state(&self, key: &str, value: &str) -> Result<()> {
-        let key = key.to_string();
-        let value = value.to_string();
-        self.run(move |db| {db.execute("INSERT INTO usage_state VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![key,value])?;Ok(())}).await
-    }
-    pub async fn states(&self, prefix: &str) -> Result<Vec<(String, String)>> {
-        let prefix = prefix.to_string();
-        self.run(move |db| {
-            let mut stmt =
-                db.prepare("SELECT key,value FROM usage_state WHERE substr(key,1,length(?1))=?1")?;
-            Ok(stmt
-                .query_map([prefix], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<Vec<_>>>()?)
-        })
-        .await
-    }
-    pub async fn get(&self, id: &str) -> Result<Option<Record>> {
-        let id = id.to_string();
-        self.run(move |db| {
-            let body: Option<String> = db
-                .query_row("SELECT body FROM usage_records WHERE id=?", [id], |r| {
-                    r.get(0)
-                })
-                .optional()?;
-            body.map(|s| serde_json::from_str(&s).context("invalid stored usage"))
-                .transpose()
-        })
-        .await
-    }
-    /// Import source revisions atomically. Replays and out-of-order updates are
-    /// ignored; the cursor is advanced in the SAME transaction as the records.
-    pub async fn import(
-        &self,
-        records: Vec<Record>,
-        source_cursor: Option<(String, u64)>,
-    ) -> Result<()> {
-        self.import_with_state(records, source_cursor, Vec::new())
-            .await
-    }
-    pub async fn import_with_state(
-        &self,
-        records: Vec<Record>,
-        source_cursor: Option<(String, u64)>,
-        state: Vec<(String, String)>,
-    ) -> Result<()> {
-        self.run(move |db| {
-            let tx = db.transaction()?;
-            for (key,value) in state {tx.execute("INSERT INTO usage_state VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![key,value])?;}
-            for record in records {
-                ensure!(!record.id.is_empty() && record.revision > 0, "invalid usage record identity");
-                record.context.validate()?;
-                let old: Option<u64> = tx.query_row("SELECT revision FROM usage_records WHERE id=?", [&record.id], |r| r.get(0)).optional()?;
-                if old.is_some_and(|v| v >= record.revision) { continue; }
-                let seq: u64 = tx.query_row("UPDATE usage_meta SET sequence=sequence+1 WHERE id=1 RETURNING sequence", [], |r| r.get(0))?;
-                tx.execute("INSERT INTO usage_records VALUES(?1,?2,?3,?4,?5) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,sequence=excluded.sequence,resource=excluded.resource,body=excluded.body", params![record.id, record.revision, seq, record.context.resource_id, serde_json::to_string(&record)?])?;
-            }
-            if let Some((source,cursor)) = source_cursor { tx.execute("INSERT INTO usage_cursors VALUES(?1,?2) ON CONFLICT(source) DO UPDATE SET cursor=MAX(cursor,excluded.cursor)", params![source,cursor])?; }
-            tx.commit()?; Ok(())
-        }).await
-    }
-    pub async fn cursor(&self, source: &str) -> Result<u64> {
-        let source = source.to_string();
-        self.run(move |db| {
-            Ok(db
-                .query_row(
-                    "SELECT cursor FROM usage_cursors WHERE source=?",
-                    [source],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .unwrap_or(0))
-        })
-        .await
-    }
-    pub async fn page(&self, after: u64, resource: Option<String>, limit: usize) -> Result<Page> {
-        ensure!(after <= i64::MAX as u64, "invalid cursor");
-        let limit = limit.clamp(1, 1000);
-        let identity = self.1.to_string();
-        self.run(move |db| {
-            let mut statement = db.prepare("SELECT sequence,body FROM usage_records WHERE sequence>?1 AND (?2 IS NULL OR resource=?2) ORDER BY sequence LIMIT ?3")?;
-            let rows = statement.query_map(params![after,resource,limit+1], |r| Ok((r.get::<_,u64>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            let more = rows.len()>limit; let mut page = Page { cursor: after, has_more: more, records: Vec::new(), journal_id: identity, warnings: Vec::new() };
-            for (seq, body) in rows.into_iter().take(limit) { page.cursor=seq; page.records.push(serde_json::from_str(&body)?); }
-            Ok(page)
-        }).await
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -425,86 +302,6 @@ mod tests {
         assert_eq!(record.cost_status, "incomplete");
     }
 
-    #[tokio::test]
-    async fn journal_filters_pages_caps_limits_and_rolls_back_invalid_batches() {
-        let db = Journal::open(":memory:").unwrap();
-        let mut records = Vec::new();
-        for (id, resource) in [("a", "one"), ("b", "two"), ("c", "one")] {
-            records.push(Record {
-                id: id.into(),
-                revision: 1,
-                context: Context {
-                    resource_id: resource.into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            });
-        }
-        db.import_with_state(
-            records,
-            Some(("source".into(), 10)),
-            vec![("identity".into(), "old".into())],
-        )
-        .await
-        .unwrap();
-        let page = db.page(0, Some("one".into()), 1).await.unwrap();
-        assert_eq!(page.records.len(), 1);
-        assert!(page.has_more);
-        assert!(db.page(u64::MAX, None, 5).await.is_err());
-        assert!(db.page(0, None, 0).await.unwrap().records.len() <= 1);
-        assert_eq!(
-            db.states("ident").await.unwrap(),
-            vec![("identity".into(), "old".into())]
-        );
-        let bad = Record {
-            id: "bad".into(),
-            revision: 0,
-            ..Default::default()
-        };
-        assert!(
-            db.import_with_state(
-                vec![bad],
-                Some(("source".into(), 99)),
-                vec![("identity".into(), "new".into())]
-            )
-            .await
-            .is_err()
-        );
-        assert_eq!(db.cursor("source").await.unwrap(), 10);
-        assert_eq!(db.states("identity").await.unwrap()[0].1, "old");
-    }
-    #[tokio::test]
-    async fn replay_restart_and_cursor_are_idempotent() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("usage.db");
-        let db = Journal::open(&path).unwrap();
-        let mut record = Record {
-            id: "one".into(),
-            revision: 1,
-            ..Default::default()
-        };
-        db.import(vec![record.clone()], Some(("node".into(), 7)))
-            .await
-            .unwrap();
-        db.import(vec![record.clone()], Some(("node".into(), 6)))
-            .await
-            .unwrap();
-        assert_eq!(db.cursor("node").await.unwrap(), 7);
-        let first = db.page(0, None, 1).await.unwrap();
-        assert_eq!(first.records.len(), 1);
-        record.revision = 2;
-        record.measurements.insert("bytes".into(), 42);
-        db.import(vec![record], None).await.unwrap();
-        drop(db);
-        let db = Journal::open(path).unwrap();
-        let next = db.page(first.cursor, None, 1).await.unwrap();
-        assert_eq!(next.records.len(), 1);
-        assert_eq!(next.records[0].measurements["bytes"], 42);
-        assert_eq!(
-            db.page(next.cursor, None, 1).await.unwrap().records.len(),
-            0
-        );
-    }
     #[test]
     fn costs_freeze_rates_and_do_not_sum_token_subsets() {
         let r = Rate {

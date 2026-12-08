@@ -15,12 +15,22 @@ metering existed.
 
 ```toml
 [usage]
-database = "/data/liveion-usage.sqlite"
+database = "/data/liveion-usage.wal" # append-only journal directory
 node_id = "edge-1" # stable, unique node identity
 ```
 
 `GET /api/usage?cursor=0&limit=256` returns `records`, `cursor`, `hasMore`,
 `journalId`, and `warnings`. Optional `resourceId` filters the results.
+Optional `ack` is the consumer's committed cursor: journal segments fully
+below it are deleted on the next poll, so an acknowledged consumer shrinks
+the edge journal instead of growing it forever. A journal nobody acks is
+capped at 64 segments; the oldest un-acked segments are dropped with a
+warning rather than filling the disk. `journalId` comes from a `generation`
+file in the journal directory: replacing the directory creates a new identity
+and consumers replay from zero. The journal is append-only frames
+(`len/seq/JSON` per record) fsynced once per batch; a torn tail from an
+interrupted write is truncated at startup, and the cursor is the logical
+frame sequence, so deletion never renumbers anything.
 `X-Live777-Usage` on a WHIP/WHEP POST is a JSON object containing optional
 `resourceId`, `participantId`, `purpose`, and `operationId`. Values are opaque
 ASCII identifiers (128 bytes each); metadata grants no permissions. Application
@@ -48,11 +58,11 @@ as an exact STUN-only measurement. Candidate-pair counter resets mark the
 record incomplete rather than attributing an entire session to its last path.
 
 Checkpoints run every two seconds, outside RTP forwarding, persisting all
-sampled records in one SQLite transaction. Every registered
+sampled records as one fsynced batch of frames per tick. Every registered
 publisher/subscriber (including cascade peers) is sampled and finalized through
 the shared removal funnels; explicit deletion, replacement, timeout and stream
 teardown retain records. Graceful shutdown closes and samples remaining peers.
-Abrupt termination can lose the checkpoint tail. On restart old active rows
+Abrupt termination can lose the un-flushed tail. On restart old active rows
 become `interrupted/incomplete`, not zero. Reconnects have new session IDs.
 Pair history depends on the underlying stack retaining its candidate counters;
 this is not a lossless packet-by-packet path event log.
@@ -83,15 +93,18 @@ secret_env = "COTURN_SHARED_SECRET"
 
 Configure `[usage]` on every node. Liveman polls all known nodes, including
 dynamically discovered ones, every five seconds. Data and source cursor/identity
-commit atomically. Unavailable nodes leave a warning on the unified API; a
-successful API request is not proof all nodes were collected. Nodes with
-replaced databases have a new journal ID and are replayed from zero.
+commit atomically; the committed cursor is passed back as the node's retention
+ack, so acknowledged journals stay small. Unavailable nodes leave a warning on
+the unified API; a successful API request is not proof all nodes were
+collected. Nodes with replaced journal directories have a new journal ID and
+are replayed from zero — and never ack old-generation data away.
 
 `GET /api/usage` has the same wire format. Updates replace the same record by
 ID/revision. Never add successive snapshots or sum node and liveman views.
-The SQLite journal retains the latest cumulative version of every record; it
-has no automatic retention deletion. Back up the database and manage storage
-explicitly. Consumers may replay from zero. Keep this operator API internal.
+The center SQLite journal retains the latest cumulative version of every
+record; it has no automatic retention deletion. Back up the database and
+manage storage explicitly. Consumers may replay from zero. Keep this operator
+API internal.
 
 Cascade sessions have `feature=cascade`, separate node identities and
 credential-stripped source/destination origins when known. Charge or allocate

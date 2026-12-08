@@ -481,12 +481,15 @@ async fn collect_nodes(s: &AppState) -> Result<()> {
                 .and_then(|(_, v)| v.parse().ok())
                 .unwrap_or(0);
             // Drain bounded pages per pass; a busy node cannot starve others.
+            // The committed cursor doubles as the retention ack: the node
+            // deletes journal segments fully below it, so acknowledged data
+            // shrinks the edge journal instead of growing it forever.
             for _ in 0..8 {
                 let response = s
                     .client
                     .get(format!("{}/api/usage", node.url.trim_end_matches('/')))
                     .bearer_auth(&node.token)
-                    .query(&[("cursor", cursor.to_string())])
+                    .query(&[("cursor", cursor.to_string()), ("ack", cursor.to_string())])
                     .send()
                     .await?;
                 ensure!(response.status().is_success(), "node usage unavailable");
@@ -498,7 +501,8 @@ async fn collect_nodes(s: &AppState) -> Result<()> {
                     .find(|(k, _)| k == &identity_key)
                     .map(|(_, v)| v);
                 if previous.as_deref() != Some(page.journal_id.as_str()) {
-                    // A replaced node database has an unrelated cursor space.
+                    // A replaced node journal has an unrelated cursor space;
+                    // replay from zero and NEVER ack old-generation data away.
                     let response = s
                         .client
                         .get(format!("{}/api/usage", node.url.trim_end_matches('/')))

@@ -1,6 +1,6 @@
 //! Durable per-peer usage. Sampling is outside the RTP forwarding hot path.
 use anyhow::{Result, ensure};
-use live777_usage::{Context, Journal, PathUsage, Record, now_ms};
+use live777_usage::{Context, PathUsage, Record, now_ms, wal::Wal};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -28,7 +28,7 @@ struct Sample {
     finished: bool,
 }
 pub(crate) struct Tracker {
-    pub journal: Journal,
+    pub journal: Wal,
     node: String,
     boot: String,
     peers: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Tracked>>>>,
@@ -42,26 +42,26 @@ impl Tracker {
             !cfg.node_id.is_empty(),
             "usage.node_id is required when usage is enabled"
         );
-        let journal = Journal::open(path)?;
-        let mut cursor = 0;
-        let mut interrupted = Vec::new();
-        loop {
-            let page = journal.page(cursor, None, 1000).await?;
-            cursor = page.cursor;
-            for mut record in page.records {
+        let journal = Wal::open(path)?;
+        // Records left active by the previous process lifetime are
+        // interrupted, not zero; they close at their last observed time.
+        let interrupted = journal
+            .fold_all()
+            .await?
+            .into_iter()
+            .filter_map(|mut record| {
                 if record.status == "active" {
                     record.status = "interrupted".into();
                     record.completeness = "incomplete".into();
                     record.revision += 1;
                     record.ended_at_ms = Some(record.observed_at_ms);
-                    interrupted.push(record);
+                    Some(record)
+                } else {
+                    None
                 }
-            }
-            if !page.has_more {
-                break;
-            }
-        }
-        journal.import(interrupted, None).await?;
+            })
+            .collect();
+        journal.append(interrupted).await?;
         let tracker = Arc::new(Self {
             journal,
             node: cfg.node_id.clone(),
@@ -137,13 +137,13 @@ impl Tracker {
             let mut t = tracked.lock().await;
             t.record.context = context;
             t.record.revision += 1;
-            self.journal.import(vec![t.record.clone()], None).await?;
+            self.journal.append(vec![t.record.clone()]).await?;
         } else {
             let key = format!("{}:{}:{}", self.node, self.boot, id);
             if let Some(mut record) = self.journal.get(&key).await? {
                 record.context = context;
                 record.revision += 1;
-                self.journal.import(vec![record], None).await?;
+                self.journal.append(vec![record]).await?;
             }
         }
         Ok(())
@@ -161,7 +161,7 @@ impl Tracker {
             return;
         }
         let records = outcomes.iter().map(|o| o.record.clone()).collect();
-        match self.journal.import(records, None).await {
+        match self.journal.append(records).await {
             Ok(()) => {
                 for outcome in outcomes {
                     if outcome.finished {
@@ -330,6 +330,9 @@ pub(crate) struct Query {
     pub cursor: u64,
     pub resource_id: Option<String>,
     pub limit: Option<usize>,
+    /// The consumer's committed cursor: segments fully below it are deleted,
+    /// so an acknowledged poll shrinks the journal instead of growing it.
+    pub ack: Option<u64>,
 }
 pub(crate) fn context(headers: &http::HeaderMap) -> Result<Context> {
     let c: Context = match headers.get(live777_usage::CONTEXT_HEADER) {
@@ -355,7 +358,14 @@ pub(crate) async fn index(
         .page(q.cursor, q.resource_id, q.limit.unwrap_or(256))
         .await
     {
-        Ok(page) => axum::Json(page).into_response(),
+        Ok(page) => {
+            if let Some(ack) = q.ack
+                && let Err(e) = t.journal.truncate(ack).await
+            {
+                tracing::error!("usage wal truncation failed: {e}");
+            }
+            axum::Json(page).into_response()
+        }
         Err(_) => http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
@@ -407,25 +417,22 @@ mod tests {
                 .is_none()
         );
         let missing_id = Config {
-            database: Some(":memory:".into()),
+            database: Some("ignored".into()),
             ..Default::default()
         };
         assert!(Tracker::start(&missing_id, cancel.clone()).await.is_err());
 
         let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("usage.sqlite");
-        let db = Journal::open(&path).unwrap();
-        db.import(
-            vec![Record {
-                id: "node:old-boot:session".into(),
-                revision: 1,
-                status: "active".into(),
-                completeness: "complete".into(),
-                observed_at_ms: 1,
-                ..Default::default()
-            }],
-            None,
-        )
+        let path = tmp.path().join("usage.wal");
+        let db = live777_usage::wal::Wal::open(&path).unwrap();
+        db.append(vec![Record {
+            id: "node:old-boot:session".into(),
+            revision: 1,
+            status: "active".into(),
+            completeness: "complete".into(),
+            observed_at_ms: 1,
+            ..Default::default()
+        }])
         .await
         .unwrap();
         let tracker = Tracker::start(
