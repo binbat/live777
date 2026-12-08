@@ -1,22 +1,32 @@
+#[cfg(any(feature = "metrics", feature = "usage"))]
+use std::sync::Arc;
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::{Arc, Once},
+    sync::Once,
 };
 
+#[cfg(any(feature = "metrics", feature = "usage"))]
 use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
 };
 use tokio::net::TcpListener;
+#[cfg(any(feature = "metrics", feature = "usage"))]
 use tokio::sync::Notify;
+#[cfg(any(feature = "rsmpeg", feature = "metrics"))]
 use tokio_util::sync::CancellationToken;
+#[cfg(any(feature = "metrics", feature = "usage"))]
 use webrtc::media_stream::MediaStreamTrack;
+#[cfg(any(feature = "metrics", feature = "usage"))]
 use webrtc::media_stream::track_local::TrackLocal;
+#[cfg(any(feature = "metrics", feature = "usage"))]
 use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
+#[cfg(any(feature = "metrics", feature = "usage"))]
 use webrtc::peer_connection::{PeerConnection, RTCSessionDescription};
 
 mod common;
 use common::shutdown_signal;
 
+#[cfg(any(feature = "rsmpeg", feature = "metrics"))]
 const CONNECTION_WAIT_ATTEMPTS: usize = 300;
 const WEBRTC_ICE_UDP_ADDRS: &str = "127.0.0.1:0";
 
@@ -25,6 +35,7 @@ static TRACING_INIT: Once = Once::new();
 /// Metrics registration is process-global and panics on a second call;
 /// nextest isolates test processes, but plain `cargo test` shares one, so
 /// every test that needs the registry must go through this single `Once`.
+#[cfg(feature = "metrics")]
 static METRICS_REGISTER: Once = Once::new();
 
 fn init_liveion_test_environment() {
@@ -563,6 +574,7 @@ async fn test_livetwo_whipinto_synth_input() {
 /// Parse one counter out of a Prometheus text exposition. `name` is the
 /// full series key, including any label set (e.g.
 /// `live777_rtp_bytes_total{direction="in"}`).
+#[cfg(feature = "metrics")]
 fn metric_value(body: &str, name: &str) -> Option<u64> {
     body.lines()
         .filter(|line| !line.starts_with('#'))
@@ -575,7 +587,7 @@ fn metric_value(body: &str, name: &str) -> Option<u64> {
 /// Issue #252: stream statistics. A synthetic publisher plus a WHEP
 /// subscriber must produce non-zero in/out counters, bitrates and
 /// server-wide Prometheus totals after the stats tick samples the traffic.
-#[cfg(feature = "rsmpeg")]
+#[cfg(all(feature = "rsmpeg", feature = "metrics"))]
 #[tokio::test]
 async fn test_liveion_stream_stats() {
     init_liveion_test_environment();
@@ -714,6 +726,7 @@ async fn test_liveion_stream_stats() {
 }
 
 /// Fetch the `"-"` stream snapshot from a test liveion server.
+#[cfg(feature = "metrics")]
 async fn fetch_stream(addr: &SocketAddr) -> Option<api::response::Stream> {
     reqwest::get(format!("http://{addr}{}", api::path::streams("")))
         .await
@@ -726,6 +739,7 @@ async fn fetch_stream(addr: &SocketAddr) -> Option<api::response::Stream> {
 }
 
 /// Fetch the `/metrics` Prometheus exposition from a test liveion server.
+#[cfg(feature = "metrics")]
 async fn fetch_metrics(addr: &SocketAddr) -> String {
     reqwest::get(format!("http://{addr}{}", api::path::METRICS))
         .await
@@ -736,6 +750,7 @@ async fn fetch_metrics(addr: &SocketAddr) -> String {
 }
 
 /// Poll the stream snapshot until `pred` holds, returning that snapshot.
+#[cfg(feature = "metrics")]
 async fn poll_stream_until(
     addr: &SocketAddr,
     what: &str,
@@ -756,6 +771,7 @@ async fn poll_stream_until(
 }
 
 /// Poll the stream snapshot until the `"-"` stream is gone.
+#[cfg(feature = "metrics")]
 async fn poll_stream_gone(addr: &SocketAddr, what: &str) {
     for _ in 0..CONNECTION_WAIT_ATTEMPTS {
         if fetch_stream(addr).await.is_none() {
@@ -779,16 +795,21 @@ async fn poll_stream_gone(addr: &SocketAddr, what: &str) {
 /// DELETEs first, and aborting it only leaves the server-side peer to the
 /// disconnected watchdog, whose teardown does not complete (the local
 /// `close()` never surfaces a `Closed` state with this webrtc stack).
+#[cfg(any(feature = "metrics", feature = "usage"))]
 struct RawPublisher {
     peer: Arc<dyn PeerConnection>,
     pump: Option<tokio::task::JoinHandle<()>>,
 }
 
+#[cfg(any(feature = "metrics", feature = "usage"))]
 impl RawPublisher {
     /// Publish a single VP8 video track of synthetic RTP packets (the
     /// payload is never decoded, only forwarded and counted) to the `"-"`
     /// stream, returning once the peer is connected and media is flowing.
     async fn start(addr: &SocketAddr) -> Self {
+        Self::start_authorized(addr, "").await
+    }
+    async fn start_authorized(addr: &SocketAddr, token: &str) -> Self {
         let gather_complete = Arc::new(Notify::new());
         let publish = livetwo::whip::core::create_publish_peer(
             gather_complete.clone(),
@@ -843,6 +864,7 @@ impl RawPublisher {
 
         let res = reqwest::Client::new()
             .post(format!("http://{addr}{}", api::path::whip("-")))
+            .bearer_auth(token)
             .header("content-type", "application/sdp")
             .body(local.sdp)
             .send()
@@ -929,6 +951,7 @@ impl RawPublisher {
 /// churn and republishes — each departing flow's un-sampled tail is folded
 /// into the totals instead of resetting them — and a direction whose media
 /// stopped decays to a zero bitrate on the next stats tick.
+#[cfg(feature = "metrics")]
 #[tokio::test]
 async fn test_liveion_stream_stats_churn() {
     init_liveion_test_environment();
@@ -1273,4 +1296,159 @@ async fn test_liveion_runtime_targets_api() {
     let res = reqwest::get(&targets_url).await.unwrap();
     let body: serde_json::Value = res.json().await.unwrap();
     assert!(body["targets"].as_array().unwrap().is_empty());
+}
+
+#[cfg(feature = "usage")]
+#[tokio::test]
+async fn session_usage_survives_close_and_is_operator_only() {
+    init_liveion_test_environment();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = liveion::config::Config::default();
+    cfg.usage.database = Some(tmp.path().join("usage.db").display().to_string());
+    cfg.usage.node_id = "usage-node".into();
+    cfg.auth.tokens = vec!["usage-test-token".into()];
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(liveion::serve(cfg, listener, shutdown_signal()));
+    let client = reqwest::Client::new();
+    let url = format!("http://{addr}/api/usage");
+    assert_eq!(
+        client.get(&url).send().await.unwrap().status(),
+        http::StatusCode::UNAUTHORIZED
+    );
+    let mut publisher = RawPublisher::start_authorized(&addr, "usage-test-token").await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let first = loop {
+        let page: serde_json::Value = client
+            .get(&url)
+            .bearer_auth("usage-test-token")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let records = page["records"].as_array().unwrap();
+        if let Some(record) = records.first().filter(|r| {
+            r["measurements"]["sfu.transport.ingress.bytes"]
+                .as_u64()
+                .unwrap_or(0)
+                > 5000
+        }) {
+            break record.clone();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no server transport accounting: {page}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    // No client-supplied attribution header exists anymore: applications
+    // correlate records externally by session id instead.
+    assert!(
+        first["context"]["resourceId"]
+            .as_str()
+            .unwrap_or_default()
+            .is_empty()
+    );
+    assert!(!first["paths"].as_array().unwrap().is_empty());
+    publisher.pause_pump().await;
+    let res = client
+        .delete(format!("http://{addr}/api/streams/-"))
+        .bearer_auth("usage-test-token")
+        .send()
+        .await
+        .unwrap();
+    assert!(res.status().is_success());
+    let page: serde_json::Value = client
+        .get(&url)
+        .bearer_auth("usage-test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let final_record = &page["records"][0];
+    assert!(final_record["endedAtMs"].is_number());
+    assert_ne!(final_record["status"], "active");
+    assert!(
+        final_record["measurements"]["sfu.transport.ingress.bytes"]
+            .as_u64()
+            .unwrap()
+            >= first["measurements"]["sfu.transport.ingress.bytes"]
+                .as_u64()
+                .unwrap()
+    );
+    assert!(
+        !serde_json::to_string(final_record)
+            .unwrap()
+            .contains("127.0.0.1")
+    );
+    publisher.stop().await;
+}
+
+#[cfg(feature = "usage")]
+#[tokio::test]
+async fn liveman_collects_attributed_node_usage() {
+    init_liveion_test_environment();
+    let tmp = tempfile::tempdir().unwrap();
+    let token = "usage-cluster-test-token";
+    let mut node = liveion::config::Config::default();
+    node.usage.database = Some(tmp.path().join("node.wal").display().to_string());
+    node.usage.node_id = "usage-edge".into();
+    node.auth.tokens = vec![token.into()];
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node_addr = listener.local_addr().unwrap();
+    tokio::spawn(liveion::serve(node, listener, shutdown_signal()));
+    let mut cfg = liveman::config::Config::default();
+    cfg.database.url = "sqlite::memory:".into();
+    cfg.auth.tokens = vec![token.into()];
+    cfg.nodes = vec![liveman::config::Node {
+        alias: "edge".into(),
+        url: format!("http://{node_addr}"),
+        token: token.into(),
+        ..Default::default()
+    }];
+    cfg.validate().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(liveman::serve(cfg, listener, shutdown_signal()));
+    let publisher = RawPublisher::start_authorized(&addr, token).await;
+    let client = reqwest::Client::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let report: serde_json::Value = client
+            .get(format!("http://{addr}/api/usage"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(r) = report["records"].as_array().and_then(|rs| {
+            rs.iter().find(|r| {
+                r["measurements"]["sfu.transport.ingress.bytes"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    > 5000
+            })
+        }) {
+            assert_eq!(r["nodeId"], "usage-edge");
+            assert!(
+                r["context"]["participantId"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .is_empty()
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "manager did not collect node usage: {report}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    publisher.stop().await;
 }

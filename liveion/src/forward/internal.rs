@@ -927,6 +927,8 @@ mod rtcp_egress_probe {
 }
 
 pub(crate) struct PeerForwardInternal {
+    #[cfg(feature = "usage")]
+    pub(crate) usage: std::sync::Mutex<Option<Arc<crate::usage::Tracker>>>,
     pub(crate) stream: String,
     create_at: i64,
     publish_leave_at: RwLock<i64>,
@@ -1001,6 +1003,8 @@ impl PeerForwardInternal {
         lifecycle_sender: broadcast::Sender<Event>,
     ) -> Self {
         PeerForwardInternal {
+            #[cfg(feature = "usage")]
+            usage: Default::default(),
             stream: stream.to_string(),
             create_at: Utc::now().timestamp_millis(),
             publish_leave_at: RwLock::new(0),
@@ -1969,6 +1973,16 @@ impl PeerForwardInternal {
 
             info!("[{}] [publish] set {}", self.stream, publish_peer.id);
             let session_id = publish_peer.id.clone();
+            #[cfg(feature = "usage")]
+            if let Some(usage) = self.usage.lock().unwrap().as_ref() {
+                usage.track(
+                    &session_id,
+                    &self.stream,
+                    "whip",
+                    &peer,
+                    publish_peer.cascade.as_ref(),
+                );
+            }
             *publish = Some(publish_peer);
             session_id
         };
@@ -2026,6 +2040,14 @@ impl PeerForwardInternal {
         closed_session: SessionInfo,
         reason: SessionStopReason,
     ) {
+        #[cfg(feature = "usage")]
+        let usage = self.usage.lock().unwrap().clone();
+        #[cfg(feature = "usage")]
+        if let Some(usage) = usage {
+            usage
+                .finish(&closed_session.id, &format!("{reason:?}"))
+                .await;
+        }
         *self.publish_peer_state_rx.lock().await = None;
         // Drop the weak peer ref as well: while it is set, a late `on_track`
         // from the torn-down publisher would still pass the liveness check
@@ -2808,6 +2830,10 @@ impl PeerForwardInternal {
             )
             .await;
 
+            #[cfg(feature = "usage")]
+            if let Some(usage) = self.usage.lock().unwrap().as_ref() {
+                usage.track(&session_id, &self.stream, "whep", &peer, cascade.as_ref());
+            }
             self.subscribe_group.write().await.push(s);
             *self.subscribe_leave_at.write().await = 0;
         }
@@ -2864,6 +2890,12 @@ impl PeerForwardInternal {
     ) {
         // Fold the tail the stats tick has not seen yet, so stream/server
         // totals stay monotonic across subscriber churn.
+        #[cfg(feature = "usage")]
+        let usage = self.usage.lock().unwrap().clone();
+        #[cfg(feature = "usage")]
+        if let Some(usage) = usage {
+            usage.finish(&subscribe.id, &format!("{reason:?}")).await;
+        }
         self.fold_subscribe_final(subscribe);
         self.refresh_subscribe_bitrate().await;
 

@@ -10,6 +10,7 @@ authors.workspace = true
 crate-type = ["lib"]
 
 [dependencies]
+live777-usage = { path = "../libs/usage", optional = true }
 api = { path = "../libs/api" }
 auth = { path = "../libs/auth" }
 http-log = { path = "../libs/http-log" }
@@ -50,7 +51,7 @@ base64 = { workspace = true }
 async-trait = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["serde", "clock"] }
 version = { path = "../libs/version" }
-prometheus = "0.14"
+prometheus = { version = "0.14", optional = true }
 once_cell = "1.19"
 bytes = "1.6.0"
 byteorder = { version = "1.5", optional = true }
@@ -81,6 +82,13 @@ x11rb = "0.13"
 gbm = "0.18"
 
 [features]
+default = ["metrics"]
+# Prometheus /metrics endpoint plus the forwarding-path counters it serves;
+# disabling it compiles the metric handles out to zero-cost no-ops.
+metrics = ["dep:prometheus"]
+# Durable per-session usage metering and the operator /api/usage feed
+# (see docs/guide/usage.md); inactive unless [usage].database is configured.
+usage = ["dep:live777-usage"]
 webui = ["dep:rust-embed", "dep:mime_guess"]
 cascade = ["dep:libwish"]
 net4mqtt = ["dep:net4mqtt"]
