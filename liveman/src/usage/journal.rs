@@ -123,6 +123,15 @@ impl Journal {
             .collect::<Result<Vec<(String, String)>, sea_orm::DbErr>>()
             .map_err(Into::into)
     }
+    /// Remove a state entry (expired TURN scope registry entries); the data
+    /// records themselves are retained.
+    pub async fn delete_state(&self, key: &str) -> Result<u64> {
+        self.exec(
+            "DELETE FROM usage_state WHERE key=?1",
+            vec![v_str(key.into())],
+        )
+        .await
+    }
     pub async fn get(&self, id: &str) -> Result<Option<Record>> {
         let row = self
             .query(
@@ -292,6 +301,8 @@ mod tests {
             .is_err()
         );
         assert_eq!(db.states("identity").await.unwrap()[0].1, "old");
+        assert_eq!(db.delete_state("identity").await.unwrap(), 1);
+        assert!(db.states("identity").await.unwrap().is_empty());
     }
 
     #[tokio::test]

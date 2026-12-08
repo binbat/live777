@@ -300,14 +300,31 @@ pub struct CoturnSnapshot {
     pub peer_ingress_bytes: Option<u64>,
     pub peer_egress_bytes: Option<u64>,
 }
-async fn ingest_coturn(State(s): State<AppState>, Json(r): Json<CoturnSnapshot>) -> Response {
+/// One snapshot or a batch of them; redeliveries are idempotent, so a
+/// rejected batch can be retried whole.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CoturnIngest {
+    One(CoturnSnapshot),
+    Many(Vec<CoturnSnapshot>),
+}
+async fn ingest_coturn(State(s): State<AppState>, Json(r): Json<CoturnIngest>) -> Response {
     if !operator(&s) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    match import_coturn(&s, r).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(_) => StatusCode::BAD_REQUEST.into_response(),
+    let snapshots = match r {
+        CoturnIngest::One(snapshot) => vec![snapshot],
+        CoturnIngest::Many(snapshots) => snapshots,
+    };
+    if snapshots.is_empty() || snapshots.len() > 256 {
+        return StatusCode::BAD_REQUEST.into_response();
     }
+    for snapshot in snapshots {
+        if import_coturn(&s, snapshot).await.is_err() {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+    }
+    StatusCode::NO_CONTENT.into_response()
 }
 async fn import_coturn(s: &AppState, r: CoturnSnapshot) -> Result<()> {
     let m = &s.usage;
@@ -406,62 +423,58 @@ fn coturn_record(scope: Scope, r: &CoturnSnapshot) -> Result<Record> {
     })
 }
 
-fn cloudflare_totals(groups: &[Value]) -> Result<(u64, u64)> {
-    ensure!(groups.len() < 10_000, "TURN analytics truncated");
-    let mut ingress = 0u64;
-    let mut egress = 0u64;
-    for row in groups {
-        ingress = ingress
-            .checked_add(
-                row["sum"]["ingressBytes"]
-                    .as_u64()
-                    .context("missing ingress")?,
-            )
-            .context("overflow")?;
-        egress = egress
-            .checked_add(
-                row["sum"]["egressBytes"]
-                    .as_u64()
-                    .context("missing egress")?,
-            )
-            .context("overflow")?;
-    }
+/// Extract one customIdentifier row's cumulative client-side totals.
+fn cloudflare_sums(row: &Value) -> Result<(u64, u64)> {
+    let ingress = row["sum"]["ingressBytes"]
+        .as_u64()
+        .context("missing ingress")?;
+    let egress = row["sum"]["egressBytes"]
+        .as_u64()
+        .context("missing egress")?;
     Ok((ingress, egress))
 }
 pub(crate) fn spawn(s: AppState) {
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(5));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tokio::select! {_=interval.tick()=>{},_=s.cancel.cancelled()=>break}
-            let nodes = collect_nodes(&s).await;
-            let _ = s
-                .usage
-                .journal
-                .set_state(
-                    "health:nodes",
-                    if nodes.is_ok() { "ok" } else { "incomplete" },
-                )
-                .await;
-            if let Err(_e) = nodes {
-                tracing::warn!("node usage collection incomplete; retrying from persisted cursors");
-            }
-            let turn = collect_cloudflare(&s).await;
-            let _ = s
-                .usage
-                .journal
-                .set_state(
-                    "health:turn",
-                    if turn.is_ok() { "ok" } else { "incomplete" },
-                )
-                .await;
-            if let Err(_e) = turn {
-                tracing::warn!("TURN usage collection incomplete; retaining previous observations");
-            }
-        }
-    });
+    // Node journals are live feeds; poll them on a short cadence.
+    tokio::spawn(collect_loop(
+        s.clone(),
+        Duration::from_secs(5),
+        "nodes",
+        collect_nodes,
+    ));
+    // Cloudflare analytics is delayed (the provider documents roughly 30 s)
+    // and cumulative, so a one-minute cadence suffices; a slow analytics call
+    // must never starve node collection.
+    tokio::spawn(collect_loop(
+        s,
+        Duration::from_secs(60),
+        "turn",
+        collect_cloudflare,
+    ));
 }
-async fn collect_nodes(s: &AppState) -> Result<()> {
+async fn collect_loop<F, Fut>(s: AppState, step: Duration, source: &'static str, collect: F)
+where
+    F: Fn(AppState) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let mut interval = tokio::time::interval(step);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {_=interval.tick()=>{},_=s.cancel.cancelled()=>break}
+        let result = collect(s.clone()).await;
+        let _ = s
+            .usage
+            .journal
+            .set_state(
+                &format!("health:{source}"),
+                if result.is_ok() { "ok" } else { "incomplete" },
+            )
+            .await;
+        if let Err(e) = result {
+            tracing::warn!("{source} usage collection incomplete: {e}");
+        }
+    }
+}
+async fn collect_nodes(s: AppState) -> Result<()> {
     let m = &s.usage;
     let mut failed = false;
     for (alias, node) in s.storage.get_map_nodes() {
@@ -536,86 +549,139 @@ async fn collect_nodes(s: &AppState) -> Result<()> {
     ensure!(!failed, "one or more nodes unavailable");
     Ok(())
 }
-async fn collect_cloudflare(s: &AppState) -> Result<()> {
+/// Cloudflare reports client-side totals grouped by customIdentifier. Query
+/// once per TURN key per tick instead of once per scope, then distribute the
+/// rows to the scopes liveman issued.
+async fn collect_cloudflare(s: AppState) -> Result<()> {
     let m = &s.usage;
-    let scopes = m.journal.states("turn-scope:").await?;
-    for (_, value) in scopes {
+    let mut scopes: Vec<Scope> = Vec::new();
+    for (key, value) in m.journal.states("turn-scope:").await? {
         let scope: Scope = serde_json::from_str(&value)?;
-        // Re-read recent scopes after expiry to absorb late analytics. Historical
-        // backfill remains possible by extending expiry in the private registry.
+        // Re-read recent scopes after expiry to absorb late analytics, then
+        // delete the registry entry so the collector's working set stays
+        // bounded. The marker record remains in the journal; the state is
+        // only the registry.
         if now_ms() > scope.expires_at_ms + 24 * 3600 * 1000 {
+            if let Err(e) = m.journal.delete_state(&key).await {
+                tracing::warn!("expired TURN scope cleanup failed: {e}");
+            }
             continue;
         }
-        let Some(TurnProvider::Cloudflare {
-            account_id,
-            key_id,
-            analytics_token,
-            ..
-        }) = s
-            .config
-            .usage
-            .turns
-            .iter()
-            .find(|p| p.id() == scope.provider_id)
-        else {
-            continue;
-        };
-        let from = chrono::DateTime::from_timestamp_millis(scope.started_at_ms)
+        scopes.push(scope);
+    }
+    let mut by_provider: std::collections::HashMap<String, Vec<Scope>> = Default::default();
+    for scope in scopes {
+        by_provider
+            .entry(scope.provider_id.clone())
+            .or_default()
+            .push(scope);
+    }
+    let mut failed = false;
+    for (provider_id, scopes) in by_provider {
+        let result = async {
+            let Some(TurnProvider::Cloudflare {
+                account_id,
+                key_id,
+                analytics_token,
+                ..
+            }) = s
+                .config
+                .usage
+                .turns
+                .iter()
+                .find(|p| p.id() == provider_id)
+            else {
+                // Coturn scopes are collected through the ingest API instead.
+                return Ok::<_, anyhow::Error>(());
+            };
+            let from = chrono::DateTime::from_timestamp_millis(
+                scopes
+                    .iter()
+                    .map(|scope| scope.started_at_ms)
+                    .min()
+                    .context("empty scope group")?,
+            )
             .context("invalid start")?
             .to_rfc3339();
-        let to = chrono::DateTime::from_timestamp_millis(now_ms())
-            .context("invalid time")?
-            .to_rfc3339();
-        let response=s.client.post("https://api.cloudflare.com/client/v4/graphql").bearer_auth(analytics_token).json(&json!({"query":"query($account:String!,$from:Time!,$to:Time!,$key:String!,$scope:String!){viewer{accounts(filter:{accountTag:$account}){callsTurnUsageAdaptiveGroups(limit:10000,filter:{datetime_geq:$from,datetime_leq:$to,keyId:$key,customIdentifier:$scope}){dimensions{customIdentifier}sum{egressBytes ingressBytes}}}}}","variables":{"account":account_id,"from":from,"to":to,"key":key_id,"scope":scope.id}})).send().await?;
-        ensure!(response.status().is_success(), "TURN analytics unavailable");
-        let body: Value = response.json().await?;
-        ensure!(
-            body.get("errors")
-                .is_none_or(|v| v.is_null() || v.as_array().is_some_and(|v| v.is_empty())),
-            "TURN analytics errors"
-        );
-        let groups = body["data"]["viewer"]["accounts"][0]["callsTurnUsageAdaptiveGroups"]
-            .as_array()
-            .context("invalid TURN analytics")?;
-        let (ingress, egress) = cloudflare_totals(groups)?;
-        let id = format!("turn-scope:{}", scope.id);
-        let Some(mut record) = m.journal.get(&id).await? else {
-            continue;
-        };
-        let completeness = if now_ms() < scope.started_at_ms + 30_000 {
-            "pending"
-        } else {
-            "complete"
-        };
-        let ended_at = (now_ms() > scope.expires_at_ms).then_some(scope.expires_at_ms);
-        // Analytics is polled every few seconds for the whole scope lifetime;
-        // skip the import (and its revision) when nothing observed changed.
-        let unchanged = record.status == "provider_reported"
-            && record.completeness == completeness
-            && record.ended_at_ms == ended_at
-            && record.measurements.get("turn.client.ingress.bytes") == Some(&ingress)
-            && record.measurements.get("turn.client.egress.bytes") == Some(&egress);
-        if unchanged {
-            continue;
+            let to = chrono::DateTime::from_timestamp_millis(now_ms())
+                .context("invalid time")?
+                .to_rfc3339();
+            let response=s.client.post("https://api.cloudflare.com/client/v4/graphql").bearer_auth(analytics_token).json(&json!({"query":"query($account:String!,$from:Time!,$to:Time!,$key:String!){viewer{accounts(filter:{accountTag:$account}){callsTurnUsageAdaptiveGroups(limit:10000,filter:{datetime_geq:$from,datetime_leq:$to,keyId:$key}){dimensions{customIdentifier}sum{egressBytes ingressBytes}}}}}","variables":{"account":account_id,"from":from,"to":to,"key":key_id}})).send().await?;
+            ensure!(response.status().is_success(), "TURN analytics unavailable");
+            let body: Value = response.json().await?;
+            ensure!(
+                body.get("errors")
+                    .is_none_or(|v| v.is_null() || v.as_array().is_some_and(|v| v.is_empty())),
+                "TURN analytics errors"
+            );
+            let groups = body["data"]["viewer"]["accounts"][0]["callsTurnUsageAdaptiveGroups"]
+                .as_array()
+                .context("invalid TURN analytics")?;
+            ensure!(groups.len() < 10_000, "TURN analytics truncated");
+            for scope in &scopes {
+                let row = groups.iter().find(|row| {
+                    row["dimensions"]["customIdentifier"].as_str() == Some(scope.id.as_str())
+                });
+                // No row yet means the provider reports nothing for this
+                // identifier; import zeros like a reachable provider would.
+                let (ingress, egress) = match row {
+                    Some(row) => cloudflare_sums(row)?,
+                    None => (0, 0),
+                };
+                import_cloudflare_scope(m, scope, ingress, egress).await?;
+            }
+            Ok::<_, anyhow::Error>(())
         }
-        record.revision += 1;
-        record.observed_at_ms = now_ms();
-        record.model = "cloudflare-turn".into();
-        record.status = "provider_reported".into();
-        record.completeness = completeness.into();
-        record.accounting_boundary =
-            "cloudflare-turn-client-transport-including-turn-overhead".into();
-        record
-            .measurements
-            .insert("turn.client.ingress.bytes".into(), ingress);
-        record
-            .measurements
-            .insert("turn.client.egress.bytes".into(), egress);
-        record.ended_at_ms = ended_at;
-        // A stable analytics response is still not a provider invoice.
-        m.journal.import(vec![record]).await?;
+        .await;
+        if result.is_err() {
+            failed = true;
+        }
     }
+    ensure!(!failed, "TURN analytics collection failed");
     Ok(())
+}
+/// Apply one scope's provider-reported totals to its marker record. A stable
+/// analytics response is still not a provider invoice.
+async fn import_cloudflare_scope(
+    m: &Meter,
+    scope: &Scope,
+    ingress: u64,
+    egress: u64,
+) -> Result<()> {
+    let id = format!("turn-scope:{}", scope.id);
+    let Some(mut record) = m.journal.get(&id).await? else {
+        return Ok(());
+    };
+    let completeness = if now_ms() < scope.started_at_ms + 30_000 {
+        "pending"
+    } else {
+        "complete"
+    };
+    let ended_at = (now_ms() > scope.expires_at_ms).then_some(scope.expires_at_ms);
+    // Analytics is polled on a one-minute cadence for the whole scope
+    // lifetime; skip the import (and its revision) when nothing changed.
+    let unchanged = record.status == "provider_reported"
+        && record.completeness == completeness
+        && record.ended_at_ms == ended_at
+        && record.measurements.get("turn.client.ingress.bytes") == Some(&ingress)
+        && record.measurements.get("turn.client.egress.bytes") == Some(&egress);
+    if unchanged {
+        return Ok(());
+    }
+    record.revision += 1;
+    record.observed_at_ms = now_ms();
+    record.model = "cloudflare-turn".into();
+    record.status = "provider_reported".into();
+    record.completeness = completeness.into();
+    record.accounting_boundary = "cloudflare-turn-client-transport-including-turn-overhead".into();
+    record
+        .measurements
+        .insert("turn.client.ingress.bytes".into(), ingress);
+    record
+        .measurements
+        .insert("turn.client.egress.bytes".into(), egress);
+    record.ended_at_ms = ended_at;
+    m.journal.import(vec![record]).await
 }
 
 #[cfg(test)]
@@ -740,26 +806,9 @@ mod tests {
     }
 
     #[test]
-    fn cloudflare_totals_sum_groups_and_reject_truncation_and_invalid_values() {
-        let groups = vec![
-            json!({"sum":{"ingressBytes":12,"egressBytes":34}}),
-            json!({"sum":{"ingressBytes":5,"egressBytes":6}}),
-        ];
-        assert_eq!(cloudflare_totals(&groups).unwrap(), (17, 40));
-        assert!(cloudflare_totals(&[json!({"sum":{"ingressBytes":1}})]).is_err());
-        assert!(
-            cloudflare_totals(&[
-                json!({"sum":{"ingressBytes":u64::MAX,"egressBytes":0}}),
-                json!({"sum":{"ingressBytes":1,"egressBytes":0}})
-            ])
-            .is_err()
-        );
-        assert!(
-            cloudflare_totals(&vec![
-                json!({"sum":{"ingressBytes":0,"egressBytes":0}});
-                10_000
-            ])
-            .is_err()
-        );
+    fn cloudflare_sums_extract_rows_and_reject_invalid_values() {
+        let row = json!({"sum":{"ingressBytes":12,"egressBytes":34}});
+        assert_eq!(cloudflare_sums(&row).unwrap(), (12, 34));
+        assert!(cloudflare_sums(&json!({"sum":{"ingressBytes":1}})).is_err());
     }
 }

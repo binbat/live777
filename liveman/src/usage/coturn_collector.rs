@@ -5,6 +5,8 @@ use super::CoturnSnapshot;
 use anyhow::{Context as _, Result, ensure};
 use futures_util::StreamExt;
 use live777_usage::{Record, now_ms, wal::Wal};
+use serde_json::Value;
+use std::collections::HashMap;
 
 /// Companion configuration (the `coturn-usage` binary takes CLI flags).
 #[derive(Clone, Debug)]
@@ -38,6 +40,18 @@ pub async fn run(cfg: Config) -> Result<()> {
     let upstream = required("liveman_url", &cfg.liveman_url)?;
     let token = required("liveman_token", &cfg.liveman_token)?;
     let db = Wal::open(required("database", &cfg.database)?)?;
+    // Allocation snapshots live in memory; the outbox is replayed once at
+    // startup, so per-event lookups never rescan the journal.
+    let mut snapshots: HashMap<String, CoturnSnapshot> = db
+        .fold_all()
+        .await?
+        .into_iter()
+        .map(|record| {
+            let snapshot: CoturnSnapshot = serde_json::from_value(record.provider_usage.clone())
+                .context("invalid outbox snapshot")?;
+            Ok((record.id, snapshot))
+        })
+        .collect::<Result<_>>()?;
     let sender_db = db.clone();
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
@@ -66,7 +80,9 @@ pub async fn run(cfg: Config) -> Result<()> {
             while let Some(message) = messages.next().await {
                 let channel = message.get_channel_name();
                 let payload: String = message.get_payload()?;
-                if let Some(snapshot) = parse(&db, &provider, &instance, channel, &payload).await? {
+                if let Some(snapshot) =
+                    parse(&mut snapshots, &provider, &instance, channel, &payload)?
+                {
                     let record = Record {
                         id: format!("{}:{}:{}", provider, instance, snapshot.allocation_id),
                         revision: snapshot.revision,
@@ -86,24 +102,32 @@ pub async fn run(cfg: Config) -> Result<()> {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     }
 }
+/// Upload one page of outbox snapshots as a single batch; the cursor only
+/// advances after the batch is accepted.
 async fn deliver(db: &Wal, client: &reqwest::Client, url: &str, token: &str) -> Result<()> {
     let page = db.page(db.cursor("delivered").await?, None, 256).await?;
-    for record in &page.records {
-        let response = client
-            .post(format!(
-                "{}/api/usage/turn/coturn",
-                url.trim_end_matches('/')
-            ))
-            .bearer_auth(token)
-            .json(&record.provider_usage)
-            .send()
-            .await?;
-        ensure!(response.status().is_success(), "collector upload rejected");
+    if page.records.is_empty() {
+        return Ok(());
     }
+    let snapshots: Vec<Value> = page
+        .records
+        .iter()
+        .map(|record| record.provider_usage.clone())
+        .collect();
+    let response = client
+        .post(format!(
+            "{}/api/usage/turn/coturn",
+            url.trim_end_matches('/')
+        ))
+        .bearer_auth(token)
+        .json(&snapshots)
+        .send()
+        .await?;
+    ensure!(response.status().is_success(), "collector upload rejected");
     db.set_state("delivered", &page.cursor.to_string()).await
 }
-async fn parse(
-    db: &Wal,
+fn parse(
+    snapshots: &mut HashMap<String, CoturnSnapshot>,
     provider: &str,
     instance: &str,
     channel: &str,
@@ -139,9 +163,8 @@ async fn parse(
     let received = received.context("missing received bytes")?;
     let sent = sent.context("missing sent bytes")?;
     let id = format!("{provider}:{instance}:{allocation}");
-    let previous = db.get(&id).await?;
-    let mut snapshot = match previous {
-        Some(r) => serde_json::from_value(r.provider_usage)?,
+    let mut snapshot = match snapshots.get(&id) {
+        Some(previous) => previous.clone(),
         None => CoturnSnapshot {
             provider_id: provider.into(),
             scope_id: scope.into(),
@@ -169,6 +192,7 @@ async fn parse(
     }
     snapshot.complete =
         snapshot.client_ingress_bytes.is_some() && snapshot.peer_ingress_bytes.is_some();
+    snapshots.insert(id, snapshot.clone());
     Ok(Some(snapshot))
 }
 #[cfg(test)]
@@ -213,40 +237,29 @@ mod tests {
         assert_eq!(db.cursor("delivered").await.unwrap(), 1);
     }
 
-    #[tokio::test]
-    async fn ignores_nonallocation_and_nonfinal_channels_and_rejects_bad_payloads() {
-        let tmp = tempfile::tempdir().unwrap();
-        let db = Wal::open(tmp.path()).unwrap();
+    #[test]
+    fn ignores_nonallocation_and_nonfinal_channels_and_rejects_bad_payloads() {
+        let mut snapshots = HashMap::new();
         for channel in [
             "turn/realm/r/client/123:scope/allocation/a/total_traffic",
             "turn/user/123/allocation/a/traffic",
         ] {
             assert!(
-                parse(&db, "p", "boot", channel, "rcvb=1,sentb=2")
-                    .await
+                parse(&mut snapshots, "p", "boot", channel, "rcvb=1,sentb=2")
                     .unwrap()
                     .is_none()
             );
         }
         let channel = "turn/user/123:scope/allocation/a/total_traffic";
-        assert!(
-            parse(&db, "p", "boot", channel, "rcvb=1,sentb missing")
-                .await
-                .is_err()
-        );
-        assert!(
-            parse(&db, "p", "boot", channel, "rcvb=no,sentb=2")
-                .await
-                .is_err()
-        );
+        assert!(parse(&mut snapshots, "p", "boot", channel, "rcvb=1,sentb missing").is_err());
+        assert!(parse(&mut snapshots, "p", "boot", channel, "rcvb=no,sentb=2").is_err());
         let peer_first = parse(
-            &db,
+            &mut snapshots,
             "p",
             "boot",
             &format!("{channel}/peer"),
             "rcvb=3,sentb=4",
         )
-        .await
         .unwrap()
         .unwrap();
         assert!(!peer_first.complete);
@@ -254,38 +267,27 @@ mod tests {
         assert_eq!(peer_first.peer_egress_bytes, Some(4));
     }
 
-    #[tokio::test]
-    async fn merges_both_final_sides_and_replays_without_double_counting() {
-        let tmp = tempfile::tempdir().unwrap();
-        let db = Wal::open(tmp.path()).unwrap();
+    #[test]
+    fn merges_both_final_sides_and_replays_without_double_counting() {
+        let mut snapshots = HashMap::new();
         let a = parse(
-            &db,
+            &mut snapshots,
             "p",
             "boot",
             "turn/realm/r/user/123:scope/allocation/0001/total_traffic",
             "rcvp=1, rcvb=42, sentp=2, sentb=84",
         )
-        .await
         .unwrap()
         .unwrap();
         assert!(!a.complete);
         assert_eq!(a.client_egress_bytes, Some(84));
-        db.append(vec![Record {
-            id: "p:boot:0001".into(),
-            revision: a.revision,
-            provider_usage: serde_json::to_value(a).unwrap(),
-            ..Default::default()
-        }])
-        .await
-        .unwrap();
         let b = parse(
-            &db,
+            &mut snapshots,
             "p",
             "boot",
             "turn/realm/r/user/123:scope/allocation/0001/total_traffic/peer",
             "rcvp=2, rcvb=84, sentp=1, sentb=42",
         )
-        .await
         .unwrap()
         .unwrap();
         assert!(b.complete);
@@ -293,13 +295,12 @@ mod tests {
         assert_eq!(b.peer_egress_bytes, Some(42));
         assert!(
             parse(
-                &db,
+                &mut snapshots,
                 "p",
                 "boot",
                 "turn/user/123:scope/allocation/0001/traffic",
                 "rcvb=99, sentb=99"
             )
-            .await
             .unwrap()
             .is_none()
         );

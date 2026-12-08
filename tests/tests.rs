@@ -1571,6 +1571,39 @@ async fn liveman_coturn_credentials_are_scoped_and_allocation_usage_is_imported(
         .unwrap();
     assert_eq!(marker["status"], "observed");
 
+    // Batch ingest: an array of cumulative snapshots is accepted too; the
+    // replayed allocation-1 is ignored idempotently while allocation-2 lands.
+    let mut second = snapshot.clone();
+    second["allocationId"] = "allocation-2".into();
+    second["peerEgressBytes"] = 500.into();
+    assert_eq!(
+        client
+            .post(&ingest_url)
+            .bearer_auth(token)
+            .json(&serde_json::json!([snapshot.clone(), second]))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        http::StatusCode::NO_CONTENT
+    );
+    let records: serde_json::Value = client
+        .get(&usage_url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        records["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["sessionId"] == "allocation-2")
+    );
+
     let mut invalid = snapshot.clone();
     invalid["allocationId"] = "bad/id".into();
     assert_eq!(

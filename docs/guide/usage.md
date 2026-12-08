@@ -151,13 +151,17 @@ side; missing peer values are absent, not zero. Coturn exposes both sides.
 Hosting network costs may include outbound on both sides, and differ in IP
 overhead; accounting configuration must document that boundary.
 
-Cloudflare GraphQL is queried by account/key/customIdentifier over the scope
-lifetime, with repeated lookback for 24 hours after credential expiry. Analytics
-is delayed (the provider currently documents roughly 30 seconds), provisional,
+Cloudflare GraphQL is queried once per TURN key per minute — grouped by
+customIdentifier instead of once per scope — and rows are distributed to the
+scopes liveman issued, on a collector task separate from node polling so a slow
+provider never starves it. The query window covers the scopes' lifetime, with
+repeated lookback for 24 hours after credential expiry; expired scope registry
+entries are then deleted (marker records remain in the journal). Analytics is
+delayed (the provider currently documents roughly 30 seconds), provisional,
 and not an invoice. Results replace cumulative scope records; they are never
 added to estimates from SFU relay paths. Failed GraphQL responses leave existing
-observations intact and expose a collection warning. This first implementation
-has a 10,000-row guard and no automatic historical invoice ingestion. Extend
+observations intact and expose a collection warning. Each key query has a
+10,000-row guard and there is no automatic historical invoice ingestion. Extend
 lookback or replay deliberately if provider reporting is delayed further.
 
 ### Coturn companion
@@ -176,12 +180,14 @@ coturn-usage \
 
 Use a stable ID for each **Coturn process lifetime**; keep it across companion
 restarts, change it when Coturn restarts. The companion consumes native
-`total_traffic` and `total_traffic/peer` Redis events, merges both halves, writes
-a durable local outbox, and retries authenticated snapshot uploads. Periodic
+`total_traffic` and `total_traffic/peer` Redis events, merges both halves in
+memory (the outbox is replayed once at startup), writes a durable local outbox,
+and uploads snapshots in batches, retrying durably. Periodic
 `/traffic` events are interval deltas and deliberately not used as totals.
-The POST `/api/usage/turn/coturn` also supports trusted collectors supplying
-cumulative `CoturnSnapshot` JSON with source revision, process/allocation/scope
-IDs, nullable side counters, and completeness/final flags.
+The POST `/api/usage/turn/coturn` accepts a single snapshot or an array
+(up to 256) of cumulative `CoturnSnapshot` JSON with source revision,
+process/allocation/scope IDs, nullable side counters, and completeness/final
+flags.
 
 Redis Pub/Sub does not replay gaps. The durable outbox protects events already
 received, not events lost before collection; keep scopes with no observations
