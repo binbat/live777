@@ -521,6 +521,11 @@ async fn collect_nodes(s: &AppState) -> Result<()> {
                     .await?;
                 ensure!(response.status().is_success(), "node usage unavailable");
                 let mut page: Page = response.json().await?;
+                if !page.warnings.is_empty() {
+                    // e.g. the node capped its un-acked journal and dropped
+                    // the oldest segments: surface the loss, never hide it.
+                    tracing::warn!(node = alias, warnings = ?page.warnings, "node usage journal warning");
+                }
                 let identity_key = format!("source-identity:{source}");
                 let identities = m.journal.states(&identity_key).await?;
                 let previous = identities

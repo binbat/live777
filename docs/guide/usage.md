@@ -25,7 +25,9 @@ Optional `ack` is the consumer's committed cursor: journal segments fully
 below it are deleted on the next poll, so an acknowledged consumer shrinks
 the edge journal instead of growing it forever. A journal nobody acks is
 capped at 64 segments; the oldest un-acked segments are dropped with a
-warning rather than filling the disk. `journalId` comes from a `generation`
+warning rather than filling the disk, and the drop is reported as
+`journal_truncated_unacked` in `warnings`, so consumers see the gap instead
+of replaying past it silently. `journalId` comes from a `generation`
 file in the journal directory: replacing the directory creates a new identity
 and consumers replay from zero. The journal is append-only frames
 (`len/seq/JSON` per record) fsynced once per batch; a torn tail from an

@@ -43,6 +43,9 @@ struct Inner {
     next_seq: u64,
     segment_cap: u64,
     max_segments: usize,
+    /// Set when the segment cap forced dropping un-acked data: consumers see
+    /// this as a page warning instead of a silent gap in their replay.
+    unacked_loss: bool,
 }
 
 /// Append-only journal. Cheap clone; all I/O happens on a blocking thread.
@@ -126,6 +129,7 @@ impl Wal {
             next_seq,
             segment_cap,
             max_segments,
+            unacked_loss: false,
         };
         Ok(Self {
             inner: Arc::new(Mutex::new(inner)),
@@ -189,12 +193,17 @@ impl Wal {
         let generation = self.generation();
         self.run(move |inner| {
             let (records, cursor, more) = fold(inner, after, resource, limit)?;
+            let warnings = if inner.unacked_loss {
+                vec!["journal_truncated_unacked".to_string()]
+            } else {
+                Vec::new()
+            };
             Ok(Page {
                 records,
                 cursor,
                 has_more: more,
                 journal_id: generation,
-                warnings: Vec::new(),
+                warnings,
             })
         })
         .await
@@ -259,6 +268,7 @@ impl Wal {
                     inner.max_segments,
                     old.path.display()
                 );
+                inner.unacked_loss = true;
                 std::fs::remove_file(&old.path)?;
                 deleted += 1;
             }
@@ -465,6 +475,10 @@ mod tests {
         }
         let deleted = wal.truncate(0).await.unwrap();
         assert!(deleted >= 1);
+        // The forced drop is visible to consumers as a warning, not a silent
+        // replay gap.
+        let page = wal.page(0, None, 100).await.unwrap();
+        assert_eq!(page.warnings, ["journal_truncated_unacked"]);
     }
 
     #[tokio::test]
