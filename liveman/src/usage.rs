@@ -418,6 +418,22 @@ fn coturn_record(scope: Scope, r: &CoturnSnapshot) -> Result<Record> {
         scope.provider_id == r.provider_id,
         "scope/provider mismatch"
     );
+    ensure!(
+        r.started_at_ms >= scope.started_at_ms && r.started_at_ms <= scope.expires_at_ms,
+        "allocation outside TURN credential scope"
+    );
+    ensure!(
+        !r.complete
+            || [
+                r.client_ingress_bytes,
+                r.client_egress_bytes,
+                r.peer_ingress_bytes,
+                r.peer_egress_bytes,
+            ]
+            .into_iter()
+            .all(|value| value.is_some()),
+        "complete allocation is missing counters"
+    );
     for id in [&r.instance_id, &r.allocation_id] {
         ensure!(
             !id.is_empty()
@@ -809,6 +825,12 @@ mod tests {
         assert!(coturn_record(scope("relay"), &bad).is_err());
         bad = snapshot();
         bad.observed_at_ms = 9;
+        assert!(coturn_record(scope("relay"), &bad).is_err());
+        bad = snapshot();
+        bad.client_ingress_bytes = None;
+        assert!(coturn_record(scope("relay"), &bad).is_err());
+        bad = snapshot();
+        bad.started_at_ms = 21;
         assert!(coturn_record(scope("relay"), &bad).is_err());
         assert!(coturn_record(scope("other"), &snapshot()).is_err());
     }
