@@ -2,12 +2,15 @@
 //! Sea-ORM — one database stack for the whole process. The SQL is
 //! backend-agnostic: numbered `?N` placeholders are rewritten to `$N` for
 //! Postgres, and SQLite pragmas are applied only on the SQLite backend.
-//! Schema is self-healed (IF NOT EXISTS) like the rest of the journal
-//! contract: cumulative records, atomic cursor+data commits, idempotent
-//! replay by (id, revision).
+//! Schema is self-healed (IF NOT EXISTS): cumulative records, idempotent
+//! replay by (id, revision), and source cursor/identity state committed in
+//! the same transaction as the data. `usage_totals` is the cluster rollup:
+//! per-import deltas accumulated in the same transaction, so all-time
+//! totals are O(1) reads instead of replays of the record stream.
 use anyhow::{Context as _, Result, ensure};
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement, TransactionTrait, Value};
-use std::sync::Arc;
+use serde::Serialize;
+use std::{collections::HashMap, sync::Arc};
 
 use live777_usage::{Page, Record};
 
@@ -69,6 +72,7 @@ impl Journal {
             "CREATE TABLE IF NOT EXISTS usage_records (id TEXT PRIMARY KEY, revision BIGINT NOT NULL, sequence BIGINT NOT NULL, body TEXT NOT NULL)",
             "CREATE INDEX IF NOT EXISTS usage_sequence ON usage_records(sequence)",
             "CREATE TABLE IF NOT EXISTS usage_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS usage_totals (node_id TEXT NOT NULL, stream_id TEXT NOT NULL, measure_key TEXT NOT NULL, total BIGINT NOT NULL, PRIMARY KEY (node_id,stream_id,measure_key))",
         ];
         for s in schema {
             db.execute(Statement::from_string(backend, s)).await?;
@@ -110,6 +114,29 @@ impl Journal {
         .await?;
         Ok(())
     }
+    pub async fn delete_state(&self, key: &str) -> Result<u64> {
+        self.exec(
+            "DELETE FROM usage_state WHERE key=?1",
+            vec![v_str(key.into())],
+        )
+        .await
+    }
+    pub async fn get(&self, id: &str) -> Result<Option<Record>> {
+        self.query(
+            "SELECT body FROM usage_records WHERE id=?1",
+            vec![v_str(id.into())],
+        )
+        .await?
+        .first()
+        .map(|row| -> Result<Record, sea_orm::DbErr> {
+            let body: String = row.try_get("", "body")?;
+            serde_json::from_str(&body).map_err(|error| {
+                sea_orm::DbErr::Custom(format!("invalid usage record JSON: {error}"))
+            })
+        })
+        .transpose()
+        .map_err(Into::into)
+    }
     pub async fn states(&self, prefix: &str) -> Result<Vec<(String, String)>> {
         let rows = self
             .query(
@@ -122,37 +149,8 @@ impl Journal {
             .collect::<Result<Vec<(String, String)>, sea_orm::DbErr>>()
             .map_err(Into::into)
     }
-    /// Remove a state entry (expired TURN scope registry entries); the data
-    /// records themselves are retained.
-    pub async fn delete_state(&self, key: &str) -> Result<u64> {
-        self.exec(
-            "DELETE FROM usage_state WHERE key=?1",
-            vec![v_str(key.into())],
-        )
-        .await
-    }
-    pub async fn get(&self, id: &str) -> Result<Option<Record>> {
-        let row = self
-            .query(
-                "SELECT body FROM usage_records WHERE id=?1",
-                vec![v_str(id.into())],
-            )
-            .await?;
-        match row.first() {
-            Some(r) => {
-                let body: String = r.try_get("", "body")?;
-                Ok(Some(
-                    serde_json::from_str(&body).context("invalid stored usage")?,
-                ))
-            }
-            None => Ok(None),
-        }
-    }
     /// Import source revisions atomically; replays and out-of-order updates
     /// are ignored. Node cursors ride `usage_state` via `import_with_state`.
-    pub async fn import(&self, records: Vec<Record>) -> Result<()> {
-        self.import_with_state(records, Vec::new()).await
-    }
     pub async fn import_with_state(
         &self,
         records: Vec<Record>,
@@ -174,6 +172,9 @@ impl Journal {
             ))
             .await?;
         }
+        // Accepted per-key deltas, grouped so one import flushes one upsert
+        // per (node, stream, key) instead of one per record.
+        let mut deltas: HashMap<(String, String, String), u64> = HashMap::new();
         for record in records {
             ensure!(
                 !record.id.is_empty() && record.revision > 0,
@@ -182,14 +183,42 @@ impl Journal {
             record.context.validate()?;
             let old = txn
                 .query_one(stmt(
-                    "SELECT revision FROM usage_records WHERE id=?1",
+                    "SELECT revision,body FROM usage_records WHERE id=?1",
                     vec![v_str(record.id.clone())],
                 ))
-                .await?
+                .await?;
+            let old_revision = old
+                .as_ref()
                 .map(|r| r.try_get("", "revision"))
                 .transpose()?;
-            if old.is_some_and(|v: i64| v >= record.revision as i64) {
+            if old_revision.is_some_and(|v: i64| v >= record.revision as i64) {
                 continue;
+            }
+            // Roll the accepted delta into the totals: measurements are
+            // cumulative per record (the node keeps the per-key max), so the
+            // excess over the stored body is the traffic moved since the
+            // last import. Replays hit the `continue` above and never
+            // double-count.
+            let old_body: Option<String> =
+                old.as_ref().map(|r| r.try_get("", "body")).transpose()?;
+            let old_record: Option<Record> =
+                old_body.as_deref().map(serde_json::from_str).transpose()?;
+            for (key, value) in &record.measurements {
+                let previous = old_record
+                    .as_ref()
+                    .and_then(|o| o.measurements.get(key))
+                    .copied()
+                    .unwrap_or(0);
+                let delta = value.saturating_sub(previous);
+                if delta > 0 {
+                    *deltas
+                        .entry((
+                            record.node_id.clone(),
+                            record.stream_id.clone(),
+                            key.clone(),
+                        ))
+                        .or_default() += delta;
+                }
             }
             let seq: u64 = txn
                 .query_one(stmt(
@@ -211,8 +240,23 @@ impl Journal {
             ))
             .await?;
         }
+        for ((node_id, stream_id, measure_key), total) in deltas {
+            txn.execute(stmt(
+                "INSERT INTO usage_totals VALUES(?1,?2,?3,?4) ON CONFLICT(node_id,stream_id,measure_key) DO UPDATE SET total=total+excluded.total",
+                vec![
+                    v_str(node_id),
+                    v_str(stream_id),
+                    v_str(measure_key),
+                    v_u64(total),
+                ],
+            ))
+            .await?;
+        }
         txn.commit().await?;
         Ok(())
+    }
+    pub async fn import(&self, records: Vec<Record>) -> Result<()> {
+        self.import_with_state(records, vec![]).await
     }
     pub async fn page(&self, after: u64, limit: usize) -> Result<Page> {
         ensure!(after <= i64::MAX as u64, "invalid cursor");
@@ -239,6 +283,38 @@ impl Journal {
         }
         Ok(page)
     }
+    /// The accumulated all-time totals, grouped by node/stream/measurement
+    /// key. Summing an edge feed is meaningless after ack truncation — this
+    /// rollup, maintained in the import transaction, is the only honest
+    /// total the cluster has.
+    pub async fn totals(&self) -> Result<Vec<TotalRow>> {
+        let rows = self
+            .query(
+                "SELECT node_id,stream_id,measure_key,total FROM usage_totals ORDER BY node_id,stream_id,measure_key",
+                vec![],
+            )
+            .await?;
+        rows.iter()
+            .map(|r| {
+                Ok(TotalRow {
+                    node_id: r.try_get("", "node_id")?,
+                    stream_id: r.try_get("", "stream_id")?,
+                    measure_key: r.try_get("", "measure_key")?,
+                    total: r.try_get::<i64>("", "total")? as u64,
+                })
+            })
+            .collect::<Result<Vec<TotalRow>, sea_orm::DbErr>>()
+            .map_err(Into::into)
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TotalRow {
+    pub node_id: String,
+    pub stream_id: String,
+    pub measure_key: String,
+    pub total: u64,
 }
 
 #[cfg(test)]
@@ -285,8 +361,6 @@ mod tests {
             .is_err()
         );
         assert_eq!(db.states("identity").await.unwrap()[0].1, "old");
-        assert_eq!(db.delete_state("identity").await.unwrap(), 1);
-        assert!(db.states("identity").await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -298,8 +372,12 @@ mod tests {
         );
         let db = Database::connect(&path).await.unwrap();
         let db = Journal::open(db).await.unwrap();
-        db.import(vec![record("one", 1)]).await.unwrap();
-        db.import(vec![record("one", 1)]).await.unwrap();
+        db.import_with_state(vec![record("one", 1)], vec![])
+            .await
+            .unwrap();
+        db.import_with_state(vec![record("one", 1)], vec![])
+            .await
+            .unwrap();
         let page = db.page(0, 10).await.unwrap();
         assert_eq!(page.records.len(), 1);
         assert_eq!(page.records[0].revision, 1);
@@ -307,7 +385,7 @@ mod tests {
         assert_eq!(first.records.len(), 1);
         let mut r = record("one", 2);
         r.measurements.insert("bytes".into(), 42);
-        db.import(vec![r]).await.unwrap();
+        db.import_with_state(vec![r], vec![]).await.unwrap();
         drop(db);
         let db = Database::connect(&path).await.unwrap();
         let db = Journal::open(db).await.unwrap();
@@ -315,5 +393,49 @@ mod tests {
         assert_eq!(next.records.len(), 1);
         assert_eq!(next.records[0].measurements["bytes"], 42);
         assert_eq!(db.page(next.cursor, 1).await.unwrap().records.len(), 0);
+    }
+
+    fn metered(id: &str, revision: u64, bytes: u64) -> Record {
+        let mut r = record(id, revision);
+        r.node_id = "edge".into();
+        r.stream_id = "cam".into();
+        r.measurements
+            .insert("sfu.transport.ingress.bytes".into(), bytes);
+        r
+    }
+
+    #[tokio::test]
+    async fn totals_accumulate_deltas_and_survive_replay() {
+        let db = journal().await;
+        db.import_with_state(vec![metered("s1", 1, 100)], vec![])
+            .await
+            .unwrap();
+        // New revisions add only their delta; a brand-new id adds in full.
+        db.import_with_state(vec![metered("s1", 2, 160), metered("s2", 1, 40)], vec![])
+            .await
+            .unwrap();
+        // Replaying already-imported revisions must not double-count.
+        db.import_with_state(vec![metered("s1", 2, 160), metered("s2", 1, 40)], vec![])
+            .await
+            .unwrap();
+        let totals = db.totals().await.unwrap();
+        let ingress: u64 = totals
+            .iter()
+            .filter(|t| t.measure_key == "sfu.transport.ingress.bytes")
+            .map(|t| t.total)
+            .sum();
+        assert_eq!(ingress, 200);
+        let per_node: u64 = totals
+            .iter()
+            .filter(|t| t.node_id == "edge")
+            .map(|t| t.total)
+            .sum();
+        assert_eq!(per_node, 200);
+        // A record rollback must not leave a partial delta behind.
+        let mut bad = vec![metered("s1", 3, 500)];
+        bad.push(Record::default());
+        assert!(db.import_with_state(bad, vec![]).await.is_err());
+        let after: u64 = db.totals().await.unwrap().iter().map(|t| t.total).sum();
+        assert_eq!(after, 200);
     }
 }

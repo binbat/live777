@@ -1450,9 +1450,30 @@ async fn liveman_collects_attributed_node_usage() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
+    // Records and rollup commit in one transaction, so once the record is
+    // visible the accumulated total must cover it without any extra wait.
+    let totals: serde_json::Value = client
+        .get(format!("http://{addr}/api/usage/totals"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let edge_ingress: u64 = totals["totals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["nodeId"] == "usage-edge" && t["measureKey"] == "sfu.transport.ingress.bytes")
+        .filter_map(|t| t["total"].as_u64())
+        .sum();
+    assert!(
+        edge_ingress > 5000,
+        "usage totals did not accumulate: {totals}"
+    );
     publisher.stop().await;
 }
-
 #[cfg(feature = "usage")]
 #[tokio::test]
 async fn liveman_coturn_credentials_are_scoped_and_allocation_usage_is_imported() {

@@ -504,4 +504,4 @@ with the metrics plane) and persist all sampled records in one fsynced batch.
 `GET /api/usage` is an authenticated operator feed; never expose
 raw getStats (which contains addresses and ICE credentials). See
 `docs/guide/usage.md` for counter boundaries, path/reset limitations, restart
-recovery, ack retention, and liveman TURN adapters.
+recovery, ack retention and liveman collection.

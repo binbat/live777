@@ -131,7 +131,7 @@ just build                                     # web + Rust release
 | Feature | Purpose |
 |---|---|
 | `metrics` | Prometheus `/metrics` endpoint + forwarding counters (default feature; disable with `--no-default-features` to compile counters out to no-ops) |
-| `usage` | durable per-session usage metering, TURN usage collection and credential issuance, operator `/api/usage` feeds; on liveion inactive unless `[usage].database` is set, on liveman always active via `database.url` (see docs/guide/usage.md) |
+| `usage` | durable per-session media usage metering and operator `/api/usage` feeds; on liveion inactive unless `[usage].database` is set, on liveman always active via `database.url` (see docs/guide/usage.md) |
 | `webui` | embed static WebUI assets |
 | `cascade` | cluster cascading via `libwish` |
 | `net4mqtt` | MQTT-based tunneling |
@@ -427,12 +427,16 @@ cycle tests; they are the fastest way to exercise a local `live777` instance.
    -D warnings`, and `cargo nextest run --workspace` before finishing.
 
 Resource usage (opt-in `usage` feature): `libs/usage` owns provider-neutral
-measurements and the thin append-only `wal` journal used by liveion nodes and
-the coturn-usage companion outbox (fsynced frames, ack-driven segment
-truncation). The center-side journal is `liveman::usage::journal`, on
-liveman's configured database via Sea-ORM — one database stack for the whole
-process, no rusqlite. `liveman/src/usage.rs` collects node records and
-Cloudflare TURN analytics; `src/bin/coturn-usage.rs` durably forwards native
-Coturn final allocation events. live777 only meters traffic — pricing and
-billing belong to the consuming application; there are no rates, currencies or
-cost lines here. See [docs/guide/usage.md](docs/guide/usage.md).
+measurements and the thin append-only `wal` journal used by liveion nodes
+(fsynced frames, ack-driven segment truncation). The center-side journal is
+`liveman::usage::journal`, on liveman's configured database via Sea-ORM — one
+database stack for the whole process. `liveman/src/usage.rs` polls every
+node's `/api/usage` on a 5 s cadence and commits records plus source
+cursors/identities atomically; the committed cursor doubles as the node's
+retention ack. Each import also rolls the accepted per-record deltas into
+the `usage_totals` rollup (same transaction, replay-safe), served as
+`GET /api/usage/totals` and shown on the liveman dashboard — the only
+honest all-time total, since edge journals truncate on ack. live777 only
+meters media traffic — pricing and billing belong to the consuming
+application; TURN provider credentials and analytics are owned by the
+application. See [docs/guide/usage.md](docs/guide/usage.md).

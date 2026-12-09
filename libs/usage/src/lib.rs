@@ -3,8 +3,7 @@
 //!
 //! Storage backends sharing these types:
 //! - [`wal`]: the thin edge journal — append-only segments, one fsync per
-//!   batch, self-cleaning via consumer acks. Used by liveion nodes and the
-//!   coturn-usage companion outbox.
+//!   batch, self-cleaning via consumer acks. Used by liveion nodes.
 //! - `liveman::usage::journal`: the thick center journal on liveman's
 //!   configured database via Sea-ORM — upsert/idempotent imports, indexed
 //!   paging, cursor+data atomic commits. The process has exactly one

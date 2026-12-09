@@ -228,6 +228,7 @@ fn operator(s: &AppState) -> bool {
 pub(crate) fn route() -> Router<AppState> {
     Router::new()
         .route("/api/usage", get(index))
+        .route("/api/usage/totals", get(totals))
         .route("/api/usage/turn/credentials", post(issue))
         .route("/api/usage/turn/coturn", post(ingest_coturn))
 }
@@ -254,6 +255,23 @@ async fn index(State(s): State<AppState>, Query(q): Query<UsageQuery>) -> Respon
         }
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
+}
+/// Accumulated all-time totals, grouped by node/stream/measurement key.
+/// Paging `/api/usage` remains the replay feed; totals are an O(1) dashboard
+/// view maintained by the same journal transaction.
+async fn totals(State(s): State<AppState>) -> Response {
+    if !operator(&s) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    match s.usage.journal.totals().await {
+        Ok(rows) => Json(TotalsResponse { totals: rows }).into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TotalsResponse {
+    totals: Vec<journal::TotalRow>,
 }
 async fn issue(State(s): State<AppState>, Json(r): Json<CredentialsRequest>) -> Response {
     if !operator(&s) {

@@ -277,7 +277,7 @@ where
     #[cfg(feature = "usage")]
     let usage = usage::Meter::open(&cfg.usage, database_service.get_connection().clone())
         .await
-        .expect("invalid usage configuration");
+        .expect("failed to open the usage journal");
     let app_state = AppState {
         #[cfg(feature = "usage")]
         usage,

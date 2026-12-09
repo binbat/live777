@@ -1,12 +1,13 @@
 # Resource usage
 
-Liveion observes media; liveman owns cluster collection and TURN provider
-adapters. live777 only meters traffic — pricing and billing belong to the
-consuming application. There are no rates, currencies, cost lines or
-invoices anywhere in this system.
+Liveion observes media; liveman owns cluster collection. live777 only meters
+media traffic — pricing and billing belong to the consuming application. There
+are no rates, currencies, cost lines or invoices anywhere in this system.
+TURN providers (coturn, Cloudflare) are the application's own infrastructure:
+provider credentials and analytics stay outside live777.
+
 All endpoints require configured authentication and a wildcard operator token.
-No statistics endpoint exposes SDP, candidate addresses or TURN credentials.
-Usage endpoints bypass HTTP body trace logging, including credential issuance.
+No statistics endpoint exposes SDP, candidate addresses or credentials.
 
 Everything on this page is compiled only with the `usage` feature (`--features
 usage`); it is off by default. On liveman it is always active (the journal
@@ -23,22 +24,21 @@ node_id = "edge-1" # stable, unique node identity
 ```
 
 `GET /api/usage?cursor=0&limit=256` returns `records`, `cursor`, `hasMore`,
-`journalId`, and `warnings`.
-Optional `ack` is the consumer's committed cursor: journal segments fully
-below it are deleted on the next poll, so an acknowledged consumer shrinks
-the edge journal instead of growing it forever. A journal nobody acks is
-capped at 64 segments; the oldest un-acked segments are dropped with a
-warning rather than filling the disk, and the drop is reported as
-`journal_truncated_unacked` in `warnings`, so consumers see the gap instead
-of replaying past it silently. `journalId` comes from a `generation`
-file in the journal directory: replacing the directory creates a new identity
-and consumers replay from zero. The journal is append-only frames
+`journalId`, and `warnings`. Optional `ack` is the consumer's committed
+cursor: journal segments fully below it are deleted on the next poll, so an
+acknowledged consumer shrinks the edge journal instead of growing it forever.
+A journal nobody acks is capped at 64 segments; the oldest un-acked segments
+are dropped with a warning rather than filling the disk, and the drop is
+reported as `journal_truncated_unacked` in `warnings`, so consumers see the
+gap instead of replaying past it silently. `journalId` comes from a
+`generation` file in the journal directory: replacing the directory creates a
+new identity and consumers replay from zero. The journal is append-only frames
 (`len/seq/JSON` per record) fsynced once per batch; a torn tail from an
 interrupted write is truncated at startup, and the cursor is the logical
 frame sequence, so deletion never renumbers anything. Records carry
 session/stream/role, node/boot identities and the close reason — there is no
-client-supplied attribution header: applications correlate sessions to their
-own resources externally by session id.
+client-supplied attribution: applications correlate sessions to their own
+resources externally by session id.
 
 Measurements are cumulative:
 
@@ -71,6 +71,9 @@ this is not a lossless packet-by-packet path event log.
 
 ## Liveman
 
+Configure one provider for each TURN service whose traffic liveman should
+collect:
+
 ```toml
 [[usage.turns]]
 kind = "coturn"
@@ -78,7 +81,7 @@ id = "relay-eu"
 urls = ["turn:relay.example.com:3478?transport=udp"]
 secret = "shared-turn-secret"
 
-# Alternative:
+# Or use Cloudflare's managed TURN service:
 # [[usage.turns]]
 # kind = "cloudflare"
 # id = "relay-cloud"
@@ -88,17 +91,15 @@ secret = "shared-turn-secret"
 # analytics_token = "analytics-token"
 ```
 
-Provider secrets live in the operator-managed config file (the same as
-`auth.tokens`); they are redacted from Debug output, so config dumps and
-startup logs never print them.
+Provider secrets are redacted from configuration debug output.
 
-Configure `[usage]` on every node. Liveman polls all known nodes, including
-dynamically discovered ones, every five seconds. Data and source cursor/identity
-commit atomically; the committed cursor is passed back as the node's retention
-ack, so acknowledged journals stay small. Unavailable nodes leave a warning on
-the unified API; a successful API request is not proof all nodes were
-collected. Nodes with replaced journal directories have a new journal ID and
-are replayed from zero — and never ack old-generation data away.
+Liveman polls all known nodes, including dynamically discovered ones, every
+five seconds. Data and source cursor/identity commit atomically; the committed
+cursor is passed back as the node's retention ack, so acknowledged journals
+stay small. Unavailable nodes leave a warning on the unified API; a successful
+API request is not proof all nodes were collected. Nodes with replaced journal
+directories have a new journal ID and are replayed from zero — and never ack
+old-generation data away.
 
 `GET /api/usage` has the same wire format. Updates replace the same record by
 ID/revision. Never add successive snapshots or sum node and liveman views.
@@ -108,6 +109,15 @@ version of every record; it has no automatic retention deletion. Back up the
 database and manage storage explicitly. Consumers may replay from zero. Keep
 this operator API internal.
 
+`GET /api/usage/totals` is the O(1) rollup for dashboards: all-time totals
+grouped by node/stream/measurement key, accumulated in the same transaction
+as each import from the accepted per-record deltas (replays never
+double-count). Summing an edge node's feed is meaningless once acks have
+truncated its journal — this rollup is the only honest cluster total. Rows
+are keyed by the node's configured `node_id`, which is not necessarily the
+liveman alias. The liveman dashboard shows these totals on the streams
+overview.
+
 Cascade sessions have `feature=cascade`, separate node identities and
 credential-stripped source/destination origins when known. Attribute
 infrastructure transfer once by an explicit direction (typically sender
@@ -115,6 +125,11 @@ outbound); node work may include both endpoints. Correlate participant and
 internal AI-audio subscribers externally by session id. An automatic cascade
 has no application resource ID; keep that traffic unallocated instead of
 guessing a meeting from a reusable stream name.
+
+Applications correlate media sessions to their own resources externally by
+session id (the WHIP/WHEP response Location). The managed TURN credential API
+can additionally record opaque meeting/participant context and issue a scoped
+Coturn or Cloudflare credential. Keep raw personal data out of that context.
 
 ### TURN scopes
 
