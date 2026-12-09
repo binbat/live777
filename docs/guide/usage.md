@@ -74,6 +74,28 @@ this is not a lossless packet-by-packet path event log.
 
 ## Liveman
 
+Configure one provider for each TURN service whose traffic liveman should
+collect:
+
+```toml
+[[usage.turns]]
+kind = "coturn"
+id = "relay-eu"
+urls = ["turn:relay.example.com:3478?transport=udp"]
+secret = "shared-turn-secret"
+
+# Or use Cloudflare's managed TURN service:
+# [[usage.turns]]
+# kind = "cloudflare"
+# id = "relay-cloud"
+# account_id = "account-id"
+# key_id = "turn-key-id"
+# key_token = "turn-key-token"
+# analytics_token = "analytics-token"
+```
+
+Provider secrets are redacted from configuration debug output.
+
 Liveman polls all known nodes, including dynamically discovered ones, every
 five seconds. Data and source cursor/identity commit atomically; the committed
 cursor and journal ID are passed back as the node's retention ack, so a stale
@@ -109,13 +131,85 @@ internal AI-audio subscribers externally by session id. An automatic cascade
 has no application resource ID; keep that traffic unallocated instead of
 guessing a meeting from a reusable stream name.
 
-## External correlation
+Applications correlate media sessions to their own resources externally by
+session id (the WHIP/WHEP response Location). The managed TURN credential API
+can additionally record opaque meeting/participant context and issue a scoped
+Coturn or Cloudflare credential. Keep raw personal data out of that context.
 
-There is no client-supplied attribution anywhere in this system: applications
-correlate sessions to their own resources externally by session id (the
-WHIP/WHEP response Location). TURN usage follows the same rule — the
-application mints its own coturn `expiry:scope` HMAC usernames or Cloudflare
-`customIdentifier`, reads the providers' native telemetry itself, and joins
-both feeds in its own store. Records' `paths` (ICE candidate types) show which
-sessions flowed over a relay, so TURN-side usage can be cross-checked against
-SFU sessions.
+### TURN scopes
+
+`POST /api/usage/turn/credentials` accepts:
+
+```json
+{"context":{"resourceId":"meeting-opaque","participantId":"user-opaque","purpose":"camera"},"providerId":"relay-eu","ttl":3600}
+```
+
+It returns `scopeId` and `iceServers`. Attribution is persisted before issuing
+credentials. TTL is bounded to 60–86400 seconds. Do not reuse scopes between
+meetings. Cloudflare gets `customIdentifier=scopeId`; Coturn gets an expiring
+`timestamp:scopeId` username. A scope may have several allocations.
+For clients requiring ICE servers before the offer, call the credential API
+first. This is the only way scopes are issued — WHIP/WHEP signaling does not
+inject credentials automatically. The provider must be a configured
+`[[usage.turns]]` entry, and attribution depends on the TURN provider being
+reachable.
+
+Canonical TURN metrics (directions viewed **from the TURN server**):
+
+| Metric | Direction |
+| --- | --- |
+| `turn.client.ingress.bytes` | TURN client → TURN |
+| `turn.client.egress.bytes` | TURN → TURN client |
+| `turn.peer.ingress.bytes` | peer/SFU → TURN |
+| `turn.peer.egress.bytes` | TURN → peer/SFU |
+
+Do not sum all four as unique media bytes. Cloudflare only provides the client
+side; missing peer values are absent, not zero. Coturn exposes both sides.
+Hosting network costs may include outbound on both sides, and differ in IP
+overhead; accounting configuration must document that boundary.
+
+Cloudflare GraphQL is queried once per TURN key per minute — grouped by
+customIdentifier instead of once per scope — and rows are distributed to the
+scopes liveman issued, on a collector task separate from node polling so a slow
+provider never starves it. The query window covers the scopes' lifetime, with
+repeated lookback for 24 hours after credential expiry; expired scope registry
+entries are then deleted (marker records remain in the journal). Analytics is
+delayed (the provider currently documents roughly 30 seconds), provisional,
+and not an invoice. Results replace cumulative scope records; they are never
+added to estimates from SFU relay paths. Failed GraphQL responses leave existing
+observations intact and expose a collection warning. Each key query has a
+10,000-row guard and there is no automatic historical invoice ingestion. Extend
+lookback or replay deliberately if provider reporting is delayed further.
+
+### Coturn companion
+
+Enable Coturn `redis-statsdb`, then run the `coturn-usage` binary:
+
+```sh
+coturn-usage \
+  --redis-url redis://127.0.0.1/ \
+  --instance-id turn-process-unique-id \
+  --provider-id relay-eu \
+  --database /data/coturn-outbox.wal \
+  --liveman-url http://liveman:8888 \
+  --liveman-token "$OPERATOR_TOKEN"
+```
+
+Use a stable ID for each **Coturn process lifetime**; keep it across companion
+restarts, change it when Coturn restarts. The companion consumes native
+`total_traffic` and `total_traffic/peer` Redis events, merges both halves in
+memory (the outbox is replayed once at startup), writes a durable local outbox,
+and uploads snapshots in batches, retrying durably. Periodic
+`/traffic` events are interval deltas and deliberately not used as totals.
+The POST `/api/usage/turn/coturn` accepts a single snapshot or an array
+(up to 256) of cumulative `CoturnSnapshot` JSON with source revision,
+process/allocation/scope IDs, nullable side counters, and completeness/final
+flags.
+
+Redis Pub/Sub does not replay gaps. The durable outbox protects events already
+received, not events lost before collection; keep scopes with no observations
+pending, and use a durable native event/log bridge if stricter guarantees are
+required. Coturn process crashes may lose final totals. This adapter reports
+allocation final totals, not live per-allocation billing. Prometheus is for
+monitoring; do not enable unbounded ephemeral username labels for accounting.
+

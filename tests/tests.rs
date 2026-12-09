@@ -1474,3 +1474,181 @@ async fn liveman_collects_attributed_node_usage() {
     );
     publisher.stop().await;
 }
+#[cfg(feature = "usage")]
+#[tokio::test]
+async fn liveman_coturn_credentials_are_scoped_and_allocation_usage_is_imported() {
+    let token = "turn-meter-test-token";
+    let mut cfg = liveman::config::Config::default();
+    cfg.database.url = "sqlite::memory:".into();
+    cfg.auth.tokens = vec![token.into()];
+    cfg.usage.turns = vec![liveman::usage::TurnProvider::Coturn {
+        id: "relay".into(),
+        urls: vec!["turn:relay.example.test:3478?transport=udp".into()],
+        secret: "shared-turn-secret".into(),
+    }];
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    cfg.http.listen = addr;
+    cfg.validate().unwrap();
+    tokio::spawn(liveman::serve(cfg, listener, shutdown_signal()));
+    let client = reqwest::Client::new();
+    let credentials_url = format!("http://{addr}/api/usage/turn/credentials");
+    let request = serde_json::json!({
+        "context":{"resourceId":"meeting-turn","participantId":"speaker-1","purpose":"camera"},
+        "providerId":"relay"
+    });
+    assert_eq!(
+        client
+            .post(&credentials_url)
+            .json(&request)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        http::StatusCode::UNAUTHORIZED
+    );
+    let issued = client
+        .post(&credentials_url)
+        .bearer_auth(token)
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(issued.status(), http::StatusCode::OK);
+    let credentials: serde_json::Value = issued.json().await.unwrap();
+    let scope = credentials["scopeId"].as_str().unwrap();
+    assert_eq!(
+        credentials["iceServers"][0]["urls"][0],
+        "turn:relay.example.test:3478?transport=udp"
+    );
+    assert!(
+        credentials["iceServers"][0]["username"]
+            .as_str()
+            .unwrap()
+            .contains(scope)
+    );
+
+    let usage_url = format!("http://{addr}/api/usage");
+    let initial: serde_json::Value = client
+        .get(&usage_url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(initial["records"][0]["status"], "awaiting_usage");
+    let snapshot = serde_json::json!({
+        "providerId":"relay", "scopeId":scope, "instanceId":"coturn-pod-1",
+        "allocationId":"allocation-1", "revision":1, "startedAtMs":10,
+        "observedAtMs":20, "finished":true, "complete":true,
+        "clientIngressBytes":100, "clientEgressBytes":200,
+        "peerIngressBytes":300, "peerEgressBytes":400
+    });
+    let ingest_url = format!("http://{addr}/api/usage/turn/coturn");
+    assert_eq!(
+        client
+            .post(&ingest_url)
+            .bearer_auth(token)
+            .json(&snapshot)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        http::StatusCode::NO_CONTENT
+    );
+    let records: serde_json::Value = client
+        .get(&usage_url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let allocations = records["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| {
+            r["category"] == "turn" && r["provider"] == "relay" && r["sessionId"] == "allocation-1"
+        })
+        .unwrap();
+    assert_eq!(allocations["status"], "completed");
+    assert_eq!(allocations["context"]["resourceId"], "meeting-turn");
+    assert_eq!(allocations["measurements"]["turn.peer.egress.bytes"], 400);
+    assert_eq!(allocations["completeness"], "complete");
+    let marker = records["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| {
+            r["id"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("turn-scope:")
+        })
+        .unwrap();
+    assert_eq!(marker["status"], "observed");
+
+    // Batch ingest: an array of cumulative snapshots is accepted too; the
+    // replayed allocation-1 is ignored idempotently while allocation-2 lands.
+    let mut second = snapshot.clone();
+    second["allocationId"] = "allocation-2".into();
+    second["peerEgressBytes"] = 500.into();
+    assert_eq!(
+        client
+            .post(&ingest_url)
+            .bearer_auth(token)
+            .json(&serde_json::json!([snapshot.clone(), second]))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        http::StatusCode::NO_CONTENT
+    );
+    let records: serde_json::Value = client
+        .get(&usage_url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        records["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["sessionId"] == "allocation-2")
+    );
+
+    let mut invalid = snapshot.clone();
+    invalid["allocationId"] = "bad/id".into();
+    assert_eq!(
+        client
+            .post(&ingest_url)
+            .bearer_auth(token)
+            .json(&invalid)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        http::StatusCode::BAD_REQUEST
+    );
+    invalid = snapshot;
+    invalid["scopeId"] = "unknown-scope".into();
+    assert_eq!(
+        client
+            .post(&ingest_url)
+            .bearer_auth(token)
+            .json(&invalid)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        http::StatusCode::BAD_REQUEST
+    );
+}

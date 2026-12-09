@@ -114,6 +114,29 @@ impl Journal {
         .await?;
         Ok(())
     }
+    pub async fn delete_state(&self, key: &str) -> Result<u64> {
+        self.exec(
+            "DELETE FROM usage_state WHERE key=?1",
+            vec![v_str(key.into())],
+        )
+        .await
+    }
+    pub async fn get(&self, id: &str) -> Result<Option<Record>> {
+        self.query(
+            "SELECT body FROM usage_records WHERE id=?1",
+            vec![v_str(id.into())],
+        )
+        .await?
+        .first()
+        .map(|row| -> Result<Record, sea_orm::DbErr> {
+            let body: String = row.try_get("", "body")?;
+            serde_json::from_str(&body).map_err(|error| {
+                sea_orm::DbErr::Custom(format!("invalid usage record JSON: {error}"))
+            })
+        })
+        .transpose()
+        .map_err(Into::into)
+    }
     pub async fn states(&self, prefix: &str) -> Result<Vec<(String, String)>> {
         let rows = self
             .query(
@@ -240,6 +263,9 @@ impl Journal {
         }
         txn.commit().await?;
         Ok(())
+    }
+    pub async fn import(&self, records: Vec<Record>) -> Result<()> {
+        self.import_with_state(records, vec![]).await
     }
     pub async fn page(&self, after: u64, limit: usize) -> Result<Page> {
         ensure!(after <= i64::MAX as u64, "invalid cursor");
