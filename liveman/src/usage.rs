@@ -710,11 +710,7 @@ async fn import_cloudflare_scope(
     let Some(mut record) = m.journal.get(&id).await? else {
         return Ok(());
     };
-    let completeness = if now_ms() < scope.started_at_ms + 30_000 {
-        "pending"
-    } else {
-        "complete"
-    };
+    let completeness = cloudflare_completeness(scope, now_ms());
     let ended_at = (now_ms() > scope.expires_at_ms).then_some(scope.expires_at_ms);
     // Analytics is polled on a one-minute cadence for the whole scope
     // lifetime; skip the import (and its revision) when nothing changed.
@@ -742,6 +738,14 @@ async fn import_cloudflare_scope(
     m.journal.import(vec![record]).await
 }
 
+fn cloudflare_completeness(scope: &Scope, now: i64) -> &'static str {
+    if now < scope.expires_at_ms.saturating_add(30_000) {
+        "pending"
+    } else {
+        "complete"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -758,6 +762,13 @@ mod tests {
             started_at_ms: 10,
             expires_at_ms: 20,
         }
+    }
+
+    #[test]
+    fn cloudflare_scope_stays_pending_until_expiry_and_analytics_delay() {
+        let scope = scope("cloud");
+        assert_eq!(cloudflare_completeness(&scope, 30_019), "pending");
+        assert_eq!(cloudflare_completeness(&scope, 30_020), "complete");
     }
 
     fn snapshot() -> CoturnSnapshot {
