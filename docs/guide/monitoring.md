@@ -1,9 +1,10 @@
 # Monitoring
 
-Live777 exposes Prometheus metrics out of the box — the endpoint is always
-compiled in, no cargo feature or config flag is needed. A ready-made
-Prometheus + Grafana stack ships in the repository for local use and as a
-starting point for production deployments.
+Live777 exposes Prometheus metrics out of the box — the endpoint is served by
+the default `metrics` cargo feature, no config flag is needed. Builds made
+with `--no-default-features` compile the counters out to no-ops and do not
+serve `/metrics`. A ready-made Prometheus + Grafana stack ships in the
+repository for local use and as a starting point for production deployments.
 
 ## Metrics endpoint
 

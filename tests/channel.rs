@@ -31,6 +31,7 @@ use common::shutdown_signal;
 /// Metrics registration is process-global and panics on a second call;
 /// nextest isolates test processes, but plain `cargo test` shares one, so
 /// every test that needs the registry must go through this single `Once`.
+#[cfg(feature = "metrics")]
 static METRICS_REGISTER: std::sync::Once = std::sync::Once::new();
 
 fn init_tracing() {
@@ -111,6 +112,7 @@ fn dc_target(listen: u16, target: u16, label: &str) -> liveion::config::TargetCo
     }
 }
 
+#[cfg(feature = "metrics")]
 #[tokio::test]
 async fn test_whepfrom_datachannel_udp_forwarding() {
     METRICS_REGISTER.call_once(liveion::metrics_register);

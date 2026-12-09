@@ -29,6 +29,8 @@ pub mod service;
 mod sse;
 mod store;
 mod tick;
+#[cfg(feature = "usage")]
+pub mod usage;
 mod utils;
 
 pub async fn serve<F>(cfg: Config, listener: TcpListener, signal: F)
@@ -272,7 +274,13 @@ where
         }
     }
 
+    #[cfg(feature = "usage")]
+    let usage = usage::Meter::open(database_service.get_connection().clone())
+        .await
+        .expect("failed to open the usage journal");
     let app_state = AppState {
+        #[cfg(feature = "usage")]
+        usage,
         config: cfg.clone(),
         client: client_req.build().unwrap(),
         storage: store,
@@ -284,9 +292,21 @@ where
         file_storage,
     };
 
+    #[cfg(feature = "usage")]
+    usage::spawn(app_state.clone());
     let app = Router::new()
         .merge(
             route::proxy::route()
+                .merge({
+                    #[cfg(feature = "usage")]
+                    {
+                        usage::route()
+                    }
+                    #[cfg(not(feature = "usage"))]
+                    {
+                        Router::new()
+                    }
+                })
                 .route("/api/token", post(token))
                 .layer(middleware::from_fn(access_middleware))
                 .layer(middleware::from_fn_with_state(
@@ -362,6 +382,8 @@ async fn static_handler(_: Uri) -> impl IntoResponse {
 
 #[derive(Clone)]
 struct AppState {
+    #[cfg(feature = "usage")]
+    usage: usage::Meter,
     config: Config,
     client: reqwest::Client,
     storage: Storage,

@@ -65,7 +65,7 @@ jobs:
       - name: Generate code coverage
         shell: bash
         run: |
-          FEATURES="source-all,webui,net4mqtt,recorder,cascade,rsmpeg,whepwright,rtsp,target-whip,target-rtp,target-rtsp"
+          FEATURES="source-all,webui,net4mqtt,recorder,cascade,rsmpeg,whepwright,rtsp,target-whip,target-rtp,target-rtsp,usage"
           # The Wayland compositor source is Linux-only; its tests run
           # headless (CPU compositing) and the X11 case needs xwayland.
           if [ "$RUNNER_OS" == "Linux" ]; then FEATURES="$FEATURES,source-wayland"; fi
@@ -127,7 +127,7 @@ jobs:
             # Native V4L2/libcamera/RDK backends require Linux kernel headers.
             # On macOS/Windows test the full non-native feature set + rsmpeg + whepwright instead.
             cargo build --all-targets \
-              --features source-all,webui,net4mqtt,recorder,cascade,rsmpeg,whepwright,rtsp,target-whip,target-rtp,target-rtsp \
+              --features source-all,webui,net4mqtt,recorder,cascade,rsmpeg,whepwright,rtsp,target-whip,target-rtp,target-rtsp,usage \
               --release --verbose
           fi
       - name: Run host smoke scripts

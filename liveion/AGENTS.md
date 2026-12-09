@@ -491,3 +491,17 @@ immediately and a re-push cannot collide with a zombie publisher.
 Server-side keyframe requests (a puller's PLI/FIR relayed by mediamtx or
 another live777) arrive on the interleaved RTCP channel / UDP RTCP port and
 are forwarded to the publisher via `send_rtcp_to_publish`.
+
+## Usage metering
+
+`src/usage.rs` samples transport counters into the thin `libs/usage::wal`
+append-only journal (fsynced frames; ack-driven segment truncation; no
+database dependency) when built with the `usage` feature and
+`[usage].database` plus a stable `node_id` are set. Peer registration and
+removal in `forward/internal.rs` cover WHIP/WHEP and cascade lifetimes.
+Checkpoint ticks ride the manager stats tick (one 2 s sampling loop shared
+with the metrics plane) and persist all sampled records in one fsynced batch.
+`GET /api/usage` is an authenticated operator feed; never expose
+raw getStats (which contains addresses and ICE credentials). See
+`docs/guide/usage.md` for counter boundaries, path/reset limitations, restart
+recovery, ack retention and liveman collection.

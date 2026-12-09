@@ -2678,6 +2678,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "live777-usage"
+version = "0.10.2"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "livehal"
 version = "0.10.2"
 dependencies = [
@@ -2715,6 +2728,7 @@ dependencies = [
  "http-log",
  "iceserver",
  "libwish",
+ "live777-usage",
  "livehal",
  "livetwo",
  "mime_guess",
@@ -2777,6 +2791,7 @@ dependencies = [
  "http-body-util",
  "http-log",
  "iceserver",
+ "live777-usage",
  "mime_guess",
  "net4mqtt",
  "opendal",
@@ -2788,6 +2803,7 @@ dependencies = [
  "serde_json",
  "signal",
  "storage",
+ "tempfile",
  "tokio",
  "tokio-stream",
  "tokio-util",
