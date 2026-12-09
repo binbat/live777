@@ -30,6 +30,7 @@ const SEGMENT_CAP: u64 = 8 * 1024 * 1024;
 const MAX_SEGMENTS: usize = 64;
 const GENERATION_FILE: &str = "generation";
 const STATE_FILE: &str = "state.json";
+const UNACKED_LOSS_FILE: &str = "unacked-loss";
 
 struct Segment {
     path: PathBuf,
@@ -61,6 +62,7 @@ impl Wal {
         Self::open_with(dir, SEGMENT_CAP, MAX_SEGMENTS)
     }
     pub fn open_with(dir: impl AsRef<Path>, segment_cap: u64, max_segments: usize) -> Result<Self> {
+        let max_segments = max_segments.max(1);
         let dir = dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir)?;
         let gen_path = dir.join(GENERATION_FILE);
@@ -121,7 +123,8 @@ impl Wal {
         };
         let mut file = OpenOptions::new().append(true).open(&active)?;
         let offset = file.seek(SeekFrom::End(0))?;
-        let inner = Inner {
+        let unacked_loss = dir.join(UNACKED_LOSS_FILE).exists();
+        let mut inner = Inner {
             dir,
             file,
             active,
@@ -130,8 +133,12 @@ impl Wal {
             next_seq,
             segment_cap,
             max_segments,
-            unacked_loss: false,
+            unacked_loss,
         };
+        // Enforce the configured bound when reopening a journal created by an
+        // older version or with a larger cap. This also preserves the loss
+        // marker before any unacknowledged segment is removed.
+        enforce_segment_cap(&mut inner)?;
         Ok(Self {
             inner: Arc::new(Mutex::new(inner)),
             generation: generation.into(),
@@ -183,6 +190,7 @@ impl Wal {
             }
             if inner.offset >= inner.segment_cap {
                 rotate(inner)?;
+                enforce_segment_cap(inner)?;
             }
             Ok(())
         })
@@ -243,20 +251,8 @@ impl Wal {
                     kept.push(seg);
                 }
             }
-            while kept.len() > inner.max_segments {
-                let idx = if kept[0].path == active { 1 } else { 0 };
-                let old = kept.remove(idx);
-                tracing::warn!(
-                    "usage wal exceeds {} segments; dropping un-acked {}",
-                    inner.max_segments,
-                    old.path.display()
-                );
-                inner.unacked_loss = true;
-                std::fs::remove_file(&old.path)?;
-                deleted += 1;
-            }
             inner.segments = kept;
-            Ok(deleted)
+            Ok(deleted + enforce_segment_cap(inner)?)
         })
         .await
     }
@@ -295,6 +291,41 @@ impl Wal {
             .and_then(|(_, v)| v.parse().ok())
             .unwrap_or(0))
     }
+}
+
+/// Keep the retained WAL within its hard segment bound even when no consumer
+/// ever sends an ack. The durable marker is written before deleting data so
+/// the loss remains visible after restart.
+fn enforce_segment_cap(inner: &mut Inner) -> Result<usize> {
+    let mut deleted = 0;
+    while inner.segments.len() > inner.max_segments {
+        let idx = if inner.segments[0].path == inner.active {
+            1
+        } else {
+            0
+        };
+        if !inner.unacked_loss {
+            let marker = inner.dir.join(UNACKED_LOSS_FILE);
+            let mut file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(marker)?;
+            file.write_all(b"unacknowledged usage data was dropped\n")?;
+            file.sync_data()?;
+            inner.unacked_loss = true;
+        }
+        let old_path = inner.segments[idx].path.clone();
+        std::fs::remove_file(&old_path)?;
+        let old = inner.segments.remove(idx);
+        tracing::warn!(
+            "usage wal exceeds {} segments; dropping un-acked {}",
+            inner.max_segments,
+            old.path.display()
+        );
+        deleted += 1;
+    }
+    Ok(deleted)
 }
 
 fn load_state(dir: &Path) -> Result<BTreeMap<String, String>> {
@@ -456,30 +487,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn truncate_deletes_acked_segments_and_caps_growth() {
+    async fn append_caps_unacked_growth_and_truncate_deletes_acked_segments() {
         let tmp = tempfile::tempdir().unwrap();
         // Tiny segments so rotation is exercised quickly.
         let wal = Wal::open_with(tmp.path(), 128, 4).unwrap();
-        for i in 1..=8u64 {
+        for i in 1..=3u64 {
             let mut r = record(&format!("s{i}"), 1);
             r.measurements.insert("bytes".into(), i);
             wal.append(vec![r]).await.unwrap();
         }
-        let deleted = wal.truncate(4).await.unwrap();
+        let deleted = wal.truncate(1).await.unwrap();
         assert!(deleted >= 1);
-        // Fold still works across the truncation boundary: sequence 4 was
+        // Fold still works across the truncation boundary: sequence 1 was
         // acked, so only later frames remain visible after the cursor.
-        let page = wal.page(4, 100).await.unwrap();
+        let page = wal.page(1, 100).await.unwrap();
         assert!(!page.records.is_empty());
-        // Hard cap: ack=0 (no consumer), rotations must drop the oldest.
-        for i in 9..=16u64 {
+        // A producer with no consumer must still stay under the hard cap.
+        for i in 4..=16u64 {
             wal.append(vec![record(&format!("s{i}"), 1)]).await.unwrap();
         }
-        let deleted = wal.truncate(0).await.unwrap();
-        assert!(deleted >= 1);
-        // The forced drop is visible to consumers as a warning, not a silent
-        // replay gap.
+        let segments = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with("seg-") && name.ends_with(".log"))
+            })
+            .count();
+        assert!(segments <= 4);
+        // Forced drops are visible immediately and remain visible after a
+        // restart, rather than depending on a later ack request.
         let page = wal.page(0, 100).await.unwrap();
+        assert_eq!(page.warnings, ["journal_truncated_unacked"]);
+        drop(wal);
+        let reopened = Wal::open_with(tmp.path(), 128, 4).unwrap();
+        let page = reopened.page(0, 100).await.unwrap();
         assert_eq!(page.warnings, ["journal_truncated_unacked"]);
     }
 

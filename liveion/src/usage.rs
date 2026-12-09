@@ -335,6 +335,31 @@ pub(crate) struct Query {
     /// The consumer's committed cursor: segments fully below it are deleted,
     /// so an acknowledged poll shrinks the journal instead of growing it.
     pub ack: Option<u64>,
+    /// Journal generation that the consumer committed this cursor against.
+    /// Without it, a stale cursor from a replaced journal could delete the
+    /// beginning of the new generation before the consumer detects the swap.
+    pub ack_journal_id: Option<String>,
+}
+
+async fn apply_ack(journal: &Wal, ack: Option<u64>, ack_journal_id: Option<&str>) -> Result<bool> {
+    let Some(ack) = ack else {
+        return Ok(false);
+    };
+    let generation = journal.generation();
+    if ack_journal_id != Some(generation.as_str()) {
+        // At most one line per generation change and consumer: a consumer
+        // still acking a replaced generation is exactly what an operator
+        // needs to notice.
+        tracing::warn!(
+            ack,
+            ack_journal_id = ack_journal_id.unwrap_or("<none>"),
+            generation = generation.as_str(),
+            "usage ack ignored: journal generation mismatch"
+        );
+        return Ok(false);
+    }
+    journal.truncate(ack).await?;
+    Ok(true)
 }
 pub(crate) async fn index(
     axum::extract::State(s): axum::extract::State<crate::route::AppState>,
@@ -349,9 +374,7 @@ pub(crate) async fn index(
     };
     match t.journal.page(q.cursor, q.limit.unwrap_or(256)).await {
         Ok(page) => {
-            if let Some(ack) = q.ack
-                && let Err(e) = t.journal.truncate(ack).await
-            {
+            if let Err(e) = apply_ack(&t.journal, q.ack, q.ack_journal_id.as_deref()).await {
                 tracing::error!("usage wal truncation failed: {e}");
             }
             axum::Json(page).into_response()
@@ -363,6 +386,40 @@ pub(crate) async fn index(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn record(id: &str) -> Record {
+        Record {
+            id: id.into(),
+            revision: 1,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn ack_is_ignored_for_a_different_journal_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Wal::open_with(dir.path(), 1, 16).unwrap();
+        journal
+            .append(vec![record("one"), record("two"), record("three")])
+            .await
+            .unwrap();
+        let page = journal.page(0, 16).await.unwrap();
+        assert_eq!(page.records.len(), 3);
+
+        assert!(
+            !apply_ack(&journal, Some(u64::MAX), Some("old-generation"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(journal.page(0, 16).await.unwrap().records.len(), 3);
+
+        assert!(
+            apply_ack(&journal, Some(u64::MAX), Some(&page.journal_id))
+                .await
+                .unwrap()
+        );
+        assert!(journal.page(0, 16).await.unwrap().records.is_empty());
+    }
 
     #[test]
     fn cascade_origins_strip_credentials_paths_and_invalid_urls() {

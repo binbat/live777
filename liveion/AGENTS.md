@@ -495,8 +495,9 @@ are forwarded to the publisher via `send_rtcp_to_publish`.
 ## Usage metering
 
 `src/usage.rs` samples transport counters into the thin `libs/usage::wal`
-append-only journal (fsynced frames; ack-driven segment truncation; no
-database dependency) when built with the `usage` feature and
+append-only journal (fsynced frames; generation-checked ack-driven segment
+truncation — `ack` without a matching `ackJournalId` is ignored and logged;
+no database dependency) when built with the `usage` feature and
 `[usage].database` plus a stable `node_id` are set. Peer registration and
 removal in `forward/internal.rs` cover WHIP/WHEP and cascade lifetimes.
 Checkpoint ticks ride the manager stats tick (one 2 s sampling loop shared

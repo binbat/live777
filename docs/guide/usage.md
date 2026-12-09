@@ -25,12 +25,15 @@ node_id = "edge-1" # stable, unique node identity
 
 `GET /api/usage?cursor=0&limit=256` returns `records`, `cursor`, `hasMore`,
 `journalId`, and `warnings`. Optional `ack` is the consumer's committed
-cursor: journal segments fully below it are deleted on the next poll, so an
+cursor and must be paired with `ackJournalId` from the same page; the node
+ignores acknowledgements for a different journal generation. Journal segments
+fully below it are deleted on the next poll, so an
 acknowledged consumer shrinks the edge journal instead of growing it forever.
 A journal nobody acks is capped at 64 segments; the oldest un-acked segments
 are dropped with a warning rather than filling the disk, and the drop is
 reported as `journal_truncated_unacked` in `warnings`, so consumers see the
-gap instead of replaying past it silently. `journalId` comes from a
+gap instead of replaying past it silently. The warning survives node restarts.
+`journalId` comes from a
 `generation` file in the journal directory: replacing the directory creates a
 new identity and consumers replay from zero. The journal is append-only frames
 (`len/seq/JSON` per record) fsynced once per batch; a torn tail from an
@@ -73,11 +76,13 @@ this is not a lossless packet-by-packet path event log.
 
 Liveman polls all known nodes, including dynamically discovered ones, every
 five seconds. Data and source cursor/identity commit atomically; the committed
-cursor is passed back as the node's retention ack, so acknowledged journals
-stay small. Unavailable nodes leave a warning on the unified API; a successful
-API request is not proof all nodes were collected. Nodes with replaced journal
-directories have a new journal ID and are replayed from zero — and never ack
-old-generation data away.
+cursor and journal ID are passed back as the node's retention ack, so a stale
+cursor cannot truncate a replacement journal. Nodes with replaced journal
+directories are replayed from zero. Node journal-loss warnings are kept in the
+unified API alongside collection-health warnings while the node stays on that
+journal generation — the node forgets them when its journal is replaced, so
+liveman drops the replaced generation's warnings too. A successful API request
+is not proof that all nodes were collected without data loss.
 
 `GET /api/usage` has the same wire format. Updates replace the same record by
 ID/revision. Never add successive snapshots or sum node and liveman views.
