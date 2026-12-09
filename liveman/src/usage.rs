@@ -489,6 +489,19 @@ fn cloudflare_sums(row: &Value) -> Result<(u64, u64)> {
         .context("missing egress")?;
     Ok((ingress, egress))
 }
+fn cloudflare_groups_by_scope(groups: &[Value]) -> Result<std::collections::HashMap<&str, &Value>> {
+    let mut indexed = std::collections::HashMap::with_capacity(groups.len());
+    for row in groups {
+        let scope_id = row["dimensions"]["customIdentifier"]
+            .as_str()
+            .context("TURN analytics row has no customIdentifier")?;
+        ensure!(
+            indexed.insert(scope_id, row).is_none(),
+            "duplicate TURN analytics customIdentifier"
+        );
+    }
+    Ok(indexed)
+}
 pub(crate) fn spawn(s: AppState) {
     // Node journals are live feeds; poll them on a short cadence.
     let nodes = s.clone();
@@ -676,10 +689,9 @@ async fn collect_cloudflare(s: AppState) -> Result<()> {
                 .as_array()
                 .context("invalid TURN analytics")?;
             ensure!(groups.len() < 10_000, "TURN analytics truncated");
+            let groups_by_scope = cloudflare_groups_by_scope(groups)?;
             for scope in &scopes {
-                let row = groups.iter().find(|row| {
-                    row["dimensions"]["customIdentifier"].as_str() == Some(scope.id.as_str())
-                });
+                let row = groups_by_scope.get(scope.id.as_str()).copied();
                 // No row yet means the provider reports nothing for this
                 // identifier; import zeros like a reachable provider would.
                 let (ingress, egress) = match row {
@@ -880,5 +892,18 @@ mod tests {
         let row = json!({"sum":{"ingressBytes":12,"egressBytes":34}});
         assert_eq!(cloudflare_sums(&row).unwrap(), (12, 34));
         assert!(cloudflare_sums(&json!({"sum":{"ingressBytes":1}})).is_err());
+    }
+
+    #[test]
+    fn cloudflare_groups_are_indexed_by_unique_scope() {
+        let groups = vec![
+            json!({"dimensions":{"customIdentifier":"a"},"sum":{"ingressBytes":1,"egressBytes":2}}),
+            json!({"dimensions":{"customIdentifier":"b"},"sum":{"ingressBytes":3,"egressBytes":4}}),
+        ];
+        let indexed = cloudflare_groups_by_scope(&groups).unwrap();
+        assert_eq!(cloudflare_sums(indexed["a"]).unwrap(), (1, 2));
+        assert_eq!(cloudflare_sums(indexed["b"]).unwrap(), (3, 4));
+        assert!(cloudflare_groups_by_scope(&[groups[0].clone(), groups[0].clone()]).is_err());
+        assert!(cloudflare_groups_by_scope(&[json!({"sum":{}})]).is_err());
     }
 }
