@@ -78,8 +78,10 @@ Liveman polls all known nodes, including dynamically discovered ones, every
 five seconds. Data and source cursor/identity commit atomically; the committed
 cursor and journal ID are passed back as the node's retention ack, so a stale
 cursor cannot truncate a replacement journal. Nodes with replaced journal
-directories are replayed from zero. Node journal-loss warnings are retained in
-the unified API alongside collection-health warnings; a successful API request
+directories are replayed from zero. Node journal-loss warnings are kept in the
+unified API alongside collection-health warnings while the node stays on that
+journal generation — the node forgets them when its journal is replaced, so
+liveman drops the replaced generation's warnings too. A successful API request
 is not proof that all nodes were collected without data loss.
 
 `GET /api/usage` has the same wire format. Updates replace the same record by

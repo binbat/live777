@@ -347,6 +347,15 @@ async fn apply_ack(journal: &Wal, ack: Option<u64>, ack_journal_id: Option<&str>
     };
     let generation = journal.generation();
     if ack_journal_id != Some(generation.as_str()) {
+        // At most one line per generation change and consumer: a consumer
+        // still acking a replaced generation is exactly what an operator
+        // needs to notice.
+        tracing::warn!(
+            ack,
+            ack_journal_id = ack_journal_id.unwrap_or("<none>"),
+            generation = generation.as_str(),
+            "usage ack ignored: journal generation mismatch"
+        );
         return Ok(false);
     }
     journal.truncate(ack).await?;

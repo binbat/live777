@@ -126,6 +126,15 @@ impl Journal {
             .collect::<Result<Vec<(String, String)>, sea_orm::DbErr>>()
             .map_err(Into::into)
     }
+    /// Drop keys under `prefix` that do not also start with `keep` — e.g. a
+    /// node's journal warnings from a generation that has been replaced.
+    pub async fn prune_states(&self, prefix: &str, keep: &str) -> Result<u64> {
+        self.exec(
+            "DELETE FROM usage_state WHERE substr(key,1,length(?1))=?1 AND substr(key,1,length(?2))<>?2",
+            vec![v_str(prefix.into()), v_str(keep.into())],
+        )
+        .await
+    }
     /// Import source revisions atomically; replays and out-of-order updates
     /// are ignored. Node cursors ride `usage_state` via `import_with_state`.
     pub async fn import_with_state(
@@ -335,6 +344,37 @@ mod tests {
             .is_err()
         );
         assert_eq!(db.states("identity").await.unwrap()[0].1, "old");
+    }
+
+    #[tokio::test]
+    async fn prune_states_drops_only_keys_outside_the_kept_prefix() {
+        let db = journal().await;
+        for key in [
+            "node-warning:edge-a:gen-1:lost",
+            "node-warning:edge-a:gen-2:lost",
+            "node-warning:edge-b:gen-1:lost",
+        ] {
+            db.set_state(key, "1").await.unwrap();
+        }
+        let pruned = db
+            .prune_states("node-warning:edge-a:", "node-warning:edge-a:gen-2:")
+            .await
+            .unwrap();
+        assert_eq!(pruned, 1);
+        let remaining: Vec<String> = db
+            .states("node-warning:")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
+        assert_eq!(
+            remaining,
+            [
+                "node-warning:edge-a:gen-2:lost".to_string(),
+                "node-warning:edge-b:gen-1:lost".to_string()
+            ]
+        );
     }
 
     #[tokio::test]

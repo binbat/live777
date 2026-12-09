@@ -10,7 +10,7 @@ use axum::{
 use http::StatusCode;
 use live777_usage::Page;
 use serde::Deserialize;
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 mod journal;
 use journal::Journal;
@@ -114,9 +114,13 @@ pub(crate) fn spawn(s: AppState) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Node journal warnings persist as long as the node's generation
+        // lives; remember what was logged so a persistent warning is
+        // surfaced once per node instead of once per poll.
+        let mut warned: HashMap<String, (String, Vec<String>)> = HashMap::new();
         loop {
             tokio::select! {_=interval.tick()=>{},_=s.cancel.cancelled()=>break}
-            let result = collect_nodes(&s).await;
+            let result = collect_nodes(&s, &mut warned).await;
             let _ = s
                 .usage
                 .journal
@@ -133,7 +137,10 @@ pub(crate) fn spawn(s: AppState) {
         }
     });
 }
-async fn collect_nodes(s: &AppState) -> Result<()> {
+async fn collect_nodes(
+    s: &AppState,
+    warned: &mut HashMap<String, (String, Vec<String>)>,
+) -> Result<()> {
     let m = &s.usage;
     let mut failed = false;
     for (alias, node) in s.storage.get_map_nodes() {
@@ -154,9 +161,10 @@ async fn collect_nodes(s: &AppState) -> Result<()> {
                 .find(|(k, _)| k == &identity_key)
                 .map(|(_, v)| v);
             // Drain bounded pages per pass; a busy node cannot starve others.
-            // The committed cursor doubles as the retention ack: the node
-            // deletes journal segments fully below it, so acknowledged data
-            // shrinks the edge journal instead of growing it forever.
+            // The committed cursor, paired with the generation it committed
+            // against, doubles as the retention ack: the node deletes journal
+            // segments fully below it, so acknowledged data shrinks the edge
+            // journal instead of growing it forever.
             for _ in 0..8 {
                 let request = s
                     .client
@@ -172,20 +180,30 @@ async fn collect_nodes(s: &AppState) -> Result<()> {
                 let mut page: Page = response.json().await?;
                 if !page.warnings.is_empty() {
                     // e.g. the node capped its un-acked journal and dropped
-                    // the oldest segments: surface the loss, never hide it.
-                    tracing::warn!(node = alias, warnings = ?page.warnings, "node usage journal warning");
+                    // the oldest segments: surface the loss, never hide it —
+                    // but only once per node, generation and warning set.
+                    let seen = (page.journal_id.clone(), page.warnings.clone());
+                    if warned.get(&alias) != Some(&seen) {
+                        tracing::warn!(node = alias, warnings = ?page.warnings, "node usage journal warning");
+                        warned.insert(alias.clone(), seen);
+                    }
                 }
                 if previous.as_deref() != Some(page.journal_id.as_str()) {
                     // A replaced node journal has an unrelated cursor space;
                     // replay from zero and NEVER ack old-generation data away.
-                    let response = s
-                        .client
-                        .get(format!("{}/api/usage", node.url.trim_end_matches('/')))
-                        .bearer_auth(&node.token)
-                        .send()
-                        .await?;
-                    ensure!(response.status().is_success(), "node usage unavailable");
-                    page = response.json().await?;
+                    // First contact already paged from zero without an ack,
+                    // so the page in hand is the from-zero page — fetching
+                    // again would return it unchanged.
+                    if previous.is_some() || cursor != 0 {
+                        let response = s
+                            .client
+                            .get(format!("{}/api/usage", node.url.trim_end_matches('/')))
+                            .bearer_auth(&node.token)
+                            .send()
+                            .await?;
+                        ensure!(response.status().is_success(), "node usage unavailable");
+                        page = response.json().await?;
+                    }
                     previous = Some(page.journal_id.clone());
                 }
                 let identity = page.journal_id.clone();
@@ -194,12 +212,21 @@ async fn collect_nodes(s: &AppState) -> Result<()> {
                     .import_with_state(
                         page.records,
                         vec![
-                            (identity_key.clone(), identity),
+                            (identity_key.clone(), identity.clone()),
                             (format!("node-cursor:{source}"), page.cursor.to_string()),
                         ]
                         .into_iter()
                         .chain(warnings)
                         .collect(),
+                    )
+                    .await?;
+                // Journal-loss warnings describe one generation; the node
+                // forgets them when its journal is replaced, so drop the
+                // replaced generations' keys instead of reporting forever.
+                m.journal
+                    .prune_states(
+                        &format!("node-warning:{alias}:"),
+                        &format!("node-warning:{alias}:{identity}:"),
                     )
                     .await?;
                 cursor = page.cursor;

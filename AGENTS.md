@@ -428,12 +428,18 @@ cycle tests; they are the fastest way to exercise a local `live777` instance.
 
 Resource usage (opt-in `usage` feature): `libs/usage` owns provider-neutral
 measurements and the thin append-only `wal` journal used by liveion nodes
-(fsynced frames, ack-driven segment truncation). The center-side journal is
+(fsynced frames, generation-checked ack-driven segment truncation, a hard
+64-segment cap with a persistent `journal_truncated_unacked` loss marker).
+The center-side journal is
 `liveman::usage::journal`, on liveman's configured database via Sea-ORM — one
 database stack for the whole process. `liveman/src/usage.rs` polls every
 node's `/api/usage` on a 5 s cadence and commits records plus source
-cursors/identities atomically; the committed cursor doubles as the node's
-retention ack. Each import also rolls the accepted per-record deltas into
+cursors/identities atomically; the committed cursor, paired with the journal
+generation it committed against (`ackJournalId`), doubles as the node's
+retention ack, so a stale cursor cannot truncate a replaced journal. Node
+journal-loss warnings ride `node-warning:` state keys scoped to the
+reporting generation and surface in liveman's unified `/api/usage` feed.
+Each import also rolls the accepted per-record deltas into
 the `usage_totals` rollup (same transaction, replay-safe), served as
 `GET /api/usage/totals` and shown on the liveman dashboard — the only
 honest all-time total, since edge journals truncate on ack. live777 only
