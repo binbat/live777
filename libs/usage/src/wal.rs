@@ -261,7 +261,8 @@ impl Wal {
         .await
     }
     /// Persist a small key/value map (e.g. the companion's delivered cursor)
-    /// as an atomically replaced state file next to the segments.
+    /// next to the segments. The cursor only controls replay, so a missing
+    /// state file after a crash safely causes an idempotent resend.
     pub async fn set_state(&self, key: &str, value: &str) -> Result<()> {
         let key = key.to_string();
         let value = value.to_string();
@@ -270,8 +271,16 @@ impl Wal {
             map.insert(key, value);
             let tmp = inner.dir.join(format!("{STATE_FILE}.tmp"));
             std::fs::write(&tmp, serde_json::to_string(&map)?)?;
-            File::open(&tmp)?.sync_data()?;
-            std::fs::rename(&tmp, inner.dir.join(STATE_FILE))?;
+            OpenOptions::new().write(true).open(&tmp)?.sync_all()?;
+            let state = inner.dir.join(STATE_FILE);
+            #[cfg(windows)]
+            if state.exists() {
+                // std::fs::rename does not replace an existing destination on
+                // Windows. Removing the cursor first is safe: if interrupted,
+                // the sender replays already accepted snapshots idempotently.
+                std::fs::remove_file(&state)?;
+            }
+            std::fs::rename(&tmp, state)?;
             Ok(())
         })
         .await
@@ -503,6 +512,15 @@ mod tests {
         wal.append(vec![record("b", 1)]).await.unwrap();
         let page = wal.page(0, 10).await.unwrap();
         assert_eq!(page.records.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn state_cursor_can_be_created_and_replaced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wal = Wal::open(tmp.path()).unwrap();
+        wal.set_state("delivered", "1").await.unwrap();
+        wal.set_state("delivered", "2").await.unwrap();
+        assert_eq!(wal.cursor("delivered").await.unwrap(), 2);
     }
 
     #[tokio::test]
