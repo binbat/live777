@@ -11,7 +11,10 @@ use http::StatusCode;
 use live777_usage::{Context, Page, Record, now_ms};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    time::Duration,
+};
 pub mod coturn_collector;
 mod journal;
 
@@ -239,6 +242,12 @@ async fn index(State(s): State<AppState>, Query(q): Query<UsageQuery>) -> Respon
     let m = &s.usage;
     match m.journal.page(q.cursor, q.limit.unwrap_or(256)).await {
         Ok(mut p) => {
+            if attach_collection_warnings(&m.journal, &mut p)
+                .await
+                .is_err()
+            {
+                p.warnings.push("node_warnings_unavailable".into());
+            }
             for source in ["nodes", "turn"] {
                 let key = format!("health:{source}");
                 let ok = m
@@ -255,6 +264,36 @@ async fn index(State(s): State<AppState>, Query(q): Query<UsageQuery>) -> Respon
         }
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
+}
+async fn attach_collection_warnings(journal: &Journal, page: &mut Page) -> Result<()> {
+    let health = journal.states("health:nodes").await?;
+    if !health
+        .iter()
+        .any(|(key, value)| key == "health:nodes" && value == "ok")
+    {
+        page.warnings.push("nodes_collection_incomplete".into());
+    }
+    for (key, _) in journal.states("node-warning:").await? {
+        if let Some(source_warning) = key.strip_prefix("node-warning:") {
+            page.warnings.push(format!("node:{source_warning}"));
+        }
+    }
+    Ok(())
+}
+fn node_warning_states(
+    alias: &str,
+    generation: &str,
+    warnings: &[String],
+) -> Vec<(String, String)> {
+    warnings
+        .iter()
+        .map(|warning| {
+            (
+                format!("node-warning:{alias}:{generation}:{warning}"),
+                "1".into(),
+            )
+        })
+        .collect()
 }
 /// Accumulated all-time totals, grouped by node/stream/measurement key.
 /// Paging `/api/usage` remains the replay feed; totals are an O(1) dashboard
@@ -436,12 +475,27 @@ fn cloudflare_sums(row: &Value) -> Result<(u64, u64)> {
 }
 pub(crate) fn spawn(s: AppState) {
     // Node journals are live feeds; poll them on a short cadence.
-    tokio::spawn(collect_loop(
-        s.clone(),
-        Duration::from_secs(5),
-        "nodes",
-        collect_nodes,
-    ));
+    let nodes = s.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(5));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut warned: HashMap<String, (String, Vec<String>)> = HashMap::new();
+        loop {
+            tokio::select! {_=interval.tick()=>{},_=nodes.cancel.cancelled()=>break}
+            let result = collect_nodes(nodes.clone(), &mut warned).await;
+            let _ = nodes
+                .usage
+                .journal
+                .set_state(
+                    "health:nodes",
+                    if result.is_ok() { "ok" } else { "incomplete" },
+                )
+                .await;
+            if let Err(e) = result {
+                tracing::warn!("nodes usage collection incomplete: {e}");
+            }
+        }
+    });
     // Cloudflare analytics is delayed (the provider documents roughly 30 s)
     // and cumulative, so a one-minute cadence suffices; a slow analytics call
     // must never starve node collection.
@@ -475,74 +529,61 @@ where
         }
     }
 }
-async fn collect_nodes(s: AppState) -> Result<()> {
+async fn collect_nodes(
+    s: AppState,
+    warned: &mut HashMap<String, (String, Vec<String>)>,
+) -> Result<()> {
     let m = &s.usage;
     let mut failed = false;
     for (alias, node) in s.storage.get_map_nodes() {
         let result = async {
             let source = format!("node:{alias}:{}", node.url);
-            let mut cursor = m
-                .journal
-                .states(&format!("node-cursor:{source}"))
-                .await?
-                .into_iter()
-                .find(|(k, _)| k == &format!("node-cursor:{source}"))
-                .and_then(|(_, v)| v.parse().ok())
-                .unwrap_or(0);
-            // Drain bounded pages per pass; a busy node cannot starve others.
-            // The committed cursor doubles as the retention ack: the node
-            // deletes journal segments fully below it, so acknowledged data
-            // shrinks the edge journal instead of growing it forever.
+            let mut cursor = m.journal.states(&format!("node-cursor:{source}")).await?
+                .into_iter().find(|(k, _)| k == &format!("node-cursor:{source}"))
+                .and_then(|(_, v)| v.parse().ok()).unwrap_or(0);
+            let identity_key = format!("source-identity:{source}");
+            let identities = m.journal.states(&identity_key).await?;
+            let mut previous = identities.into_iter().find(|(k, _)| k == &identity_key).map(|(_, v)| v);
+            // Drain bounded pages per pass; the committed cursor and its journal generation form the ack.
             for _ in 0..8 {
-                let response = s
-                    .client
-                    .get(format!("{}/api/usage", node.url.trim_end_matches('/')))
-                    .bearer_auth(&node.token)
-                    .query(&[("cursor", cursor.to_string()), ("ack", cursor.to_string())])
-                    .send()
-                    .await?;
+                let request = s.client.get(format!("{}/api/usage", node.url.trim_end_matches('/'))).bearer_auth(&node.token);
+                let mut params = vec![("cursor", cursor.to_string())];
+                if let Some(journal_id) = &previous {
+                    params.push(("ack", cursor.to_string()));
+                    params.push(("ackJournalId", journal_id.clone()));
+                }
+                let response = request.query(&params).send().await?;
                 ensure!(response.status().is_success(), "node usage unavailable");
                 let mut page: Page = response.json().await?;
                 if !page.warnings.is_empty() {
-                    // e.g. the node capped its un-acked journal and dropped
-                    // the oldest segments: surface the loss, never hide it.
-                    tracing::warn!(node = alias, warnings = ?page.warnings, "node usage journal warning");
+                    let seen = (page.journal_id.clone(), page.warnings.clone());
+                    if warned.get(&alias) != Some(&seen) {
+                        tracing::warn!(node = alias, warnings = ?page.warnings, "node usage journal warning");
+                        warned.insert(alias.clone(), seen);
+                    }
                 }
-                let identity_key = format!("source-identity:{source}");
-                let identities = m.journal.states(&identity_key).await?;
-                let previous = identities
-                    .into_iter()
-                    .find(|(k, _)| k == &identity_key)
-                    .map(|(_, v)| v);
                 if previous.as_deref() != Some(page.journal_id.as_str()) {
-                    // A replaced node journal has an unrelated cursor space;
-                    // replay from zero and NEVER ack old-generation data away.
-                    let response = s
-                        .client
-                        .get(format!("{}/api/usage", node.url.trim_end_matches('/')))
-                        .bearer_auth(&node.token)
-                        .send()
-                        .await?;
-                    ensure!(response.status().is_success(), "node usage unavailable");
-                    page = response.json().await?;
+                    // Never apply an old-generation cursor as an ack. First contact already fetched from zero.
+                    if previous.is_some() || cursor != 0 {
+                        let response = s.client.get(format!("{}/api/usage", node.url.trim_end_matches('/')))
+                            .bearer_auth(&node.token).send().await?;
+                        ensure!(response.status().is_success(), "node usage unavailable");
+                        page = response.json().await?;
+                    }
+                    previous = Some(page.journal_id.clone());
                 }
-                m.journal
-                    .import_with_state(
-                        page.records,
-                        vec![
-                            (identity_key, page.journal_id),
-                            (format!("node-cursor:{source}"), page.cursor.to_string()),
-                        ],
-                    )
-                    .await?;
+                let generation = page.journal_id.clone();
+                let warnings = node_warning_states(&alias, &generation, &page.warnings);
+                m.journal.import_with_state(page.records, vec![
+                    (identity_key.clone(), generation.clone()),
+                    (format!("node-cursor:{source}"), page.cursor.to_string()),
+                ].into_iter().chain(warnings).collect()).await?;
+                m.journal.prune_states(&format!("node-warning:{alias}:"), &format!("node-warning:{alias}:{generation}:")).await?;
                 cursor = page.cursor;
-                if !page.has_more {
-                    break;
-                }
+                if !page.has_more { break; }
             }
             Ok::<_, anyhow::Error>(())
-        }
-        .await;
+        }.await;
         if result.is_err() {
             failed = true;
         }

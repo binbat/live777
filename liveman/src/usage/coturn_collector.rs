@@ -124,7 +124,11 @@ async fn deliver(db: &Wal, client: &reqwest::Client, url: &str, token: &str) -> 
         .send()
         .await?;
     ensure!(response.status().is_success(), "collector upload rejected");
-    db.set_state("delivered", &page.cursor.to_string()).await
+    // Persist the delivered cursor first, then reclaim fully acknowledged
+    // segments. If pruning fails, replay remains safe and the next poll retries.
+    db.set_state("delivered", &page.cursor.to_string()).await?;
+    db.truncate(page.cursor).await?;
+    Ok(())
 }
 fn parse(
     snapshots: &mut HashMap<String, CoturnSnapshot>,
@@ -235,6 +239,47 @@ mod tests {
         task.abort();
         deliver(&db, &client, &url, "test-token").await.unwrap();
         assert_eq!(db.cursor("delivered").await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn successful_delivery_reclaims_acknowledged_segments() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Wal::open_with(tmp.path(), 64, 64).unwrap();
+        db.append(
+            (0..4)
+                .map(|i| Record {
+                    id: format!("relay:instance:allocation-{i}"),
+                    revision: 1,
+                    provider_usage: serde_json::json!({
+                        "scopeId": "scope",
+                        "padding": "x".repeat(100)
+                    }),
+                    ..Default::default()
+                })
+                .collect(),
+        )
+        .await
+        .unwrap();
+        let segment_count = || {
+            std::fs::read_dir(tmp.path())
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| name.starts_with("seg-") && name.ends_with(".log"))
+                })
+                .count()
+        };
+        assert!(segment_count() > 1);
+
+        let client = reqwest::Client::new();
+        let (url, task) = receiver(StatusCode::NO_CONTENT).await;
+        deliver(&db, &client, &url, "test-token").await.unwrap();
+        assert_eq!(db.cursor("delivered").await.unwrap(), 4);
+        assert_eq!(segment_count(), 1);
+        task.abort();
     }
 
     #[test]
