@@ -51,6 +51,21 @@ export function getStreamDetail(streamId: string) {
     return w.url(`/api/streams/${streamId}`).get().json<StreamDetail>();
 }
 
+export interface UsageTotal {
+    nodeId: string;
+    streamId: string;
+    measureKey: string;
+    total: number;
+}
+
+export interface UsageTotals {
+    totals: UsageTotal[];
+}
+
+export function getUsageTotals() {
+    return w.url('/api/usage/totals').get().json<UsageTotals>();
+}
+
 export interface CreateStreamTokenRequest {
     /**
      * stream id, use `*` match any stream id

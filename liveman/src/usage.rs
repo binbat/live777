@@ -40,7 +40,9 @@ fn operator(s: &AppState) -> bool {
     !s.config.auth.tokens.is_empty()
 }
 pub(crate) fn route() -> Router<AppState> {
-    Router::new().route("/api/usage", get(index))
+    Router::new()
+        .route("/api/usage", get(index))
+        .route("/api/usage/totals", get(totals))
 }
 async fn index(State(s): State<AppState>, Query(q): Query<UsageQuery>) -> Response {
     if !operator(&s) {
@@ -62,6 +64,22 @@ async fn index(State(s): State<AppState>, Query(q): Query<UsageQuery>) -> Respon
         }
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
+}
+/// Accumulated all-time totals, grouped by node/stream/measurement key.
+/// O(1) rollup for dashboards; paging `/api/usage` remains the replay feed.
+async fn totals(State(s): State<AppState>) -> Response {
+    if !operator(&s) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    match s.usage.journal.totals().await {
+        Ok(rows) => Json(TotalsResponse { totals: rows }).into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TotalsResponse {
+    totals: Vec<journal::TotalRow>,
 }
 pub(crate) fn spawn(s: AppState) {
     tokio::spawn(async move {

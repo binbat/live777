@@ -433,6 +433,10 @@ measurements and the thin append-only `wal` journal used by liveion nodes
 database stack for the whole process. `liveman/src/usage.rs` polls every
 node's `/api/usage` on a 5 s cadence and commits records plus source
 cursors/identities atomically; the committed cursor doubles as the node's
-retention ack. live777 only meters media traffic — pricing and billing belong
-to the consuming application; TURN provider credentials and analytics are
-owned by the application. See [docs/guide/usage.md](docs/guide/usage.md).
+retention ack. Each import also rolls the accepted per-record deltas into
+the `usage_totals` rollup (same transaction, replay-safe), served as
+`GET /api/usage/totals` and shown on the liveman dashboard — the only
+honest all-time total, since edge journals truncate on ack. live777 only
+meters media traffic — pricing and billing belong to the consuming
+application; TURN provider credentials and analytics are owned by the
+application. See [docs/guide/usage.md](docs/guide/usage.md).

@@ -87,6 +87,15 @@ version of every record; it has no automatic retention deletion. Back up the
 database and manage storage explicitly. Consumers may replay from zero. Keep
 this operator API internal.
 
+`GET /api/usage/totals` is the O(1) rollup for dashboards: all-time totals
+grouped by node/stream/measurement key, accumulated in the same transaction
+as each import from the accepted per-record deltas (replays never
+double-count). Summing an edge node's feed is meaningless once acks have
+truncated its journal — this rollup is the only honest cluster total. Rows
+are keyed by the node's configured `node_id`, which is not necessarily the
+liveman alias. The liveman dashboard shows these totals on the streams
+overview.
+
 Cascade sessions have `feature=cascade`, separate node identities and
 credential-stripped source/destination origins when known. Attribute
 infrastructure transfer once by an explicit direction (typically sender
