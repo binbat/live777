@@ -30,6 +30,7 @@ const SEGMENT_CAP: u64 = 8 * 1024 * 1024;
 const MAX_SEGMENTS: usize = 64;
 const GENERATION_FILE: &str = "generation";
 const STATE_FILE: &str = "state.json";
+const UNACKED_LOSS_FILE: &str = "unacked-loss";
 
 struct Segment {
     path: PathBuf,
@@ -121,6 +122,7 @@ impl Wal {
         };
         let mut file = OpenOptions::new().append(true).open(&active)?;
         let offset = file.seek(SeekFrom::End(0))?;
+        let unacked_loss = dir.join(UNACKED_LOSS_FILE).exists();
         let inner = Inner {
             dir,
             file,
@@ -130,7 +132,7 @@ impl Wal {
             next_seq,
             segment_cap,
             max_segments,
-            unacked_loss: false,
+            unacked_loss,
         };
         Ok(Self {
             inner: Arc::new(Mutex::new(inner)),
@@ -246,12 +248,25 @@ impl Wal {
             while kept.len() > inner.max_segments {
                 let idx = if kept[0].path == active { 1 } else { 0 };
                 let old = kept.remove(idx);
+                if !inner.unacked_loss {
+                    // Persist the loss marker before deleting the segment so
+                    // a restart cannot make a capped, lossy journal look
+                    // complete again.
+                    let marker = inner.dir.join(UNACKED_LOSS_FILE);
+                    let mut file = OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .truncate(true)
+                        .open(marker)?;
+                    file.write_all(b"unacknowledged usage data was dropped\n")?;
+                    file.sync_data()?;
+                    inner.unacked_loss = true;
+                }
                 tracing::warn!(
                     "usage wal exceeds {} segments; dropping un-acked {}",
                     inner.max_segments,
                     old.path.display()
                 );
-                inner.unacked_loss = true;
                 std::fs::remove_file(&old.path)?;
                 deleted += 1;
             }
@@ -480,6 +495,10 @@ mod tests {
         // The forced drop is visible to consumers as a warning, not a silent
         // replay gap.
         let page = wal.page(0, 100).await.unwrap();
+        assert_eq!(page.warnings, ["journal_truncated_unacked"]);
+        drop(wal);
+        let reopened = Wal::open_with(tmp.path(), 128, 4).unwrap();
+        let page = reopened.page(0, 100).await.unwrap();
         assert_eq!(page.warnings, ["journal_truncated_unacked"]);
     }
 
