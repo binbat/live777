@@ -31,6 +31,7 @@ use common::shutdown_signal;
 /// Metrics registration is process-global and panics on a second call;
 /// nextest isolates test processes, but plain `cargo test` shares one, so
 /// every test that needs the registry must go through this single `Once`.
+#[cfg(feature = "source")]
 static METRICS_REGISTER: std::sync::Once = std::sync::Once::new();
 
 fn init_tracing() {
@@ -69,6 +70,7 @@ async fn wait_for_session_connected(addr: &SocketAddr, stream_id: &str) -> bool 
 
 /// A DC source endpoint (broadcast seat) keyed to a cable label: inbound
 /// UDP packets broadcast to every subscriber, replies go to the target.
+#[cfg(feature = "source")]
 fn dc_source(listen: u16, target: u16, label: &str) -> liveion::config::SourceConfig {
     liveion::config::SourceConfig {
         url: None,
@@ -111,6 +113,7 @@ fn dc_target(listen: u16, target: u16, label: &str) -> liveion::config::TargetCo
     }
 }
 
+#[cfg(feature = "source")]
 #[tokio::test]
 async fn test_whepfrom_datachannel_udp_forwarding() {
     METRICS_REGISTER.call_once(liveion::metrics_register);
@@ -260,6 +263,7 @@ async fn test_whepfrom_datachannel_udp_forwarding() {
 
 /// Send one message each way across the liveion <-> whepfrom DataChannel
 /// bridge and assert both arrive.
+#[cfg(feature = "source")]
 async fn assert_channel_roundtrip(
     label: &str,
     liveion_ch_listen: u16,
@@ -309,6 +313,7 @@ async fn assert_channel_roundtrip(
 
 /// Wait for a client task to wind down after its peer was closed
 /// server-side; cancel it if the close notification got lost.
+#[cfg(feature = "source")]
 async fn wait_or_cancel<T>(ct: &CancellationToken, handle: tokio::task::JoinHandle<T>) {
     tokio::pin!(handle);
     if tokio::time::timeout(std::time::Duration::from_secs(10), &mut handle)
@@ -328,6 +333,7 @@ async fn wait_or_cancel<T>(ct: &CancellationToken, handle: tokio::task::JoinHand
 /// bridge never released the port, the rebind failed with EADDRINUSE (warn
 /// only), and the bridge stayed dead until the process restarted — the
 /// "datachannel reconnect conflict" reported by users.
+#[cfg(feature = "source")]
 #[tokio::test]
 async fn test_udp_channel_survives_stream_reset() {
     init_tracing();
@@ -710,6 +716,12 @@ async fn wait_for_publish_connected(addr: &SocketAddr, stream_id: &str) -> bool 
 }
 
 /// Receive one datagram within `timeout`.
+#[cfg(any(
+    feature = "source",
+    feature = "target-whip",
+    feature = "target-rtp",
+    feature = "target-rtsp"
+))]
 async fn recv_udp(socket: &UdpSocket, buf: &mut [u8], what: &str) -> usize {
     let (n, _) = tokio::time::timeout(std::time::Duration::from_secs(3), socket.recv_from(buf))
         .await
@@ -719,6 +731,12 @@ async fn recv_udp(socket: &UdpSocket, buf: &mut [u8], what: &str) -> usize {
 }
 
 /// Nothing may arrive within a short window.
+#[cfg(any(
+    feature = "source",
+    feature = "target-whip",
+    feature = "target-rtp",
+    feature = "target-rtsp"
+))]
 async fn assert_no_udp(socket: &UdpSocket, what: &str) {
     let mut buf = vec![0u8; 256];
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -732,6 +750,7 @@ async fn assert_no_udp(socket: &UdpSocket, what: &str) {
 /// its label's cable, and messages never cross cables. The "telemetry" cable
 /// is `create = false` (route-only), so the subscriber never gets a channel
 /// for it — its traffic must not reach the subscriber at all.
+#[cfg(feature = "source")]
 #[tokio::test]
 async fn test_cable_label_isolation() {
     init_tracing();

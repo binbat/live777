@@ -219,11 +219,11 @@ pub fn run_data_channel_loop(
         router.activate(&dc);
         loop {
             match dc.poll().await {
-                Some(DataChannelEvent::OnMessage(msg)) => {
-                    if dc_recv_tx.send(msg.data.to_vec()).is_err() {
-                        debug!("{}: DataChannel recv channel closed", owner);
-                        break;
-                    }
+                Some(DataChannelEvent::OnMessage(msg))
+                    if dc_recv_tx.send(msg.data.to_vec()).is_err() =>
+                {
+                    debug!("{}: DataChannel recv channel closed", owner);
+                    break;
                 }
                 Some(DataChannelEvent::OnClose) => {
                     info!("{}: DataChannel closed", owner);

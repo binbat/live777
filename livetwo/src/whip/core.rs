@@ -229,19 +229,17 @@ impl DisconnectTracker {
     /// bookkeeping here.
     fn on_state(&mut self, state: RTCPeerConnectionState, now: tokio::time::Instant) {
         match state {
-            RTCPeerConnectionState::Disconnected => {
-                if self.disconnected_since.is_none() {
-                    // A stable Connected span before this flap is a genuine
-                    // recovery: restore the full budget.
-                    if self
-                        .connected_since
-                        .is_some_and(|since| now.duration_since(since) >= DISCONNECTED_GRACE)
-                    {
-                        self.budget = DISCONNECTED_GRACE;
-                    }
-                    self.connected_since = None;
-                    self.disconnected_since = Some(now);
+            RTCPeerConnectionState::Disconnected if self.disconnected_since.is_none() => {
+                // A stable Connected span before this flap is a genuine
+                // recovery: restore the full budget.
+                if self
+                    .connected_since
+                    .is_some_and(|since| now.duration_since(since) >= DISCONNECTED_GRACE)
+                {
+                    self.budget = DISCONNECTED_GRACE;
                 }
+                self.connected_since = None;
+                self.disconnected_since = Some(now);
             }
             RTCPeerConnectionState::Connected => {
                 if let Some(since) = self.disconnected_since.take() {

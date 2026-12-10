@@ -305,6 +305,9 @@ Notes:
 
 - Tests that create local WebRTC peers set
   `LIVE777_WEBRTC_ICE_UDP_ADDRS=127.0.0.1:0` to force loopback ICE candidates.
+- The source-side UDP cable cases in `tests/channel.rs` require the `source`
+  feature. Default-feature runs skip those cases; CI feature-set runs must
+  include `source` (directly or through `source-all`) to exercise them.
 - Playwright browser tests: `pnpm exec playwright install --with-deps
   chromium` and `export PLAYWRIGHT_BROWSERS_PATH=$PWD/.playwright`.
 - mediamtx interop tests (`whep_mediamtx_pull_*`, `rtsp_push_mediamtx_*`,

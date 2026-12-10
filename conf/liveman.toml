@@ -46,6 +46,8 @@ cors = ["*"]
 # [extra_ice.coturn]
 # Coturn must use: --use-auth-secret
 # The secret is: --static-auth-secret=live777
+# Iceway compatibility mode uses this same section unchanged: point the URLs
+# at iceway-turn and put the same secret in iceway-turn --auth-secret-file.
 # secret = "live777"
 # urls = [
 #     "stun:coturn.22333.fun:3478",
