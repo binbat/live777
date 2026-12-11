@@ -1539,10 +1539,11 @@ async fn liveman_coturn_credentials_are_scoped_and_allocation_usage_is_imported(
         .await
         .unwrap();
     assert_eq!(initial["records"][0]["status"], "awaiting_usage");
+    let started_at_ms = initial["records"][0]["startedAtMs"].as_i64().unwrap();
     let snapshot = serde_json::json!({
         "providerId":"relay", "scopeId":scope, "instanceId":"coturn-pod-1",
-        "allocationId":"allocation-1", "revision":1, "startedAtMs":10,
-        "observedAtMs":20, "finished":true, "complete":true,
+        "allocationId":"allocation-1", "revision":1, "startedAtMs":started_at_ms,
+        "observedAtMs":started_at_ms + 10, "finished":true, "complete":true,
         "clientIngressBytes":100, "clientEgressBytes":200,
         "peerIngressBytes":300, "peerEgressBytes":400
     });
