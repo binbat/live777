@@ -7,7 +7,9 @@ use crate::recorder::codec::H265RtpParser;
 use crate::recorder::codec::h264::H264RtpParser;
 use crate::recorder::codec::opus::OpusRtpParser;
 use crate::recorder::codec::vp9::Vp9RtpParser;
-use crate::recorder::rtp_timestamp::RtpTimestampTracker;
+use crate::recorder::rtp_timestamp::{
+    RtpPacketGate, RtpSampleTracker, SampleTimestampClock, TimestampStep,
+};
 use crate::recorder::segmenter::{RecordingMediaOutcome, Segmenter};
 use crate::stream::manager::Manager;
 use anyhow::{Result, anyhow};
@@ -213,6 +215,7 @@ impl RecordingTask {
             tracing::info!("[recorder] stream {} audio track detected", stream_name);
         }
 
+        let mut audio_clock_rate = 48_000;
         if audio_receiver_opt.is_some()
             && let Some(info) = forward.first_audio_track_info().await
         {
@@ -222,6 +225,9 @@ impl RecordingTask {
                 codec_mime,
                 fmtp,
             } = info;
+            if clock_rate > 0 {
+                audio_clock_rate = clock_rate;
+            }
             let fmtp_opt = if fmtp.trim().is_empty() {
                 None
             } else {
@@ -246,26 +252,17 @@ impl RecordingTask {
 
         let handle = tokio::spawn(async move {
             let mut segmenter = segmenter;
+            let had_audio = audio_receiver_opt.is_some();
             let mut video_rx_opt = video_receiver_opt;
             let mut audio_rx_opt = audio_receiver_opt;
             let mut codec_mime_opt = codec_mime_opt;
-            let mut unsupported_video_codec_logged = false;
             let mut missing_video_codec_logged = false;
-
-            let mut parser_h264 = H264RtpParser::new();
-            let mut parser_h265 = H265RtpParser::new();
-            let mut parser_av1 = Av1RtpParser::new();
-            let mut parser_vp9 = Vp9RtpParser::new();
-            let mut video_timestamps = RtpTimestampTracker::new(90_000, 3_000);
-
-            let mut parser_audio = OpusRtpParser::new();
-            let mut audio_timestamps = RtpTimestampTracker::new(48_000, 960);
+            let mut track_change_closed = false;
+            let mut processor =
+                MediaPacketProcessor::new(stream_name_cloned.clone(), audio_clock_rate);
 
             let mut frame_cnt_video: u64 = 0;
             let mut frame_cnt_audio: u64 = 0;
-            let mut rtp_cnt_video: u64 = 0;
-            let mut parser_pending_cnt_video: u64 = 0;
-            let mut parser_error_cnt_video: u64 = 0;
             let mut last_log = Instant::now();
 
             // Timer for checking keyframe request (video only)
@@ -297,25 +294,12 @@ impl RecordingTask {
 
                     result = async {
                         match video_rx_opt.as_mut() {
-                            Some(rx) => rx.recv().await.ok(),
+                            Some(rx) => rx.recv().await,
                             None => std::future::pending().await,
                         }
                     }, if video_rx_opt.is_some() => {
                         match result {
-                            Some(packet) => {
-                                rtp_cnt_video += 1;
-                                let pkt_ts = packet.header.timestamp;
-                                if rtp_cnt_video == 1 || rtp_cnt_video.is_multiple_of(1500) {
-                                    tracing::debug!(
-                                        "[segmenter] {} video RTP packets={} marker={} timestamp={} payload_len={}",
-                                        stream_name_cloned,
-                                        rtp_cnt_video,
-                                        packet.header.marker,
-                                        pkt_ts,
-                                        packet.payload.len()
-                                    );
-                                }
-
+                            Ok(packet) => {
                                 if codec_mime_opt.is_none() {
                                     codec_mime_opt = forward_clone
                                         .first_video_track_info()
@@ -336,167 +320,59 @@ impl RecordingTask {
                                     continue;
                                 };
 
-                                let mut frame_written = false;
-                                let mut attempted_video_parser = false;
-                                if codec_mime.eq_ignore_ascii_case(MIME_TYPE_H264) {
-                                    attempted_video_parser = true;
-                                    match parser_h264.push_packet(&packet) {
-                                        Ok(Some((frame, _))) => {
-                                            let duration_ticks = timestamp_duration(
-                                                &mut video_timestamps,
-                                                &stream_name_cloned,
-                                                "video",
-                                                packet.header.sequence_number,
-                                                pkt_ts,
-                                            );
-                                            if let Err(e) = segmenter.push_h264(Bytes::from(frame), duration_ticks).await {
-                                                tracing::warn!("[recorder] {} failed to process H264 frame (storage error?): {}", stream_name_cloned, e);
-                                            }
-                                            frame_written = true;
-                                        }
-                                        Ok(None) => parser_pending_cnt_video += 1,
-                                        Err(e) => {
-                                            parser_error_cnt_video += 1;
-                                            log_video_parser_error(&stream_name_cloned, codec_mime, parser_error_cnt_video, rtp_cnt_video, &packet, &e);
-                                        }
-                                    }
-                                } else if codec_mime.eq_ignore_ascii_case(MIME_TYPE_HEVC) {
-                                    attempted_video_parser = true;
-                                    match parser_h265.push_packet(&packet) {
-                                        Ok(Some((frame, is_keyframe))) => {
-                                            let duration_ticks = timestamp_duration(
-                                                &mut video_timestamps,
-                                                &stream_name_cloned,
-                                                "video",
-                                                packet.header.sequence_number,
-                                                pkt_ts,
-                                            );
-                                            if let Err(e) = segmenter.push_h265(frame.freeze(), duration_ticks).await {
-                                                tracing::warn!("[recorder] {} failed to process H265 frame: {}", stream_name_cloned, e);
-                                            } else if is_keyframe {
-                                                tracing::trace!("[recorder] {} processed H265 keyframe", stream_name_cloned);
-                                            }
-                                            frame_written = true;
-                                        }
-                                        Ok(None) => parser_pending_cnt_video += 1,
-                                        Err(e) => {
-                                            parser_error_cnt_video += 1;
-                                            log_video_parser_error(&stream_name_cloned, codec_mime, parser_error_cnt_video, rtp_cnt_video, &packet, &e);
-                                        }
-                                    }
-                                } else if codec_mime.eq_ignore_ascii_case(MIME_TYPE_AV1) {
-                                    attempted_video_parser = true;
-                                    match parser_av1.push_packet(&packet) {
-                                        Ok(Some(frame)) => {
-                                            let duration_ticks = timestamp_duration(
-                                                &mut video_timestamps,
-                                                &stream_name_cloned,
-                                                "video",
-                                                packet.header.sequence_number,
-                                                pkt_ts,
-                                            );
-                                            if let Err(e) = segmenter.push_av1(frame.freeze(), duration_ticks).await {
-                                                tracing::warn!("[recorder] {} failed to process AV1 frame: {}", stream_name_cloned, e);
-                                            }
-                                            frame_written = true;
-                                        }
-                                        Ok(None) => parser_pending_cnt_video += 1,
-                                        Err(e) => {
-                                            parser_error_cnt_video += 1;
-                                            log_video_parser_error(&stream_name_cloned, codec_mime, parser_error_cnt_video, rtp_cnt_video, &packet, &e);
-                                        }
-                                    }
-                                } else if codec_mime.eq_ignore_ascii_case(MIME_TYPE_VP9) {
-                                    attempted_video_parser = true;
-                                    match parser_vp9.push_packet(&packet) {
-                                        Ok(Some(frame)) => {
-                                            let duration_ticks = timestamp_duration(
-                                                &mut video_timestamps,
-                                                &stream_name_cloned,
-                                                "video",
-                                                packet.header.sequence_number,
-                                                pkt_ts,
-                                            );
-                                            if let Err(e) = segmenter.push_vp9(Bytes::from(frame), duration_ticks).await {
-                                                tracing::warn!("[recorder] {} failed to process VP9 frame: {}", stream_name_cloned, e);
-                                            }
-                                            frame_written = true;
-                                        }
-                                        Ok(None) => parser_pending_cnt_video += 1,
-                                        Err(e) => {
-                                            parser_error_cnt_video += 1;
-                                            log_video_parser_error(&stream_name_cloned, codec_mime, parser_error_cnt_video, rtp_cnt_video, &packet, &e);
-                                        }
-                                    }
-                                } else if !unsupported_video_codec_logged {
-                                    tracing::warn!(
-                                        "[recorder] {} unsupported video codec {}; skip video packets",
-                                        stream_name_cloned,
-                                        codec_mime
-                                    );
-                                    unsupported_video_codec_logged = true;
-                                }
-
-                                if frame_written {
-                                    frame_cnt_video += 1;
-                                } else if attempted_video_parser
-                                    && packet.header.marker
-                                    && parser_error_cnt_video == 0
-                                    && should_log_video_parser_counter(parser_pending_cnt_video)
-                                {
-                                    tracing::warn!(
-                                        "[recorder] {} {} parser has not emitted a frame at marker; rtp_packets={} pending_packets={} last_ts={} payload_type={} payload_len={}",
-                                        stream_name_cloned,
-                                        codec_mime,
-                                        rtp_cnt_video,
-                                        parser_pending_cnt_video,
-                                        pkt_ts,
-                                        packet.header.payload_type,
-                                        packet.payload.len()
-                                    );
-                                }
+                                frame_cnt_video += processor
+                                    .push_video_packet(&mut segmenter, codec_mime, &packet, Instant::now())
+                                    .await as u64;
                             }
-                            None => {
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                tracing::warn!(
+                                    "[recorder] {} video RTP receiver lagged, skipped {} packets",
+                                    stream_name_cloned,
+                                    skipped
+                                );
+                                processor.on_video_lagged();
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                                 video_rx_opt = None;
-                                video_timestamps.reset();
+                                processor.reset_video();
                             }
                         }
                     },
 
                     result = async {
                         match audio_rx_opt.as_mut() {
-                            Some(rx) => rx.recv().await.ok(),
+                            Some(rx) => rx.recv().await,
                             None => std::future::pending().await,
                         }
                     }, if audio_rx_opt.is_some() => {
                         match result {
-                            Some(packet) => {
-                                let (payload, pkt_ts) = match parser_audio.push_packet(&packet) {
-                                    Ok(v) => v,
-                                    Err(_) => continue,
-                                };
-                                let duration_ticks = timestamp_duration(
-                                    &mut audio_timestamps,
-                                    &stream_name_cloned,
-                                    "audio",
-                                    packet.header.sequence_number,
-                                    pkt_ts,
-                                );
-                                if let Err(e) = segmenter.push_opus(Bytes::from(payload), duration_ticks).await {
-                                    tracing::warn!("[recorder] {} failed to process Opus frame (storage error?): {}", stream_name_cloned, e);
-                                }
-                                frame_cnt_audio += 1;
+                            Ok(packet) => {
+                                frame_cnt_audio += processor
+                                    .push_audio_packet(&mut segmenter, &packet, Instant::now())
+                                    .await as u64;
                             }
-                            None => {
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                tracing::warn!(
+                                    "[recorder] {} audio RTP receiver lagged, skipped {} packets",
+                                    stream_name_cloned,
+                                    skipped
+                                );
+                                processor.on_audio_lagged();
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                                 audio_rx_opt = None;
-                                audio_timestamps.reset();
+                                processor.reset_audio();
                             }
                         }
                     },
 
-                    change = async { track_change_rx.recv().await.is_ok() }, if video_rx_opt.is_none() => {
-                        if !change && audio_rx_opt.is_none() {
-                            break;
+                    change = track_change_rx.recv(), if (video_rx_opt.is_none() || (had_audio && audio_rx_opt.is_none())) && !track_change_closed => {
+                        if matches!(change, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
+                            track_change_closed = true;
+                            if video_rx_opt.is_none() && audio_rx_opt.is_none() {
+                                break;
+                            }
+                            continue;
                         }
 
                         if codec_mime_opt.is_none() {
@@ -539,6 +415,17 @@ impl RecordingTask {
                             );
                             video_rx_opt = Some(rx);
                             request_keyframe(&forward_clone, &stream_name_cloned, &mut segmenter).await;
+                        }
+
+                        if had_audio
+                            && audio_rx_opt.is_none()
+                            && let Some(rx) = forward_clone.subscribe_audio_rtp().await
+                        {
+                            tracing::info!(
+                                "[recorder] stream {} audio track became available",
+                                stream_name_cloned
+                            );
+                            audio_rx_opt = Some(rx);
                         }
                     }
                 }
@@ -758,33 +645,451 @@ fn should_log_video_parser_counter(count: u64) -> bool {
     count <= 3 || count.is_power_of_two() || count.is_multiple_of(500)
 }
 
-fn timestamp_duration(
-    tracker: &mut RtpTimestampTracker,
+pub(super) struct MediaPacketProcessor {
+    stream_name: String,
+    unsupported_video_codec_logged: bool,
+    parser_h264: H264RtpParser,
+    parser_h265: H265RtpParser,
+    parser_av1: Av1RtpParser,
+    parser_vp9: Vp9RtpParser,
+    video_packets: RtpPacketGate<rtc::rtp::packet::Packet>,
+    video_clock: SampleTimestampClock,
+    video_partial_timestamp: Option<u32>,
+    video_epoch_reset_pending: bool,
+    video_frame_contiguous: bool,
+    video_discontinuity_cnt: u64,
+    parser_audio: OpusRtpParser,
+    audio_timestamps: RtpSampleTracker<rtc::rtp::packet::Packet>,
+    audio_discontinuity_cnt: u64,
+    rtp_cnt_video: u64,
+    parser_pending_cnt_video: u64,
+    parser_error_cnt_video: u64,
+}
+
+impl MediaPacketProcessor {
+    pub(super) fn new(stream_name: String, audio_clock_rate: u32) -> Self {
+        let audio_clock_rate = if audio_clock_rate > 0 {
+            audio_clock_rate
+        } else {
+            48_000
+        };
+        let audio_fallback_ticks = (audio_clock_rate / 50).max(1);
+        Self {
+            stream_name,
+            unsupported_video_codec_logged: false,
+            parser_h264: H264RtpParser::new(),
+            parser_h265: H265RtpParser::new(),
+            parser_av1: Av1RtpParser::new(),
+            parser_vp9: Vp9RtpParser::new(),
+            video_packets: RtpPacketGate::new(90_000),
+            video_clock: SampleTimestampClock::new(90_000, 3_000),
+            video_partial_timestamp: None,
+            video_epoch_reset_pending: false,
+            video_frame_contiguous: true,
+            video_discontinuity_cnt: 0,
+            parser_audio: OpusRtpParser::new(),
+            audio_timestamps: RtpSampleTracker::new(audio_clock_rate, audio_fallback_ticks),
+            audio_discontinuity_cnt: 0,
+            rtp_cnt_video: 0,
+            parser_pending_cnt_video: 0,
+            parser_error_cnt_video: 0,
+        }
+    }
+
+    fn reset_video_parsers(&mut self) {
+        self.parser_h264 = H264RtpParser::new();
+        self.parser_h265 = H265RtpParser::new();
+        self.parser_av1 = Av1RtpParser::new();
+        self.parser_vp9 = Vp9RtpParser::new();
+        self.video_partial_timestamp = None;
+    }
+
+    pub(super) fn reset_video(&mut self) {
+        self.reset_video_parsers();
+        self.video_packets.on_track_disconnect();
+    }
+
+    pub(super) fn on_video_lagged(&mut self) {
+        self.reset_video_parsers();
+        self.video_packets.on_lagged();
+        self.video_frame_contiguous = false;
+    }
+
+    pub(super) fn reset_audio(&mut self) {
+        self.audio_timestamps.on_track_disconnect();
+    }
+
+    pub(super) fn on_audio_lagged(&mut self) {
+        self.audio_timestamps.on_lagged();
+    }
+
+    pub(super) async fn push_video_packet(
+        &mut self,
+        segmenter: &mut Segmenter,
+        codec_mime: &str,
+        packet: &rtc::rtp::packet::Packet,
+        received_at: Instant,
+    ) -> usize {
+        self.rtp_cnt_video += 1;
+        if self.rtp_cnt_video == 1 || self.rtp_cnt_video.is_multiple_of(1500) {
+            tracing::debug!(
+                "[segmenter] {} video RTP packets={} marker={} timestamp={} payload_len={}",
+                self.stream_name,
+                self.rtp_cnt_video,
+                packet.header.marker,
+                packet.header.timestamp,
+                packet.payload.len()
+            );
+        }
+
+        if !is_supported_video_codec(codec_mime) {
+            if !self.unsupported_video_codec_logged {
+                tracing::warn!(
+                    "[recorder] {} unsupported video codec {}; skip video packets",
+                    self.stream_name,
+                    codec_mime
+                );
+                self.unsupported_video_codec_logged = true;
+            }
+            return 0;
+        }
+
+        let accepted_packets = self.video_packets.push(
+            packet.header.ssrc,
+            packet.header.sequence_number,
+            packet.header.timestamp,
+            received_at,
+            packet,
+        );
+
+        let mut frames_written = 0usize;
+        let mut accepted_any = false;
+        for accepted in accepted_packets {
+            accepted_any = true;
+            if self
+                .process_accepted_video_packet(
+                    segmenter,
+                    codec_mime,
+                    &accepted.payload,
+                    accepted.received_at,
+                    accepted.epoch_reset,
+                    accepted.sequence_contiguous,
+                )
+                .await
+            {
+                frames_written += 1;
+            }
+        }
+
+        if !accepted_any {
+            tracing::debug!(
+                "[recorder] {} dropping or holding out-of-order video RTP packet ssrc={} sequence={} timestamp={}",
+                self.stream_name,
+                packet.header.ssrc,
+                packet.header.sequence_number,
+                packet.header.timestamp
+            );
+        }
+
+        frames_written
+    }
+
+    async fn process_accepted_video_packet(
+        &mut self,
+        segmenter: &mut Segmenter,
+        codec_mime: &str,
+        packet: &rtc::rtp::packet::Packet,
+        received_at: Instant,
+        epoch_reset: bool,
+        sequence_contiguous: bool,
+    ) -> bool {
+        let pkt_ts = packet.header.timestamp;
+
+        if epoch_reset {
+            self.reset_video_parsers();
+            self.video_epoch_reset_pending = true;
+            self.video_frame_contiguous = true;
+        } else {
+            if !sequence_contiguous {
+                self.video_frame_contiguous = false;
+            }
+            if let Some(partial_ts) = self.video_partial_timestamp
+                && (!sequence_contiguous || partial_ts != pkt_ts)
+            {
+                self.reset_video_parsers();
+                self.video_frame_contiguous = false;
+            }
+        }
+
+        let mut frame_written = false;
+
+        if codec_mime.eq_ignore_ascii_case(MIME_TYPE_H264) {
+            match self.parser_h264.push_packet(packet) {
+                Ok(Some((frame, _))) => {
+                    let duration_ticks = self.next_video_duration_ticks(packet, received_at);
+                    if let Err(e) = segmenter
+                        .push_h264(Bytes::from(frame), duration_ticks)
+                        .await
+                    {
+                        tracing::warn!(
+                            "[recorder] {} failed to process H264 frame (storage error?): {}",
+                            self.stream_name,
+                            e
+                        );
+                    }
+                    frame_written = true;
+                }
+                Ok(None) => {
+                    self.video_partial_timestamp = Some(pkt_ts);
+                    self.parser_pending_cnt_video += 1;
+                }
+                Err(e) => {
+                    self.video_partial_timestamp = None;
+                    self.parser_error_cnt_video += 1;
+                    log_video_parser_error(
+                        &self.stream_name,
+                        codec_mime,
+                        self.parser_error_cnt_video,
+                        self.rtp_cnt_video,
+                        packet,
+                        &e,
+                    );
+                }
+            }
+        } else if codec_mime.eq_ignore_ascii_case(MIME_TYPE_HEVC) {
+            match self.parser_h265.push_packet(packet) {
+                Ok(Some((frame, is_keyframe))) => {
+                    let duration_ticks = self.next_video_duration_ticks(packet, received_at);
+                    if let Err(e) = segmenter.push_h265(frame.freeze(), duration_ticks).await {
+                        tracing::warn!(
+                            "[recorder] {} failed to process H265 frame: {}",
+                            self.stream_name,
+                            e
+                        );
+                    } else if is_keyframe {
+                        tracing::trace!("[recorder] {} processed H265 keyframe", self.stream_name);
+                    }
+                    frame_written = true;
+                }
+                Ok(None) => {
+                    self.video_partial_timestamp = Some(pkt_ts);
+                    self.parser_pending_cnt_video += 1;
+                }
+                Err(e) => {
+                    self.video_partial_timestamp = None;
+                    self.parser_error_cnt_video += 1;
+                    log_video_parser_error(
+                        &self.stream_name,
+                        codec_mime,
+                        self.parser_error_cnt_video,
+                        self.rtp_cnt_video,
+                        packet,
+                        &e,
+                    );
+                }
+            }
+        } else if codec_mime.eq_ignore_ascii_case(MIME_TYPE_AV1) {
+            match self.parser_av1.push_packet(packet) {
+                Ok(Some(frame)) => {
+                    let duration_ticks = self.next_video_duration_ticks(packet, received_at);
+                    if let Err(e) = segmenter.push_av1(frame.freeze(), duration_ticks).await {
+                        tracing::warn!(
+                            "[recorder] {} failed to process AV1 frame: {}",
+                            self.stream_name,
+                            e
+                        );
+                    }
+                    frame_written = true;
+                }
+                Ok(None) => {
+                    self.video_partial_timestamp = Some(pkt_ts);
+                    self.parser_pending_cnt_video += 1;
+                }
+                Err(e) => {
+                    self.video_partial_timestamp = None;
+                    self.parser_error_cnt_video += 1;
+                    log_video_parser_error(
+                        &self.stream_name,
+                        codec_mime,
+                        self.parser_error_cnt_video,
+                        self.rtp_cnt_video,
+                        packet,
+                        &e,
+                    );
+                }
+            }
+        } else if codec_mime.eq_ignore_ascii_case(MIME_TYPE_VP9) {
+            match self.parser_vp9.push_packet(packet) {
+                Ok(Some(frame)) => {
+                    let duration_ticks = self.next_video_duration_ticks(packet, received_at);
+                    if let Err(e) = segmenter.push_vp9(Bytes::from(frame), duration_ticks).await {
+                        tracing::warn!(
+                            "[recorder] {} failed to process VP9 frame: {}",
+                            self.stream_name,
+                            e
+                        );
+                    }
+                    frame_written = true;
+                }
+                Ok(None) => {
+                    self.video_partial_timestamp = Some(pkt_ts);
+                    self.parser_pending_cnt_video += 1;
+                }
+                Err(e) => {
+                    self.video_partial_timestamp = None;
+                    self.parser_error_cnt_video += 1;
+                    log_video_parser_error(
+                        &self.stream_name,
+                        codec_mime,
+                        self.parser_error_cnt_video,
+                        self.rtp_cnt_video,
+                        packet,
+                        &e,
+                    );
+                }
+            }
+        }
+
+        if !frame_written
+            && packet.header.marker
+            && self.parser_error_cnt_video == 0
+            && should_log_video_parser_counter(self.parser_pending_cnt_video)
+        {
+            tracing::warn!(
+                "[recorder] {} {} parser has not emitted a frame at marker; rtp_packets={} pending_packets={} last_ts={} payload_type={} payload_len={}",
+                self.stream_name,
+                codec_mime,
+                self.rtp_cnt_video,
+                self.parser_pending_cnt_video,
+                pkt_ts,
+                packet.header.payload_type,
+                packet.payload.len()
+            );
+        }
+
+        frame_written
+    }
+
+    fn next_video_duration_ticks(
+        &mut self,
+        packet: &rtc::rtp::packet::Packet,
+        received_at: Instant,
+    ) -> u32 {
+        self.video_partial_timestamp = None;
+        let force_discontinuity = std::mem::take(&mut self.video_epoch_reset_pending);
+        let contiguous = std::mem::replace(&mut self.video_frame_contiguous, true);
+        let step = self.video_clock.advance(
+            packet.header.ssrc,
+            packet.header.timestamp,
+            received_at,
+            force_discontinuity,
+            contiguous,
+        );
+        if step.discontinuity {
+            log_timestamp_discontinuity(
+                &self.stream_name,
+                "video",
+                &mut self.video_discontinuity_cnt,
+                packet.header.ssrc,
+                packet.header.sequence_number,
+                packet.header.timestamp,
+                step,
+            );
+        }
+        step.duration_ticks
+    }
+
+    pub(super) async fn push_audio_packet(
+        &mut self,
+        segmenter: &mut Segmenter,
+        packet: &rtc::rtp::packet::Packet,
+        received_at: Instant,
+    ) -> usize {
+        let emitted = self.audio_timestamps.push(
+            packet.header.ssrc,
+            packet.header.sequence_number,
+            packet.header.timestamp,
+            received_at,
+            packet,
+        );
+
+        let mut written = 0usize;
+        for sample in emitted {
+            let (payload, _) = match self.parser_audio.push_packet(&sample.payload) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            if sample.step.discontinuity {
+                log_timestamp_discontinuity(
+                    &self.stream_name,
+                    "audio",
+                    &mut self.audio_discontinuity_cnt,
+                    sample.ssrc,
+                    sample.sequence,
+                    sample.timestamp,
+                    sample.step,
+                );
+            }
+            if let Err(e) = segmenter
+                .push_opus(Bytes::from(payload), sample.step.duration_ticks)
+                .await
+            {
+                tracing::warn!(
+                    "[recorder] {} failed to process Opus frame (storage error?): {}",
+                    self.stream_name,
+                    e
+                );
+            }
+            written += 1;
+        }
+
+        if written == 0 {
+            tracing::debug!(
+                "[recorder] {} dropping or holding out-of-order audio RTP packet ssrc={} sequence={} timestamp={}",
+                self.stream_name,
+                packet.header.ssrc,
+                packet.header.sequence_number,
+                packet.header.timestamp
+            );
+        }
+
+        written
+    }
+}
+
+fn log_timestamp_discontinuity(
     stream_name: &str,
     media: &str,
+    discontinuity_count: &mut u64,
+    ssrc: u32,
     sequence: u16,
     timestamp: u32,
-) -> u32 {
-    let step = tracker.advance(sequence, timestamp);
-    if step.discontinuity {
+    step: TimestampStep,
+) {
+    *discontinuity_count += 1;
+    if should_log_video_parser_counter(*discontinuity_count) {
         tracing::warn!(
-            "[recorder] {} {} RTP timestamp discontinuity at sequence={} timestamp={}; using {} ticks",
+            "[recorder] {} {} RTP timestamp discontinuity #{}; ssrc={} sequence={} timestamp={} using {} ticks",
             stream_name,
             media,
+            *discontinuity_count,
+            ssrc,
             sequence,
             timestamp,
             step.duration_ticks
         );
-    } else if step.reordered {
+    } else {
         tracing::debug!(
-            "[recorder] {} ignoring reordered {} RTP packet sequence={} timestamp={}",
+            "[recorder] {} {} RTP timestamp discontinuity #{}; ssrc={} sequence={} timestamp={} using {} ticks",
             stream_name,
             media,
+            *discontinuity_count,
+            ssrc,
             sequence,
-            timestamp
+            timestamp,
+            step.duration_ticks
         );
     }
-    step.duration_ticks
 }
 
 fn log_video_parser_error(
