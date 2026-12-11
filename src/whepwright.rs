@@ -1,5 +1,8 @@
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
+// riscv32 has no native 64-bit atomics; portable-atomic covers them there
+// and re-exports std's AtomicU64 elsewhere.
+use portable_atomic::AtomicU64;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};

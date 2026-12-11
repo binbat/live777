@@ -535,7 +535,9 @@ mod rtcp_egress_probe {
     use sansio::Protocol;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
-    use std::sync::atomic::AtomicU64;
+    // riscv32 has no native 64-bit atomics; portable-atomic covers them
+    // there and re-exports std's AtomicU64 elsewhere.
+    use portable_atomic::AtomicU64;
 
     pub(crate) struct Counters {
         pub transport_layer_cc: AtomicU64,

@@ -35,6 +35,10 @@ scopeguard = "1.2.0"
 portpicker = "0.1.1"
 sdp-types = "0.1"
 rand = "0.10"
+# 64-bit counters in the loadtest/probe paths; on riscv32 (no native 64-bit
+# atomics) portable-atomic's fallback covers them, elsewhere it re-exports
+# std's AtomicU64.
+portable-atomic = { workspace = true }
 rtc-rtcp = { workspace = true }
 rtc-shared = { workspace = true }
 

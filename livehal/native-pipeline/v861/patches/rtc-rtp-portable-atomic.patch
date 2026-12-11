@@ -1,0 +1,29 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -46,6 +46,13 @@
+ [dependencies.bytes]
+ version = "1.12.0"
+ 
++# riscv32 has no native 64-bit atomics (max-atomic-width = 32): use
++# portable-atomic for the SRTP rollover counter (its global-lock fallback
++# covers 64-bit ops on targets that still have 32-bit CAS).  On targets with
++# native 64-bit atomics this re-exports std's AtomicU64, a no-op there.
++[dependencies.portable-atomic]
++version = "1.13"
++
+ [dependencies.memchr]
+ version = "2.1.1"
+ 
+--- a/src/sequence.rs
++++ b/src/sequence.rs
+@@ -1,6 +1,9 @@
+ use std::fmt;
+ use std::sync::Arc;
+-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
++use std::sync::atomic::{AtomicU16, Ordering};
++// riscv32 has no native 64-bit atomics; portable-atomic covers them there
++// and re-exports std's AtomicU64 elsewhere.
++use portable_atomic::AtomicU64;
+ 
+ /// Sequencer generates sequential sequence numbers for building RTP packets
+ pub trait Sequencer: Send + Sync + fmt::Debug {

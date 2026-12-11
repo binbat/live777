@@ -1,10 +1,11 @@
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
+
+// riscv32 has no native 64-bit atomics (max-atomic-width = 32);
+// portable-atomic covers them there and re-exports std's elsewhere.
+use portable_atomic::AtomicU64;
 
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;

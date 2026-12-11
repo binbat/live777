@@ -1,0 +1,42 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -287,6 +287,12 @@
+ [dependencies.bytes]
+ version = "1.6"
+ 
++# riscv32 has no native 64-bit atomics (max-atomic-width = 32); the
++# global-lock fallback covers them, and on other targets this re-exports
++# std's atomics.  Used by raw/atomic_util.rs and layers/tail_cut.rs.
++[dependencies.portable-atomic]
++version = "1.13"
++
+ [dependencies.cacache]
+ version = "13.0"
+ features = [
+--- a/src/layers/tail_cut.rs
++++ b/src/layers/tail_cut.rs
+@@ -18,7 +18,10 @@
+ use std::fmt::Debug;
+ use std::fmt::Formatter;
+ use std::sync::Arc;
+-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
++use std::sync::atomic::{AtomicUsize, Ordering};
++// riscv32 has no native 64-bit atomics; portable-atomic covers them there
++// and re-exports std's AtomicU64 elsewhere.
++use portable_atomic::AtomicU64;
+ use std::time::Duration;
+ use std::time::Instant;
+ 
+--- a/src/raw/atomic_util.rs
++++ b/src/raw/atomic_util.rs
+@@ -15,7 +15,9 @@
+ // specific language governing permissions and limitations
+ // under the License.
+ 
+-use std::sync::atomic::AtomicU64;
++// riscv32 has no native 64-bit atomics; portable-atomic covers them there
++// and re-exports std's AtomicU64 elsewhere.
++use portable_atomic::AtomicU64;
+ use std::sync::atomic::Ordering;
+ 
+ /// AtomicContentLength is a wrapper of AtomicU64 that used to store content length.
