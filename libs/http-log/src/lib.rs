@@ -19,6 +19,22 @@ pub async fn print_request_response(
     let method = req.method().clone();
     let uri = req.uri().clone();
 
+    // Credentials must never be buffered or traced, even with trace logging
+    // enabled: `/api/usage` issues TURN credentials in response bodies, and
+    // proxied WHIP/WHEP responses carry ICE credentials in Link headers.
+    if ["/api/usage", "/whip/", "/whep/"]
+        .iter()
+        .any(|prefix| uri.path().starts_with(prefix))
+    {
+        let res = next.run(req).await;
+        info!(
+            "[{} {}] [{}] sensitive endpoint",
+            method,
+            uri.path(),
+            res.status().as_u16()
+        );
+        return Ok(res);
+    }
     let req_headers = req.headers().clone();
     let (parts, body) = req.into_parts();
     let bytes = buffer_and_print("request", req_headers, body).await?;

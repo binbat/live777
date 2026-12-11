@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Default, Clone, Deserialize, Serialize)]
 pub struct Config {
+    #[cfg(feature = "usage")]
+    #[serde(default)]
+    pub usage: crate::usage::Config,
     #[serde(default)]
     pub http: Http,
     /// STUN/TURN servers advertised to WHIP/WHEP clients via

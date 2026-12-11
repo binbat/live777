@@ -10,6 +10,7 @@ import * as sharedApi from "@/shared/api";
 import * as livemanApi from "./api";
 import Login from "./components/login.vue";
 import NodesTable from "./components/nodes-table.vue";
+import UsageCard from "./components/usage-card.vue";
 import StreamTokenDialog, { type IStreamTokenDialog } from "./components/dialog-token.vue";
 
 const TOKEN_KEY = "liveman_auth_token";
@@ -115,6 +116,7 @@ const streamTokenDialog = useTemplateRef<IStreamTokenDialog>("streamTokenDialog"
         <RecordingsPage v-if="currentView === 'recordings'" />
         <template v-else>
             <NodesTable v-if="filterNodes.length === 0" />
+            <UsageCard v-if="filterNodes.length === 0" />
             <StreamsTable
                 :streams-s-s-e-url="streamsSSEUrl"
                 :get-whep-url="getWhepUrl"

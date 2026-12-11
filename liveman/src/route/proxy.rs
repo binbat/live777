@@ -9,7 +9,7 @@ use axum::{
 use axum_extra::extract::Query;
 use http::{HeaderValue, Uri, header};
 use serde::{Deserialize, Serialize};
-use tracing::{Span, debug, error, warn};
+use tracing::{Span, debug, error};
 
 use api::response::Stream;
 use iceserver::{cloudflare, coturn, format_iceserver, link_header};
@@ -193,11 +193,11 @@ async fn whip(
     req: Request,
 ) -> Result<Response> {
     let stream_nodes = state.storage.stream_get(stream.clone()).await?;
-    debug!("{:?}", stream_nodes);
+    debug!(nodes = stream_nodes.len(), "stream routing candidates");
     let target = match stream_nodes.is_empty() {
         true => {
             let mut nodes = state.storage.nodes().await;
-            warn!("{:?}", nodes);
+            debug!(nodes = nodes.len(), "available routing candidates");
             if !query_extract.nodes.is_empty() {
                 nodes.retain(|x| query_extract.nodes.contains(&x.alias));
             }
@@ -359,7 +359,7 @@ async fn maximum_idle_node(
             (i.alias.clone(), stream)
         })
         .collect();
-    debug!("{:?}", infos);
+    debug!(streams = infos.len(), "routing capacity snapshot");
 
     for (alias, i) in infos {
         for s in servers.clone() {

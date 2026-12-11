@@ -157,20 +157,38 @@ fetch_aports_distfiles() {
                     url=${source_uri#*::}
                     filename=${source_uri%%::*}
                     filename=${filename##*/}
-                    if [[ ! -s /var/cache/distfiles/${filename} ]]; then
-                        case ${origin} in
-                            gcc)
-                                url="https://ftp.tsukuba.wide.ad.jp/software/gcc/releases/gcc-${source_version%-r*}/${filename}"
-                                ;;
-                            musl)
-                                url="https://deb.debian.org/debian/pool/main/m/musl/musl_${source_version%-r*}.orig.tar.gz"
-                                ;;
-                        esac
-                        curl -fsSL --retry 8 --retry-all-errors --retry-delay 2 \
-                            --connect-timeout 20 --max-time 900 \
-                            -o "/var/cache/distfiles/${filename}.part" "${url}"
-                        mv "/var/cache/distfiles/${filename}.part" "/var/cache/distfiles/${filename}"
-                    fi
+                    expected=$(printf '%s\n' "${sha512sums}" | grep -E "  ${filename}\$" | awk '{print $1}' || true)
+                    case ${origin} in
+                        gcc)
+                            url="https://ftp.tsukuba.wide.ad.jp/software/gcc/releases/gcc-${source_version%-r*}/${filename}"
+                            ;;
+                        musl)
+                            url="https://deb.debian.org/debian/pool/main/m/musl/musl_${source_version%-r*}.orig.tar.gz"
+                            ;;
+                    esac
+                    # GitLab archive tarballs are not byte-stable (the gzip
+                    # header carries a generation timestamp), so an unlucky
+                    # download can fail the APKBUILD-pinned sha512 even though
+                    # the source is identical. Verify and redownload on
+                    # mismatch instead of failing the whole build once.
+                    for attempt in 1 2 3 4; do
+                        if [[ ! -s /var/cache/distfiles/${filename} ]]; then
+                            curl -fsSL --retry 8 --retry-all-errors --retry-delay 2 \
+                                --connect-timeout 20 --max-time 900 \
+                                -o "/var/cache/distfiles/${filename}.part" "${url}"
+                            mv "/var/cache/distfiles/${filename}.part" "/var/cache/distfiles/${filename}"
+                        fi
+                        if [[ -z ${expected} ]] || \
+                            [[ $(sha512sum "/var/cache/distfiles/${filename}" | awk '{print $1}') == "${expected}" ]]; then
+                            break
+                        fi
+                        rm -f "/var/cache/distfiles/${filename}"
+                        if [[ ${attempt} -eq 4 ]]; then
+                            echo "sha512 mismatch for ${filename} from ${url}" >&2
+                            exit 1
+                        fi
+                        sleep 5
+                    done
                     ;;
             esac
         done
