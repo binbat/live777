@@ -166,6 +166,20 @@ fn detect_cpp_stdlib(target_os: &str) -> String {
     }
 }
 
+/// Derive the C++ compiler sitting next to a cross gcc linker
+/// (`...-<triplet>-gcc` -> `...-<triplet>-g++`).  Returns None when the
+/// linker name is not a recognizable gcc driver or the g++ does not exist.
+fn derive_cross_cxx(linker: &str) -> Option<PathBuf> {
+    let path = Path::new(linker);
+    let name = path.file_name()?.to_str()?;
+    let cxx_name = match name.strip_suffix("-gcc") {
+        Some(base) => format!("{base}-g++"),
+        None => format!("{}-c++", name.strip_suffix("-cc")?),
+    };
+    let cxx = path.with_file_name(cxx_name);
+    cxx.exists().then_some(cxx)
+}
+
 fn main() {
     // Rebuild when environment variables that affect sysroot/linker selection
     // change.
@@ -176,12 +190,53 @@ fn main() {
     println!("cargo:rerun-if-env-changed=LIVEHAL_CXX_STDLIB");
     println!("cargo:rerun-if-env-changed=LIVEHAL_RDK_ALLOW_UNDEFINED");
 
+    shim_musl_unwind();
+
     // The stub and the C++ library define the same source_pipeline_*
     // symbols — compile the stub only when the CMake build did not run,
     // otherwise the linker would see a double definition.
     if !build_native_pipeline() {
         build_stub_pipeline();
     }
+}
+
+/// riscv32 musl cross builds (e.g. Allwinner V861 with a Xuantie toolchain):
+/// rustc's musl std links `-lunwind`, but the toolchain ships no libunwind —
+/// its `libgcc_eh.a` provides the same `_Unwind_*` Itanium ABI.  Copy it as
+/// `libunwind.a` into an OUT_DIR shim and add that dir to the link search
+/// path.  No-op outside riscv32-musl cross builds or when no cross linker is
+/// configured.
+fn shim_musl_unwind() {
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    let target = env::var("TARGET").unwrap_or_default();
+    let host = env::var("HOST").unwrap_or_default();
+    if target_arch != "riscv32" || target_env != "musl" || target == host {
+        return;
+    }
+    let linker_var = format!(
+        "CARGO_TARGET_{}_LINKER",
+        target.replace('-', "_").to_uppercase()
+    );
+    println!("cargo:rerun-if-env-changed={linker_var}");
+    let Ok(linker) = env::var(&linker_var) else {
+        return;
+    };
+    let Ok(output) = Command::new(&linker)
+        .arg("-print-file-name=libgcc_eh.a")
+        .output()
+    else {
+        return;
+    };
+    let libgcc_eh = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim().to_string());
+    // -print-file-name echoes the bare name when the file does not exist.
+    if !output.status.success() || !libgcc_eh.is_absolute() || !libgcc_eh.exists() {
+        return;
+    }
+    let shim = PathBuf::from(env::var("OUT_DIR").unwrap()).join("unwind-shim");
+    std::fs::create_dir_all(&shim).unwrap();
+    std::fs::copy(&libgcc_eh, shim.join("libunwind.a")).unwrap();
+    println!("cargo:rustc-link-search=native={}", shim.display());
 }
 
 /// Compile the stub source_pipeline_* symbols
@@ -202,6 +257,7 @@ fn build_native_pipeline() -> bool {
     let has_capture_libcamera = env::var("CARGO_FEATURE_CAPTURE_LIBCAMERA").is_ok();
     let has_capture_v4l2 = env::var("CARGO_FEATURE_CAPTURE_V4L2").is_ok();
     let has_capture_mock = env::var("CARGO_FEATURE_CAPTURE_MOCK").is_ok();
+    let has_capture_v861 = env::var("CARGO_FEATURE_CAPTURE_V861").is_ok();
     let has_encoder_v4l2_m2m = env::var("CARGO_FEATURE_ENCODER_V4L2_M2M").is_ok();
     let has_encoder_rdk = env::var("CARGO_FEATURE_ENCODER_RDK").is_ok();
     let has_encoder_rkmpp = env::var("CARGO_FEATURE_ENCODER_RKMPP").is_ok();
@@ -217,6 +273,7 @@ fn build_native_pipeline() -> bool {
         if has_capture_libcamera
             || has_capture_v4l2
             || has_capture_mock
+            || has_capture_v861
             || has_encoder_v4l2_m2m
             || has_encoder_rdk
             || has_encoder_rkmpp
@@ -250,12 +307,25 @@ fn build_native_pipeline() -> bool {
         );
     }
 
-    // Allwinner cedar VE (A733 / sun60iw2) userspace SDK is aarch64-only too.
-    let cedar_available = has_encoder_cedar && target_arch == "aarch64";
+    // Allwinner cedar VE userspace SDK: aarch64 (A733 / sun60iw2, v1 shared-
+    // library API) and riscv32 (V861 / sun252iw1, v2 queue API — the merged
+    // static archive is produced by CMake; see native-pipeline/CMakeLists.txt).
+    let cedar_available =
+        has_encoder_cedar && (target_arch == "aarch64" || target_arch == "riscv32");
     if has_encoder_cedar && !cedar_available {
         println!(
-            "cargo:warning=encoder-cedar requires aarch64 (current: {target_arch}); \
+            "cargo:warning=encoder-cedar requires aarch64 or riscv32 (current: {target_arch}); \
              falling back to generic-v4l2."
+        );
+    }
+
+    // Allwinner V861 libisp capture: riscv32-only backend on the Tina SDK
+    // libisp (static musl archives in SUNXI_SYSROOT, merged by CMake).
+    let v861_capture_available = has_capture_v861 && target_arch == "riscv32";
+    if has_capture_v861 && !v861_capture_available {
+        println!(
+            "cargo:warning=capture-v861 requires riscv32 (current: {target_arch}); \
+             the v861 backend will not be built."
         );
     }
 
@@ -263,6 +333,7 @@ fn build_native_pipeline() -> bool {
     let target_triplet = match target_arch.as_str() {
         "aarch64" => "aarch64-linux-gnu",
         "arm" => "arm-linux-gnueabihf",
+        "riscv32" => "riscv32-unknown-linux-musl",
         "x86_64" => "x86_64-linux-gnu",
         other => {
             println!(
@@ -277,7 +348,7 @@ fn build_native_pipeline() -> bool {
     // The SourcePipeline requires a capture backend — encoder-only builds
     // have no standalone pipeline.  Use a native-* preset or enable a
     // capture-* feature alongside the encoder.
-    if !has_capture_libcamera && !has_capture_v4l2 && !has_capture_mock {
+    if !has_capture_libcamera && !has_capture_v4l2 && !has_capture_mock && !v861_capture_available {
         if has_encoder_v4l2_m2m || has_encoder_rdk || has_encoder_rkmpp || has_encoder_cedar {
             println!(
                 "cargo:warning=encoder feature(s) enabled without any capture-* feature; \
@@ -285,7 +356,7 @@ fn build_native_pipeline() -> bool {
             );
             println!(
                 "cargo:warning=Use a native-* preset (e.g. native-rdk, native-rkmpp) or enable \
-                 capture-v4l2 / capture-libcamera / capture-mock alongside the encoder."
+                 capture-v4l2 / capture-libcamera / capture-mock / capture-v861 alongside the encoder."
             );
         }
         return false;
@@ -322,7 +393,7 @@ fn build_native_pipeline() -> bool {
         "rdk-x5".to_string()
     } else if has_encoder_rkmpp && rkmpp_available {
         "rkmpp".to_string()
-    } else if has_encoder_cedar && cedar_available {
+    } else if (has_encoder_cedar && cedar_available) || v861_capture_available {
         "sunxi".to_string()
     } else if has_capture_v4l2 || has_encoder_v4l2_m2m || has_capture_mock {
         "generic-v4l2".to_string()
@@ -350,8 +421,28 @@ fn build_native_pipeline() -> bool {
     }
     if has_encoder_cedar {
         println!("cargo:rerun-if-changed=native-pipeline/encoder_cedar.cpp");
+        println!("cargo:rerun-if-changed=native-pipeline/encoder_cedar_v2.cpp");
+        println!("cargo:rerun-if-changed=native-pipeline/cedarc_log_stub.c");
         println!("cargo:rerun-if-changed=native-pipeline/sunxi_isp.cpp");
         println!("cargo:rerun-if-changed=native-pipeline/include/sunxi_isp.h");
+    }
+    if has_capture_v861 {
+        println!("cargo:rerun-if-changed=native-pipeline/v861_capture.cpp");
+    }
+    if native_backend == "sunxi"
+        && let Ok(sysroot) = env::var("SUNXI_SYSROOT")
+    {
+        let sysroot = PathBuf::from(sysroot);
+        for rel in [
+            "include/vencoder.h",
+            "lib/libvencoder.a",
+            "lib/libisp_v861.a",
+        ] {
+            let p = sysroot.join(rel);
+            if p.exists() {
+                println!("cargo:rerun-if-changed={}", p.display());
+            }
+        }
     }
     if has_capture_v4l2 && rdk_available {
         println!("cargo:rerun-if-changed=native-pipeline/v4l2_capture_rdk.cpp");
@@ -488,6 +579,38 @@ fn build_native_pipeline() -> bool {
         cmake_config.define("SUNXI_SYSROOT", sysroot);
     }
 
+    // Cross-compiling: the cmake crate detects compilers through cc-rs, which
+    // honors CC_<target>/CXX_<target>.  When those are unset, derive the
+    // gcc/g++ pair from cargo's linker for this target
+    // (CARGO_TARGET_<TRIPLE>_LINKER): pointing cargo at a cross gcc is then
+    // enough for the C++ side too.  Explicit CC_/CXX_ env always wins; host
+    // builds (target == host) are untouched.
+    let target = env::var("TARGET").unwrap_or_default();
+    let host = env::var("HOST").unwrap_or_default();
+    if target != host {
+        let target_u = target.replace('-', "_");
+        let linker_var = format!("CARGO_TARGET_{}_LINKER", target_u.to_uppercase());
+        if let Ok(linker) = env::var(&linker_var) {
+            if env::var_os(format!("CC_{target_u}")).is_none()
+                && env::var_os("TARGET_CC").is_none()
+                && Path::new(&linker).exists()
+            {
+                cmake_config.define("CMAKE_C_COMPILER", &linker);
+            }
+            if env::var_os(format!("CXX_{target_u}")).is_none()
+                && env::var_os("TARGET_CXX").is_none()
+                && let Some(cxx) = derive_cross_cxx(&linker)
+            {
+                cmake_config.define("CMAKE_CXX_COMPILER", cxx);
+            }
+        }
+    }
+
+    let cedar_v2 = env::var("SUNXI_SYSROOT")
+        .ok()
+        .and_then(|s| std::fs::read_to_string(Path::new(&s).join("include/vencoder.h")).ok())
+        .is_some_and(|header| header.contains("VencCreate("));
+
     match native_backend.as_str() {
         "rpi" => {
             cmake_config.define("ENABLE_BACKEND_PI", "ON");
@@ -504,6 +627,7 @@ fn build_native_pipeline() -> bool {
                 "ENABLE_CAPTURE_MOCK",
                 if has_capture_mock { "ON" } else { "OFF" },
             );
+            cmake_config.define("ENABLE_CAPTURE_V861", "OFF");
             cmake_config.define(
                 "ENABLE_ENCODER_V4L2_M2M",
                 if has_encoder_v4l2_m2m { "ON" } else { "OFF" },
@@ -528,6 +652,7 @@ fn build_native_pipeline() -> bool {
                 "ENABLE_CAPTURE_MOCK",
                 if has_capture_mock { "ON" } else { "OFF" },
             );
+            cmake_config.define("ENABLE_CAPTURE_V861", "OFF");
             cmake_config.define(
                 "ENABLE_ENCODER_V4L2_M2M",
                 if has_encoder_v4l2_m2m { "ON" } else { "OFF" },
@@ -552,6 +677,7 @@ fn build_native_pipeline() -> bool {
                 "ENABLE_CAPTURE_MOCK",
                 if has_capture_mock { "ON" } else { "OFF" },
             );
+            cmake_config.define("ENABLE_CAPTURE_V861", "OFF");
             cmake_config.define(
                 "ENABLE_ENCODER_V4L2_M2M",
                 if has_encoder_v4l2_m2m { "ON" } else { "OFF" },
@@ -573,6 +699,7 @@ fn build_native_pipeline() -> bool {
                 "ENABLE_CAPTURE_MOCK",
                 if has_capture_mock { "ON" } else { "OFF" },
             );
+            cmake_config.define("ENABLE_CAPTURE_V861", "OFF");
             cmake_config.define("ENABLE_ENCODER_V4L2_M2M", "OFF");
             cmake_config.define("ENABLE_ENCODER_RDK_X5", "OFF");
             cmake_config.define("ENABLE_ENCODER_RKMPP", "ON");
@@ -580,9 +707,17 @@ fn build_native_pipeline() -> bool {
             cmake_config.define("ENABLE_BACKEND_SUNXI", "OFF");
         }
         "sunxi" => {
+            let use_cedar_encoder = has_encoder_cedar && cedar_available;
+            let use_v4l2_m2m_encoder = !use_cedar_encoder && has_encoder_v4l2_m2m;
+            // A733 V4L2 capture uses dlopen'd AWIspApi hooks via sunxi_isp.cpp;
+            // V861 riscv32 musl links static libisp via capture-v861 instead.
+            let use_sunxi_isp_hooks = target_arch == "aarch64" && has_capture_v4l2;
             cmake_config.define("ENABLE_BACKEND_PI", "OFF");
             cmake_config.define("ENABLE_BACKEND_RDK_X5", "OFF");
-            cmake_config.define("ENABLE_BACKEND_SUNXI", "ON");
+            cmake_config.define(
+                "ENABLE_BACKEND_SUNXI",
+                if use_sunxi_isp_hooks { "ON" } else { "OFF" },
+            );
             cmake_config.define("ENABLE_CAPTURE_LIBCAMERA", "OFF");
             cmake_config.define(
                 "ENABLE_CAPTURE_V4L2",
@@ -592,10 +727,20 @@ fn build_native_pipeline() -> bool {
                 "ENABLE_CAPTURE_MOCK",
                 if has_capture_mock { "ON" } else { "OFF" },
             );
-            cmake_config.define("ENABLE_ENCODER_V4L2_M2M", "OFF");
+            cmake_config.define(
+                "ENABLE_CAPTURE_V861",
+                if v861_capture_available { "ON" } else { "OFF" },
+            );
+            cmake_config.define(
+                "ENABLE_ENCODER_V4L2_M2M",
+                if use_v4l2_m2m_encoder { "ON" } else { "OFF" },
+            );
             cmake_config.define("ENABLE_ENCODER_RDK_X5", "OFF");
             cmake_config.define("ENABLE_ENCODER_RKMPP", "OFF");
-            cmake_config.define("ENABLE_ENCODER_CEDAR", "ON");
+            cmake_config.define(
+                "ENABLE_ENCODER_CEDAR",
+                if use_cedar_encoder { "ON" } else { "OFF" },
+            );
         }
         other => panic!(
             "unsupported native backend '{other}'. \
@@ -611,9 +756,39 @@ fn build_native_pipeline() -> bool {
 
     // Link C++ standard library.  Prefer the compiler's default (g++ ->
     // libstdc++, clang++ -> libc++ / libstdc++ depending on platform) rather
-    // than hard-coding libstdc++.
+    // than hard-coding libstdc++.  Under crt-static (e.g. the riscv32 musl
+    // V861 build) request the static archive: a dylib request would make the
+    // final binary dynamically linked despite crt-static.
     let cpp_stdlib = detect_cpp_stdlib(&target_os);
-    println!("cargo:rustc-link-lib=dylib={}", cpp_stdlib);
+    let crt_static = env::var("CARGO_CFG_TARGET_FEATURE")
+        .unwrap_or_default()
+        .split(',')
+        .any(|f| f == "crt-static");
+    if crt_static {
+        // rustc resolves static= libraries itself, without consulting the
+        // gcc driver's search dirs — point it at the toolchain's copy.
+        let target = env::var("TARGET").unwrap_or_default();
+        let linker_var = format!(
+            "CARGO_TARGET_{}_LINKER",
+            target.replace('-', "_").to_uppercase()
+        );
+        if let Ok(linker) = env::var(&linker_var)
+            && let Ok(output) = Command::new(&linker)
+                .arg(format!("-print-file-name=lib{cpp_stdlib}.a"))
+                .output()
+            && output.status.success()
+        {
+            let lib = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim().to_string());
+            if lib.is_absolute()
+                && lib.exists()
+                && let Some(dir) = lib.parent()
+            {
+                println!("cargo:rustc-link-search=native={}", dir.display());
+            }
+        }
+    }
+    let link_kind = if crt_static { "static" } else { "dylib" };
+    println!("cargo:rustc-link-lib={link_kind}={cpp_stdlib}");
 
     // Platform-specific native libraries
     if native_backend == "rdk-x5" {
@@ -652,25 +827,43 @@ fn build_native_pipeline() -> bool {
         // otherwise assumes system-installed rockchip_mpp (e.g. Orange Pi).
         println!("cargo:rustc-link-lib=dylib=rockchip_mpp");
     } else if native_backend == "sunxi" {
-        // cedar VE userspace libraries for the real encoder_cedar.cpp (only
+        // cedar VE userspace libraries for the real cedar backend (only
         // compiled when the SDK headers are available, see CMake).
         // AWIspApi is intentionally NOT linked: sunxi_isp.cpp dlopen()s it at
         // runtime. Link when a sysroot is present (cross builds) or when the
         // SDK is installed system-wide (native on-device builds), so a no-SDK
         // stub build still links cleanly.
-        let system_sdk =
-            env::var("SUNXI_SYSROOT").is_err() && Path::new("/usr/include/vencoder.h").exists();
-        if env::var("SUNXI_SYSROOT").is_ok() || system_sdk {
-            for lib in [
-                "vencoder",
-                "VE",
-                "venc_codec",
-                "cdc_base",
-                "venc_base",
-                "MemAdapter",
-            ] {
-                println!("cargo:rustc-link-lib=dylib={lib}");
+        let use_cedar_v2 = has_encoder_cedar && cedar_available && cedar_v2;
+        if use_cedar_v2 || v861_capture_available {
+            // V861 / sun252iw1 (riscv32): the SDK ships prebuilt static
+            // archives with circular cross-references; CMake merged them into
+            // libcedar_v861_merged.a / libisp_v861_merged.a in the cmake build
+            // dir (intra-archive circularity resolves via the archive index,
+            // so no --start-group is needed — cargo cannot emit one from a
+            // dependency build script). pthread/dl/m come from the musl
+            // toolchain via the gcc linker driver.
+            println!("cargo:rustc-link-search=native={}/build", dst.display());
+        }
+        if use_cedar_v2 {
+            println!("cargo:rustc-link-lib=static=cedar_v861_merged");
+        } else if has_encoder_cedar && cedar_available {
+            let system_sdk =
+                env::var("SUNXI_SYSROOT").is_err() && Path::new("/usr/include/vencoder.h").exists();
+            if env::var("SUNXI_SYSROOT").is_ok() || system_sdk {
+                for lib in [
+                    "vencoder",
+                    "VE",
+                    "venc_codec",
+                    "cdc_base",
+                    "venc_base",
+                    "MemAdapter",
+                ] {
+                    println!("cargo:rustc-link-lib=dylib={lib}");
+                }
             }
+        }
+        if v861_capture_available {
+            println!("cargo:rustc-link-lib=static=isp_v861_merged");
         }
     } else if has_capture_libcamera && !libcamera_linked {
         println!("cargo:rustc-link-lib=dylib=camera");

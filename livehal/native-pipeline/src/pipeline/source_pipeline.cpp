@@ -118,6 +118,14 @@ public:
         }
         worker_thread_ = std::thread(&SourcePipeline::worker_loop, this);
 
+        if (!encoder_->start(err)) {
+            if (err) {
+                fprintf(stderr, "[SourcePipeline] encoder start failed: %s\n", err->c_str());
+            }
+            stop();
+            return false;
+        }
+
         if (!capture_->start(
                 [this](const RawFrame& frame) {
                     std::string submit_err;
@@ -145,10 +153,17 @@ public:
             return;
         }
 
-        // Stop capture first so no new frames enter the encoder.
-        if (capture_) capture_->stop();
-        // Stop encoder so no new encoded packets are produced.
-        if (encoder_) encoder_->stop();
+        // Online-channel encoders read directly from the capture side's
+        // shared physical DMA buffers, so stop the encoder before capture
+        // tears down those buffers. Offline pipelines stop capture first so
+        // no new frames enter the encoder.
+        if (encoder_ && encoder_->isOnlineChannel()) {
+            encoder_->stop();
+            if (capture_) capture_->stop();
+        } else {
+            if (capture_) capture_->stop();
+            if (encoder_) encoder_->stop();
+        }
 
         // Signal the worker thread to finish after draining the queue.
         {
@@ -286,6 +301,8 @@ static CaptureConfig to_capture_config(const CaptureConfigFFI* ffi) {
     cfg.prefer_dmabuf = (ffi->prefer_dmabuf != 0);
     cfg.hflip = (ffi->hflip != 0);
     cfg.vflip = (ffi->vflip != 0);
+    cfg.ve_online = (ffi->ve_online != 0);
+    cfg.ve_online_share_buf_num = ffi->ve_online_share_buf_num;
     cfg.pattern = ffi->pattern ? ffi->pattern : "";
     return cfg;
 }
@@ -305,6 +322,10 @@ static EncoderConfig to_encoder_config(const EncoderConfigFFI* ffi) {
     cfg.gop = ffi->gop;
     cfg.bitrate_mode = ffi->bitrate_mode;
     cfg.prefer_dmabuf = (ffi->prefer_dmabuf != 0);
+    cfg.online_channel = (ffi->online_channel != 0);
+    cfg.online_sensor_id = ffi->online_sensor_id;
+    cfg.online_bk_id = ffi->online_bk_id;
+    cfg.online_share_buf_num = ffi->online_share_buf_num;
     return cfg;
 }
 

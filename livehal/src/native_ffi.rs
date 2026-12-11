@@ -24,6 +24,8 @@ pub(crate) struct CaptureConfigFFI {
     pub prefer_dmabuf: u8,
     pub hflip: u8,
     pub vflip: u8,
+    pub ve_online: u8,
+    pub ve_online_share_buf_num: u32,
     pub pattern: *const c_char,
 }
 
@@ -42,6 +44,10 @@ pub(crate) struct EncoderConfigFFI {
     pub gop: u32,
     pub bitrate_mode: u32,
     pub prefer_dmabuf: u8,
+    pub online_channel: u8,
+    pub online_sensor_id: u32,
+    pub online_bk_id: u32,
+    pub online_share_buf_num: u32,
 }
 
 #[repr(C)]

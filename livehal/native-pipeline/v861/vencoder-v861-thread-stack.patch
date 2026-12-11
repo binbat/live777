@@ -1,0 +1,28 @@
+--- a/vencoder.c
++++ b/vencoder.c
+@@ -1208,7 +1208,24 @@
+         if(bNeedCreateThreadFlag == 1)
+         {
+ 			#if USE_VENCODER_VERSION_2
+-			THREAD_CREATE(pOnlineCxt->onlineThread, NULL, OnlineThreadProcess_new, (void *)venc_ctx, "ven_param");
++			/* The e214 encoder compute path (H.265 especially) uses very deep
++			   stack frames; musl's default thread stack (128 KiB) is far
++			   smaller than the glibc/Tina default the SDK was developed on.
++			   A silent overrun past the guard page corrupts neighboring
++			   thread stacks/heap and crashes random threads.  2 MiB is the
++			   verified-safe value (was: random SIGSEGV in malloc/free/sem
++			   within seconds of H.265 streaming). */
++			{
++				pthread_attr_t _attr;
++				pthread_attr_init(&_attr);
++				pthread_attr_setstacksize(&_attr, 2*1024*1024);
++				int _ret = pthread_create(&pOnlineCxt->onlineThread, &_attr, OnlineThreadProcess_new, (void *)venc_ctx);
++				pthread_attr_destroy(&_attr);
++				if (_ret != 0) {
++					loge("pthread_create OnlineThreadProcess_new failed: %d", _ret);
++					return -1;
++				}
++			}
+ 			#else
+ 			//THREAD_CREATE(pOnlineCxt->onlineThread, NULL, OnlineThreadProcess, (void*)venc_ctx);
+ 			loge("not support OnlineThreadProcess");

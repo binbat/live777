@@ -425,6 +425,7 @@ OV5647 上的 480p60 档 —— 不支持的模式会在应用时被拒绝并回
 | `capture-libcamera` | libcamera（树莓派 CSI 摄像头） |
 | `capture-v4l2` | V4L2 视频采集（USB 摄像头、通用 Linux） |
 | `capture-mock` | 合成 NV12 帧（可选图案，默认 `smpte75`；带帧计数验证元素）；不打开设备 —— 无摄像头编码器 bring-up/测试 |
+| `capture-v861` | 全志 V861 / sun252iw1（riscv32）Tina SDK `libisp` VIN 采集（支持 `ve_online` VI→VE 硬件直通通道） |
 | `capture-alsa` | ALSA 音频采集（麦克风，仅 Linux；隐含 `encoder-opus`） |
 
 ### 编码后端
@@ -434,7 +435,7 @@ OV5647 上的 480p60 档 —— 不支持的模式会在应用时被拒绝并回
 | `encoder-v4l2-m2m` | V4L2 Memory-to-Memory 硬件编码器 |
 | `encoder-rdk` | 地平线 RDK X5 硬件编码器 |
 | `encoder-rkmpp` | 瑞芯微 MPP 硬件编码器（仅 aarch64） |
-| `encoder-cedar` | 全志 cedar VE 硬件编码器（仅 aarch64，A733 / sun60iw2） |
+| `encoder-cedar` | 全志 cedar VE 硬件编码器（aarch64 A733/sun60iw2 v1 接口；riscv32 V861/sun252iw1 v2 异步/在线通道接口） |
 | `encoder-opus` | Opus 音频编码器（纯 Rust `opus-rs`；搭配 `sine` 测试音或 ALSA 麦克风） |
 
 ### 平台预设
@@ -565,7 +566,7 @@ cargo check --features native-rpi,webui
 | `RPI_SYSROOT` | 可选的树莓派 sysroot，需包含 `libcamera-dev`；会覆盖 RPi cross 镜像内置的 sysroot。 |
 | `RDK_SYSROOT` | 地平线 RDK X5 SDK sysroot 路径。在 aarch64 上构建 `encoder-rdk` / `native-rdk` 时**必须**设置。 |
 | `RKMPP_SYSROOT` | 包含 Rockchip MPP 库和头文件的 sysroot 路径。在 aarch64 上构建 `encoder-rkmpp` / `native-rkmpp` 时使用。 |
-| `SUNXI_SYSROOT` | 全志 cedar/ISP SDK sysroot（`include/` + `lib/`，从设备抽取）。在 aarch64 上构建 `encoder-cedar` / `native-cedar` 时提供头文件和库；也可 bake 进 cross 镜像。 |
+| `SUNXI_SYSROOT` | 全志 cedar/ISP SDK sysroot（`include/` + `lib/`）。为 A733（`aarch64`）或 V861（`riscv32`，使用 `native-pipeline/v861/build-*-sysroot.sh` 构建）提供头文件和库。 |
 | `LIVEHAL_CXX_STDLIB` | 覆盖要链接的 C++ 标准库（如 `stdc++`、`c++` 等），用于交叉编译工具链。 |
 | `LIVEHAL_RDK_ALLOW_UNDEFINED` | 设为 `1` 可在 sysroot 不完整时允许 RDK 共享库存在未解析符号。 |
 
@@ -579,6 +580,7 @@ CMake 后端根据启用的采集/编码特性推断：
 | aarch64 上的 `encoder-rdk` | `rdk-x5` | `ENABLE_BACKEND_RDK_X5`, `ENABLE_CAPTURE_V4L2`, `ENABLE_ENCODER_RDK_X5` |
 | aarch64 上的 `encoder-rkmpp` | `rkmpp` | `ENABLE_CAPTURE_V4L2`, `ENABLE_ENCODER_RKMPP` |
 | aarch64 上的 `encoder-cedar` | `sunxi` | `ENABLE_BACKEND_SUNXI`, `ENABLE_CAPTURE_V4L2`, `ENABLE_ENCODER_CEDAR` |
+| riscv32 上的 `capture-v861` / `encoder-cedar` | `sunxi` | `ENABLE_CAPTURE_V861`, `ENABLE_ENCODER_CEDAR` |
 | `capture-v4l2` / `encoder-v4l2-m2m` | `generic-v4l2` | `ENABLE_CAPTURE_V4L2`, `ENABLE_ENCODER_V4L2_M2M` |
 | `capture-mock`（未选定平台编码器时） | `generic-v4l2` | `ENABLE_CAPTURE_MOCK` |
 
@@ -697,6 +699,33 @@ gop = 120
 prefer_dmabuf = true      # DMA-BUF 零拷贝（编码侧）
 
 [stream.rk-cam.sources.output]
+payload_type = 96
+clock_rate = 90000
+```
+
+### 全志 V861（VI→VE 在线通道）
+
+```toml
+[stream.f2-cam]
+[[stream.f2-cam.sources]]
+
+[stream.f2-cam.sources.capture]
+backend = "v861"
+device = "/dev/video0"
+width = 1280
+height = 720
+fps = 60
+pixel_format = "nv12"
+ve_online = true          # VI 输出直通 VE 在线通道
+
+[stream.f2-cam.sources.encoder]
+backend = "cedar"
+codec = "h265"
+bitrate = 2_000_000
+profile = "main"
+online_channel = true     # sensor_id/bk_id 从 /dev/video0 推导
+
+[stream.f2-cam.sources.output]
 payload_type = 96
 clock_rate = 90000
 ```
