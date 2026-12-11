@@ -26,7 +26,10 @@ use rtc_rtp::codec::vp9::Vp9Payloader;
 use rtc_rtp::packetizer::{Packetizer as _, Payloader, new_packetizer};
 use rtc_rtp::sequence::new_random_sequencer;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
+// riscv32 has no native 64-bit atomics; portable-atomic covers them there
+// and re-exports std's AtomicU64 elsewhere.
+use portable_atomic::AtomicU64;
 use tokio::sync::{RwLock, broadcast, mpsc};
 
 // ---------------------------------------------------------------------------

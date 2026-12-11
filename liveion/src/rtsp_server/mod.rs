@@ -27,7 +27,7 @@ const DEFAULT_STREAM: &str = "rtsp";
 /// (`virtual-rtsp-pull-N`): each PLAYing pull taps tracks directly, so it
 /// registers on the manager to stay visible and counted as on-demand
 /// demand.
-static PULL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static PULL_SEQ: portable_atomic::AtomicU64 = portable_atomic::AtomicU64::new(1);
 
 pub async fn start_rtsp_server(
     manager: Arc<Manager>,

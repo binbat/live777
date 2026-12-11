@@ -22,9 +22,13 @@
 //!   debounce/recovery clocks reset so a (re)joining subscriber does not
 //!   inherit stale state.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
+
+// riscv32 has no native 64-bit atomics; portable-atomic covers them there
+// and re-exports std's AtomicU64 elsewhere.
+use portable_atomic::AtomicU64;
 
 use tracing::{debug, info, warn};
 

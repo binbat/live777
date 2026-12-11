@@ -25,7 +25,7 @@ extern "C" {
 // ---------------------------------------------------------------------------
 
 typedef struct {
-    const char* backend;     // "libcamera", "v4l2" or "mock"
+    const char* backend;     // "libcamera", "v4l2", "v861" or "mock"
     const char* device;      // "/dev/video0" or camera_id; unused by "mock"
     uint32_t width;
     uint32_t height;
@@ -34,6 +34,8 @@ typedef struct {
     uint8_t prefer_dmabuf;   // 0 = false, 1 = true
     uint8_t hflip;           // mirror left-right (libcamera only; ISP-applied)
     uint8_t vflip;           // flip top-bottom; hflip+vflip = 180° rotation
+    uint8_t ve_online;       // V861 only: VI feeds the VE online channel
+    uint32_t ve_online_share_buf_num; // 1 = BK_ONE_BUFFER, 2 = BK_TWO_BUFFER
     const char* pattern;     // "mock" only: "" (default) or smpte75/snow/
                              // black/white/checkers/gradient/zone-plate
 } CaptureConfigFFI;
@@ -52,6 +54,10 @@ typedef struct {
     uint32_t gop;
     uint32_t bitrate_mode; // 0 = driver default, 1 = VBR, 2 = CBR
     uint8_t prefer_dmabuf;   // 0 = false, 1 = true
+    uint8_t online_channel;  // V861 cedar only: encode from the CSI online channel
+    uint32_t online_sensor_id;  // CSI frame-source sensor id (videoN -> N % 4)
+    uint32_t online_bk_id;      // CSI write-back DMA unit (videoN -> N / 4)
+    uint32_t online_share_buf_num; // 1 or 2; matches the capture side
 } EncoderConfigFFI;
 
 typedef struct {

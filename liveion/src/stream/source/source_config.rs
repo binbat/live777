@@ -56,6 +56,31 @@
 //! profile = "640028"
 //! ```
 //!
+//! A V861 (Avaota F2) camera can feed the cedar VE entirely in hardware —
+//! the VI→VE online channel, zero CPU copies — by pairing
+//! `capture.ve_online = true` with `encoder.online_channel = true`:
+//!
+//! ```toml
+//! [stream.f2-cam]
+//! [[stream.f2-cam.sources]]
+//!
+//! [stream.f2-cam.sources.capture]
+//! backend = "v861"
+//! device = "/dev/video0"
+//! width = 1280
+//! height = 720
+//! fps = 60
+//! pixel_format = "nv12"
+//! ve_online = true              # VI output feeds the VE online channel
+//!
+//! [stream.f2-cam.sources.encoder]
+//! backend = "cedar"
+//! codec = "h265"
+//! bitrate = 2_000_000
+//! profile = "main"
+//! online_channel = true         # sensor_id/bk_id derived from /dev/video0
+//! ```
+//!
 //! An audio leg (microphone → Opus, or the `sine` test-tone generator) —
 //! alone for an audio-only stream, or alongside the video leg.  Requires
 //! the `encoder-opus` feature:
@@ -94,13 +119,13 @@ use livehal::NativeSourceParams;
 /// Capture (input device) specification.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct CaptureSpec {
-    /// Capture backend: `"libcamera"`, `"v4l2"`, or `"mock"` (synthetic
-    /// NV12 test frames; opens no device — for camera-free encoder
-    /// testing, issue #519).
+    /// Capture backend: `"libcamera"`, `"v4l2"`, `"v861"` (Allwinner V861
+    /// libisp VIN capture), or `"mock"` (synthetic NV12 test frames; opens
+    /// no device — for camera-free encoder testing, issue #519).
     pub backend: String,
     /// Capture device identifier.
     /// - For `libcamera`: camera ID, e.g. `"0"`.
-    /// - For `v4l2`: device path, e.g. `"/dev/video0"`.
+    /// - For `v4l2` and `v861`: device path, e.g. `"/dev/video0"`.
     /// - For `mock`: unused; frames are synthesized.
     #[serde(default)]
     pub device: Option<String>,
@@ -126,11 +151,23 @@ pub struct CaptureSpec {
     /// Vertical flip (top-bottom, default `false`).  See [`CaptureSpec::hflip`].
     #[serde(default)]
     pub vflip: bool,
+    /// Allwinner V861 only: bind the VI output to the cedar VE online
+    /// channel (VIDIOC_SET_VE_ONLINE) instead of delivering CPU frames to
+    /// the encoder.  The CSIC BK write-back DMA feeds the encoder in
+    /// hardware — zero CPU copies, lowest latency.  Requires
+    /// `encoder.online_channel = true` on the matching cedar encoder.
+    #[serde(default)]
+    pub ve_online: bool,
+    /// Online shared frame-buffer count handed to the VI: `1` =
+    /// BK_ONE_BUFFER (lowest latency, default), `2` = BK_TWO_BUFFER.  Must
+    /// match `encoder.online_share_buf_num` when both are set.
+    #[serde(default)]
+    pub ve_online_share_buf_num: Option<u32>,
     /// Background pattern for the synthetic `mock` capture backend:
     /// `"smpte75"` (default), `"snow"`, `"black"`, `"white"`, `"checkers"`,
-    /// `"gradient"` — names mirror gst `videotestsrc`.  The bouncing block,
-    /// frame counter strip and frame-number burn-in stay on top of every
-    /// pattern.  Must be unset for real capture backends.
+    /// `"gradient"`, `"zone-plate"` — names mirror gst `videotestsrc`.  The
+    /// bouncing block, frame counter strip and frame-number burn-in stay on
+    /// top of every pattern.  Must be unset for real capture backends.
     #[serde(default)]
     pub pattern: Option<String>,
 }
@@ -170,13 +207,35 @@ pub struct EncoderSpec {
     /// Prefer DMA-BUF zero-copy path (default `false`).
     #[serde(default)]
     pub prefer_dmabuf: bool,
+    /// Allwinner V861 cedar only: encode straight from the CSI online
+    /// channel — the CSIC BK write-back DMA fills a shared buffer the VE
+    /// reads by physical address, so no CPU input copies happen at all.
+    /// Requires `capture.backend = "v861"` with `capture.ve_online = true`
+    /// on the same video node.  `submit()` is never driven: the encoder
+    /// drains the bitstream on its own thread.
+    #[serde(default)]
+    pub online_channel: bool,
+    /// CSI online frame-source sensor id (the VI node's ISP id).  Derived
+    /// from the capture device when absent (`/dev/videoN` → `N % 4`, the
+    /// rt-media convention).
+    #[serde(default)]
+    pub online_sensor_id: Option<u32>,
+    /// CSI online write-back DMA (BK) unit id.  Derived as `N / 4` when
+    /// absent (the eyesee-mpp `GetBkIDbyVippID` convention).
+    #[serde(default)]
+    pub online_bk_id: Option<u32>,
+    /// Online shared frame-buffer count the encoder expects (1 or 2);
+    /// defaults to the capture side's `ve_online_share_buf_num` (or 1) and
+    /// must match it when both are set.
+    #[serde(default)]
+    pub online_share_buf_num: Option<u32>,
     /// Adaptive bitrate (issue #409) — **on by default, no key needed**.
     /// The controller lowers the running encoder's target while WHEP
     /// subscribers report congestion and ramps it back up when the links
     /// stay clean; a clean link is never touched, so a fixed-looking rate
     /// is just an AIMD that never triggers.  Effective only with encoder
-    /// backends that support runtime retuning (currently `rkmpp` and
-    /// `v4l2-m2m`; others log a warning and disable it).
+    /// backends that support runtime retuning (`rkmpp`, `v4l2-m2m`, and
+    /// `cedar`; others log a warning and disable it).
     ///
     /// Three self-describing forms:
     /// - absent: enabled; the floor is the lowest tier's bitrate when
@@ -655,9 +714,9 @@ impl SourceSpec {
     /// codec/profile/rate control).
     fn validate_video_leg(capture: &CaptureSpec, encoder: &EncoderSpec) -> anyhow::Result<()> {
         let backend = capture.backend.to_lowercase();
-        if backend != "libcamera" && backend != "v4l2" && backend != "mock" {
+        if backend != "libcamera" && backend != "v4l2" && backend != "mock" && backend != "v861" {
             anyhow::bail!(
-                "capture.backend must be 'libcamera', 'v4l2', or 'mock', got '{}'",
+                "capture.backend must be 'libcamera', 'v4l2', 'mock', or 'v861', got '{}'",
                 capture.backend
             );
         }
@@ -674,6 +733,25 @@ impl SourceSpec {
             if format != PixelFormat::Nv12 {
                 anyhow::bail!(
                     "capture.pixel_format: the mock capture backend generates NV12 only, got '{}'",
+                    capture.pixel_format
+                );
+            }
+        }
+        // The v861 libisp backend negotiates NV12M from the VIN pipeline and
+        // requires a `/dev/videoN` node name (`parse_video_id` in C++).
+        if backend == "v861" {
+            let device = capture.device.as_deref().unwrap_or("");
+            if v861_video_id(device).is_none() {
+                anyhow::bail!(
+                    "capture.device for v861 must name a video node (e.g. '/dev/video0'), got '{}'",
+                    device
+                );
+            }
+            let format = pixel_format_from_str(&capture.pixel_format)
+                .map_err(|e| anyhow::anyhow!("capture.pixel_format: {}", e))?;
+            if format != PixelFormat::Nv12 {
+                anyhow::bail!(
+                    "capture.pixel_format: the v861 capture backend delivers NV12 only, got '{}'",
                     capture.pixel_format
                 );
             }
@@ -707,11 +785,26 @@ impl SourceSpec {
         if capture.width == 0 || capture.height == 0 {
             anyhow::bail!("capture width/height must be non-zero");
         }
+        if (backend == "v861" || encoder.backend.eq_ignore_ascii_case("cedar"))
+            && ((capture.width & 1) != 0 || (capture.height & 1) != 0)
+        {
+            anyhow::bail!(
+                "capture.width/height must be even for v861/cedar, got {}x{}",
+                capture.width,
+                capture.height
+            );
+        }
         if capture.fps == 0 {
             anyhow::bail!("capture.fps must be non-zero");
         }
         if encoder.bitrate == 0 {
             anyhow::bail!("encoder.bitrate must be non-zero");
+        }
+        if encoder.bitrate > i32::MAX as u32 {
+            anyhow::bail!(
+                "encoder.bitrate {} exceeds the encoder control range",
+                encoder.bitrate
+            );
         }
         // gop = 0 (no periodic keyframes; IDR only on request) is a
         // v4l2-m2m / bcm2835-codec capability — MMAL INTRAPERIOD = 0.
@@ -743,6 +836,73 @@ impl SourceSpec {
             anyhow::bail!(
                 "encoder.backend must be 'v4l2-m2m', 'rdk', 'rkmpp', or 'cedar', got '{}'",
                 encoder.backend
+            );
+        }
+
+        // VI→VE online channel (Allwinner V861): capture and encoder must be
+        // configured as a matched pair — the VI side pushes frames into the
+        // CSIC BK write-back buffer and the VE side reads them by physical
+        // address; either half alone streams nothing.
+        if capture.ve_online && backend != "v861" {
+            anyhow::bail!("capture.ve_online is supported only by the v861 capture backend");
+        }
+        if let Some(n) = capture.ve_online_share_buf_num {
+            if !capture.ve_online {
+                anyhow::bail!("capture.ve_online_share_buf_num requires capture.ve_online = true");
+            }
+            if n != 1 && n != 2 {
+                anyhow::bail!("capture.ve_online_share_buf_num must be 1 or 2, got {n}");
+            }
+        }
+        if encoder.online_channel {
+            if encoder_backend != "cedar" {
+                anyhow::bail!(
+                    "encoder.online_channel is supported only by the cedar encoder backend"
+                );
+            }
+            if backend != "v861" || !capture.ve_online {
+                anyhow::bail!(
+                    "encoder.online_channel requires capture.backend = \"v861\" \
+                     with capture.ve_online = true"
+                );
+            }
+            if let Some(n) = encoder.online_share_buf_num {
+                if n != 1 && n != 2 {
+                    anyhow::bail!("encoder.online_share_buf_num must be 1 or 2, got {n}");
+                }
+                if capture.ve_online_share_buf_num.is_some()
+                    && capture.ve_online_share_buf_num != Some(n)
+                {
+                    anyhow::bail!(
+                        "encoder.online_share_buf_num must match \
+                         capture.ve_online_share_buf_num"
+                    );
+                }
+            }
+            // sensor_id/bk_id are derived from the capture video node unless
+            // explicitly overridden — an unparseable device needs overrides.
+            if (encoder.online_sensor_id.is_none() || encoder.online_bk_id.is_none())
+                && v861_video_id(capture.device.as_deref().unwrap_or("")).is_none()
+            {
+                anyhow::bail!(
+                    "cannot derive encoder.online_sensor_id/online_bk_id from \
+                     capture.device '{}'; set them explicitly",
+                    capture.device.as_deref().unwrap_or("")
+                );
+            }
+        } else if encoder.online_sensor_id.is_some()
+            || encoder.online_bk_id.is_some()
+            || encoder.online_share_buf_num.is_some()
+        {
+            anyhow::bail!(
+                "encoder.online_sensor_id/online_bk_id/online_share_buf_num require \
+                 encoder.online_channel = true"
+            );
+        }
+        if capture.ve_online && !encoder.online_channel {
+            anyhow::bail!(
+                "capture.ve_online requires encoder.online_channel = true (the VI \
+                 online channel feeds nothing otherwise)"
             );
         }
 
@@ -1122,6 +1282,13 @@ fn h264_level_to_idc(level: &str) -> anyhow::Result<u8> {
     Ok(idc)
 }
 
+/// Parse the video node id out of a v861 capture device path
+/// (`/dev/videoN` → `N`), mirroring livehal's `parse_video_id`.
+fn v861_video_id(device: &str) -> Option<u32> {
+    let pos = device.rfind("video")?;
+    device[pos + 5..].parse().ok()
+}
+
 impl SourceSpec {
     /// Build `NativeSourceParams` directly from a structured `SourceSpec`.
     ///
@@ -1136,7 +1303,7 @@ impl SourceSpec {
         };
 
         let backend = capture.backend.to_lowercase();
-        if backend != "libcamera" && backend != "v4l2" && backend != "mock" {
+        if backend != "libcamera" && backend != "v4l2" && backend != "mock" && backend != "v861" {
             anyhow::bail!("unsupported capture backend: {}", capture.backend);
         }
         let capture_device = capture.device.clone().unwrap_or_default();
@@ -1147,6 +1314,40 @@ impl SourceSpec {
 
         // Profile resolution is shared with validate() — see resolve_profile().
         let (profile_idc, level_idc, tier_flag, profile_string) = Self::resolve_profile(encoder)?;
+
+        // VI→VE online channel (V861): the CSI ids derive from the capture
+        // video node (videoN → sensor_id N % 4 per the rt-media convention,
+        // bk_id N / 4 per eyesee-mpp's GetBkIDbyVippID); explicit encoder
+        // values override.  validate() has already paired the two sides and
+        // matched the shared-buffer counts.
+        let mut encoder_online_sensor_id = 0;
+        let mut encoder_online_bk_id = 0;
+        let mut encoder_online_share_buf_num = 1;
+        if encoder.online_channel {
+            let vid = v861_video_id(&capture_device);
+            encoder_online_sensor_id = encoder
+                .online_sensor_id
+                .or_else(|| vid.map(|v| v % 4))
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "cannot derive encoder.online_sensor_id from capture.device '{}'",
+                        capture_device
+                    )
+                })?;
+            encoder_online_bk_id = encoder
+                .online_bk_id
+                .or_else(|| vid.map(|v| v / 4))
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "cannot derive encoder.online_bk_id from capture.device '{}'",
+                        capture_device
+                    )
+                })?;
+            encoder_online_share_buf_num = encoder
+                .online_share_buf_num
+                .or(capture.ve_online_share_buf_num)
+                .unwrap_or(1);
+        }
 
         // Validation compares backend names case-insensitively while the C++
         // factory matches them exactly — pass the canonical lowercase form
@@ -1180,6 +1381,12 @@ impl SourceSpec {
             capture_hflip: capture.hflip as u8,
             capture_vflip: capture.vflip as u8,
             encoder_prefer_dmabuf: encoder.prefer_dmabuf as u8,
+            capture_ve_online: capture.ve_online as u8,
+            capture_ve_online_share_buf_num: capture.ve_online_share_buf_num.unwrap_or(1),
+            encoder_online_channel: encoder.online_channel as u8,
+            encoder_online_sensor_id,
+            encoder_online_bk_id,
+            encoder_online_share_buf_num,
             codec_name: encoder.codec.to_uppercase(),
             default_profile: profile_string,
             profile_idc,
@@ -1238,6 +1445,8 @@ mod tests {
                 prefer_dmabuf: false,
                 hflip: false,
                 vflip: false,
+                ve_online: false,
+                ve_online_share_buf_num: None,
                 pattern: None,
             }),
             encoder: Some(EncoderSpec {
@@ -1250,6 +1459,10 @@ mod tests {
                 gop: 60,
                 bitrate_mode: None,
                 prefer_dmabuf: false,
+                online_channel: false,
+                online_sensor_id: None,
+                online_bk_id: None,
+                online_share_buf_num: None,
                 adaptive: None,
             }),
             audio_capture: None,
@@ -1272,6 +1485,8 @@ mod tests {
                 prefer_dmabuf: true,
                 hflip: false,
                 vflip: false,
+                ve_online: false,
+                ve_online_share_buf_num: None,
                 pattern: None,
             }),
             encoder: Some(EncoderSpec {
@@ -1284,6 +1499,10 @@ mod tests {
                 gop: 60,
                 bitrate_mode: None,
                 prefer_dmabuf: false,
+                online_channel: false,
+                online_sensor_id: None,
+                online_bk_id: None,
+                online_share_buf_num: None,
                 adaptive: None,
             }),
             audio_capture: None,
@@ -1306,6 +1525,8 @@ mod tests {
                 prefer_dmabuf: false,
                 hflip: false,
                 vflip: false,
+                ve_online: false,
+                ve_online_share_buf_num: None,
                 pattern: None,
             }),
             encoder: Some(EncoderSpec {
@@ -1318,6 +1539,10 @@ mod tests {
                 gop: 60,
                 bitrate_mode: None,
                 prefer_dmabuf: false,
+                online_channel: false,
+                online_sensor_id: None,
+                online_bk_id: None,
+                online_share_buf_num: None,
                 adaptive: None,
             }),
             audio_capture: None,
@@ -1340,6 +1565,8 @@ mod tests {
                 prefer_dmabuf: false,
                 hflip: false,
                 vflip: false,
+                ve_online: false,
+                ve_online_share_buf_num: None,
                 pattern: None,
             }),
             encoder: Some(EncoderSpec {
@@ -1354,6 +1581,10 @@ mod tests {
                 gop: 60,
                 bitrate_mode: None,
                 prefer_dmabuf: false,
+                online_channel: false,
+                online_sensor_id: None,
+                online_bk_id: None,
+                online_share_buf_num: None,
                 adaptive: None,
             }),
             audio_capture: None,
@@ -1376,6 +1607,8 @@ mod tests {
                 prefer_dmabuf: false,
                 hflip: false,
                 vflip: false,
+                ve_online: false,
+                ve_online_share_buf_num: None,
                 pattern: None,
             }),
             encoder: Some(EncoderSpec {
@@ -1388,6 +1621,10 @@ mod tests {
                 gop: 60,
                 bitrate_mode: None,
                 prefer_dmabuf: false,
+                online_channel: false,
+                online_sensor_id: None,
+                online_bk_id: None,
+                online_share_buf_num: None,
                 adaptive: None,
             }),
             audio_capture: None,
@@ -1410,6 +1647,8 @@ mod tests {
                 prefer_dmabuf: false,
                 hflip: false,
                 vflip: false,
+                ve_online: false,
+                ve_online_share_buf_num: None,
                 pattern: None,
             }),
             encoder: Some(EncoderSpec {
@@ -1422,6 +1661,10 @@ mod tests {
                 gop: 60,
                 bitrate_mode: None,
                 prefer_dmabuf: false,
+                online_channel: false,
+                online_sensor_id: None,
+                online_bk_id: None,
+                online_share_buf_num: None,
                 adaptive: None,
             }),
             audio_capture: None,
@@ -1655,6 +1898,173 @@ mod tests {
         spec.capture.as_mut().unwrap().hflip = false;
         spec.capture.as_mut().unwrap().vflip = true;
         assert!(spec.validate().is_err());
+    }
+
+    // --- V861 VI→VE online channel tests ---
+
+    fn v861_online_spec() -> SourceSpec {
+        SourceSpec {
+            stream_id: "f2-cam".into(),
+            capture: Some(CaptureSpec {
+                backend: "v861".into(),
+                device: Some("/dev/video0".into()),
+                width: 1280,
+                height: 720,
+                fps: 60,
+                pixel_format: "nv12".into(),
+                prefer_dmabuf: false,
+                hflip: false,
+                vflip: false,
+                ve_online: true,
+                ve_online_share_buf_num: None,
+                pattern: None,
+            }),
+            encoder: Some(EncoderSpec {
+                backend: "cedar".into(),
+                codec: "h265".into(),
+                bitrate: 2_000_000,
+                profile: "main".into(),
+                level: Some("4.0".into()),
+                tier: None,
+                gop: 60,
+                bitrate_mode: None,
+                prefer_dmabuf: false,
+                online_channel: true,
+                online_sensor_id: None,
+                online_bk_id: None,
+                online_share_buf_num: None,
+                adaptive: None,
+            }),
+            audio_capture: None,
+            audio_encoder: None,
+            output: OutputSpec::default(),
+            tiers: vec![],
+        }
+    }
+
+    #[test]
+    fn test_v861_online_validate_ok() {
+        assert!(v861_online_spec().validate().is_ok());
+    }
+
+    #[test]
+    fn test_v861_online_pairing_required() {
+        // encoder.online_channel without capture.ve_online.
+        let mut spec = v861_online_spec();
+        spec.capture.as_mut().unwrap().ve_online = false;
+        assert!(spec.validate().is_err());
+        // capture.ve_online without encoder.online_channel.
+        let mut spec = v861_online_spec();
+        spec.encoder.as_mut().unwrap().online_channel = false;
+        assert!(spec.validate().is_err());
+        // online_channel on a non-cedar encoder backend.
+        let mut spec = v861_online_spec();
+        spec.encoder.as_mut().unwrap().backend = "rkmpp".into();
+        assert!(spec.validate().is_err());
+        // ve_online on a non-v861 capture backend.
+        let mut spec = v4l2_spec();
+        spec.capture.as_mut().unwrap().ve_online = true;
+        assert!(spec.validate().is_err());
+        // online ids/share-buf without online_channel.
+        let mut spec = v861_online_spec();
+        spec.encoder.as_mut().unwrap().online_channel = false;
+        spec.encoder.as_mut().unwrap().online_sensor_id = Some(0);
+        assert!(spec.validate().is_err());
+    }
+
+    #[test]
+    fn test_v861_online_share_buf_num_rules() {
+        // Both sides at 2: accepted.
+        let mut spec = v861_online_spec();
+        spec.capture.as_mut().unwrap().ve_online_share_buf_num = Some(2);
+        spec.encoder.as_mut().unwrap().online_share_buf_num = Some(2);
+        assert!(spec.validate().is_ok());
+        // Mismatch: rejected.
+        let mut spec = v861_online_spec();
+        spec.capture.as_mut().unwrap().ve_online_share_buf_num = Some(2);
+        spec.encoder.as_mut().unwrap().online_share_buf_num = Some(1);
+        assert!(spec.validate().is_err());
+        // Out of range: rejected.
+        let mut spec = v861_online_spec();
+        spec.capture.as_mut().unwrap().ve_online_share_buf_num = Some(3);
+        assert!(spec.validate().is_err());
+        let mut spec = v861_online_spec();
+        spec.encoder.as_mut().unwrap().online_share_buf_num = Some(0);
+        assert!(spec.validate().is_err());
+        // capture-side knob without ve_online: rejected.
+        let mut spec = v4l2_spec();
+        spec.capture.as_mut().unwrap().ve_online_share_buf_num = Some(1);
+        assert!(spec.validate().is_err());
+    }
+
+    #[test]
+    fn test_v861_device_and_dimensions_validation() {
+        // Offline v861 validates too and requires a videoN node + NV12.
+        let mut spec = v861_online_spec();
+        spec.capture.as_mut().unwrap().ve_online = false;
+        spec.encoder.as_mut().unwrap().online_channel = false;
+        assert!(spec.validate().is_ok());
+
+        // Unparseable device is rejected even when online ids are explicitly set,
+        // matching V861CaptureImpl::init's parse_video_id requirement.
+        let mut spec = v861_online_spec();
+        spec.capture.as_mut().unwrap().device = Some("0".into());
+        assert!(spec.validate().is_err());
+        spec.encoder.as_mut().unwrap().online_sensor_id = Some(0);
+        spec.encoder.as_mut().unwrap().online_bk_id = Some(0);
+        assert!(spec.validate().is_err());
+
+        // Explicit online_sensor_id/online_bk_id overrides work with a valid video node.
+        let mut spec = v861_online_spec();
+        spec.encoder.as_mut().unwrap().online_sensor_id = Some(2);
+        spec.encoder.as_mut().unwrap().online_bk_id = Some(1);
+        assert!(spec.validate().is_ok());
+
+        // Offline v861 rejects unparseable device and non-NV12 formats.
+        let mut spec = v861_online_spec();
+        spec.capture.as_mut().unwrap().ve_online = false;
+        spec.encoder.as_mut().unwrap().online_channel = false;
+        spec.capture.as_mut().unwrap().device = Some("/dev/media0".into());
+        assert!(spec.validate().is_err());
+        spec.capture.as_mut().unwrap().device = Some("/dev/video0".into());
+        spec.capture.as_mut().unwrap().pixel_format = "yuyv".into();
+        assert!(spec.validate().is_err());
+
+        // Odd dimensions rejected for v861 and cedar.
+        let mut spec = v861_online_spec();
+        spec.capture.as_mut().unwrap().width = 1281;
+        assert!(spec.validate().is_err());
+        let mut spec = cedar_spec();
+        spec.capture.as_mut().unwrap().height = 481;
+        assert!(spec.validate().is_err());
+
+        // Bitrate exceeding signed 32-bit range rejected.
+        let mut spec = cedar_spec();
+        spec.encoder.as_mut().unwrap().bitrate = i32::MAX as u32 + 1;
+        assert!(spec.validate().is_err());
+    }
+
+    #[test]
+    #[cfg(feature = "native-source")]
+    fn test_to_native_params_v861_online_derives_ids() {
+        let params = v861_online_spec().to_native_params().unwrap().unwrap();
+        assert_eq!(params.capture_backend, "v861");
+        assert_eq!(params.capture_ve_online, 1);
+        assert_eq!(params.capture_ve_online_share_buf_num, 1);
+        assert_eq!(params.encoder_online_channel, 1);
+        assert_eq!(params.encoder_online_sensor_id, 0); // video0 -> 0 % 4
+        assert_eq!(params.encoder_online_bk_id, 0); // video0 -> 0 / 4
+        assert_eq!(params.encoder_online_share_buf_num, 1);
+    }
+
+    #[test]
+    #[cfg(feature = "native-source")]
+    fn test_to_native_params_v861_online_id_derivation_video5() {
+        let mut spec = v861_online_spec();
+        spec.capture.as_mut().unwrap().device = Some("/dev/video5".into());
+        let params = spec.to_native_params().unwrap().unwrap();
+        assert_eq!(params.encoder_online_sensor_id, 1); // 5 % 4
+        assert_eq!(params.encoder_online_bk_id, 1); // 5 / 4
     }
 
     // --- tier validation tests ---
