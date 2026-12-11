@@ -7,7 +7,9 @@ use crate::recorder::codec::H265RtpParser;
 use crate::recorder::codec::h264::H264RtpParser;
 use crate::recorder::codec::opus::OpusRtpParser;
 use crate::recorder::codec::vp9::Vp9RtpParser;
-use crate::recorder::rtp_timestamp::{RtpTimestampTracker, TimestampDecision};
+use crate::recorder::rtp_timestamp::{
+    RtpPacketGate, RtpSampleTracker, SampleTimestampClock, TimestampStep,
+};
 use crate::recorder::segmenter::{RecordingMediaOutcome, Segmenter};
 use crate::stream::manager::Manager;
 use anyhow::{Result, anyhow};
@@ -250,10 +252,12 @@ impl RecordingTask {
 
         let handle = tokio::spawn(async move {
             let mut segmenter = segmenter;
+            let had_audio = audio_receiver_opt.is_some();
             let mut video_rx_opt = video_receiver_opt;
             let mut audio_rx_opt = audio_receiver_opt;
             let mut codec_mime_opt = codec_mime_opt;
             let mut missing_video_codec_logged = false;
+            let mut track_change_closed = false;
             let mut processor =
                 MediaPacketProcessor::new(stream_name_cloned.clone(), audio_clock_rate);
 
@@ -290,12 +294,12 @@ impl RecordingTask {
 
                     result = async {
                         match video_rx_opt.as_mut() {
-                            Some(rx) => rx.recv().await.ok(),
+                            Some(rx) => rx.recv().await,
                             None => std::future::pending().await,
                         }
                     }, if video_rx_opt.is_some() => {
                         match result {
-                            Some(packet) => {
+                            Ok(packet) => {
                                 if codec_mime_opt.is_none() {
                                     codec_mime_opt = forward_clone
                                         .first_video_track_info()
@@ -316,14 +320,19 @@ impl RecordingTask {
                                     continue;
                                 };
 
-                                if processor
+                                frame_cnt_video += processor
                                     .push_video_packet(&mut segmenter, codec_mime, &packet, Instant::now())
-                                    .await
-                                {
-                                    frame_cnt_video += 1;
-                                }
+                                    .await as u64;
                             }
-                            None => {
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                tracing::warn!(
+                                    "[recorder] {} video RTP receiver lagged, skipped {} packets",
+                                    stream_name_cloned,
+                                    skipped
+                                );
+                                processor.on_video_lagged();
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                                 video_rx_opt = None;
                                 processor.reset_video();
                             }
@@ -332,29 +341,38 @@ impl RecordingTask {
 
                     result = async {
                         match audio_rx_opt.as_mut() {
-                            Some(rx) => rx.recv().await.ok(),
+                            Some(rx) => rx.recv().await,
                             None => std::future::pending().await,
                         }
                     }, if audio_rx_opt.is_some() => {
                         match result {
-                            Some(packet) => {
-                                if processor
+                            Ok(packet) => {
+                                frame_cnt_audio += processor
                                     .push_audio_packet(&mut segmenter, &packet, Instant::now())
-                                    .await
-                                {
-                                    frame_cnt_audio += 1;
-                                }
+                                    .await as u64;
                             }
-                            None => {
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                tracing::warn!(
+                                    "[recorder] {} audio RTP receiver lagged, skipped {} packets",
+                                    stream_name_cloned,
+                                    skipped
+                                );
+                                processor.on_audio_lagged();
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                                 audio_rx_opt = None;
                                 processor.reset_audio();
                             }
                         }
                     },
 
-                    change = async { track_change_rx.recv().await.is_ok() }, if video_rx_opt.is_none() => {
-                        if !change && audio_rx_opt.is_none() {
-                            break;
+                    change = track_change_rx.recv(), if (video_rx_opt.is_none() || (had_audio && audio_rx_opt.is_none())) && !track_change_closed => {
+                        if matches!(change, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
+                            track_change_closed = true;
+                            if video_rx_opt.is_none() && audio_rx_opt.is_none() {
+                                break;
+                            }
+                            continue;
                         }
 
                         if codec_mime_opt.is_none() {
@@ -397,6 +415,17 @@ impl RecordingTask {
                             );
                             video_rx_opt = Some(rx);
                             request_keyframe(&forward_clone, &stream_name_cloned, &mut segmenter).await;
+                        }
+
+                        if had_audio
+                            && audio_rx_opt.is_none()
+                            && let Some(rx) = forward_clone.subscribe_audio_rtp().await
+                        {
+                            tracing::info!(
+                                "[recorder] stream {} audio track became available",
+                                stream_name_cloned
+                            );
+                            audio_rx_opt = Some(rx);
                         }
                     }
                 }
@@ -623,9 +652,15 @@ pub(super) struct MediaPacketProcessor {
     parser_h265: H265RtpParser,
     parser_av1: Av1RtpParser,
     parser_vp9: Vp9RtpParser,
-    video_timestamps: RtpTimestampTracker,
+    video_packets: RtpPacketGate<rtc::rtp::packet::Packet>,
+    video_clock: SampleTimestampClock,
+    video_partial_timestamp: Option<u32>,
+    video_epoch_reset_pending: bool,
+    video_frame_contiguous: bool,
+    video_discontinuity_cnt: u64,
     parser_audio: OpusRtpParser,
-    audio_timestamps: RtpTimestampTracker,
+    audio_timestamps: RtpSampleTracker<rtc::rtp::packet::Packet>,
+    audio_discontinuity_cnt: u64,
     rtp_cnt_video: u64,
     parser_pending_cnt_video: u64,
     parser_error_cnt_video: u64,
@@ -646,21 +681,46 @@ impl MediaPacketProcessor {
             parser_h265: H265RtpParser::new(),
             parser_av1: Av1RtpParser::new(),
             parser_vp9: Vp9RtpParser::new(),
-            video_timestamps: RtpTimestampTracker::new(90_000, 3_000),
+            video_packets: RtpPacketGate::new(90_000),
+            video_clock: SampleTimestampClock::new(90_000, 3_000),
+            video_partial_timestamp: None,
+            video_epoch_reset_pending: false,
+            video_frame_contiguous: true,
+            video_discontinuity_cnt: 0,
             parser_audio: OpusRtpParser::new(),
-            audio_timestamps: RtpTimestampTracker::new(audio_clock_rate, audio_fallback_ticks),
+            audio_timestamps: RtpSampleTracker::new(audio_clock_rate, audio_fallback_ticks),
+            audio_discontinuity_cnt: 0,
             rtp_cnt_video: 0,
             parser_pending_cnt_video: 0,
             parser_error_cnt_video: 0,
         }
     }
 
+    fn reset_video_parsers(&mut self) {
+        self.parser_h264 = H264RtpParser::new();
+        self.parser_h265 = H265RtpParser::new();
+        self.parser_av1 = Av1RtpParser::new();
+        self.parser_vp9 = Vp9RtpParser::new();
+        self.video_partial_timestamp = None;
+    }
+
     pub(super) fn reset_video(&mut self) {
-        self.video_timestamps.reset();
+        self.reset_video_parsers();
+        self.video_packets.on_track_disconnect();
+    }
+
+    pub(super) fn on_video_lagged(&mut self) {
+        self.reset_video_parsers();
+        self.video_packets.on_lagged();
+        self.video_frame_contiguous = false;
     }
 
     pub(super) fn reset_audio(&mut self) {
-        self.audio_timestamps.reset();
+        self.audio_timestamps.on_track_disconnect();
+    }
+
+    pub(super) fn on_audio_lagged(&mut self) {
+        self.audio_timestamps.on_lagged();
     }
 
     pub(super) async fn push_video_packet(
@@ -669,54 +729,122 @@ impl MediaPacketProcessor {
         codec_mime: &str,
         packet: &rtc::rtp::packet::Packet,
         received_at: Instant,
-    ) -> bool {
+    ) -> usize {
         self.rtp_cnt_video += 1;
-        let pkt_ts = packet.header.timestamp;
         if self.rtp_cnt_video == 1 || self.rtp_cnt_video.is_multiple_of(1500) {
             tracing::debug!(
                 "[segmenter] {} video RTP packets={} marker={} timestamp={} payload_len={}",
                 self.stream_name,
                 self.rtp_cnt_video,
                 packet.header.marker,
-                pkt_ts,
+                packet.header.timestamp,
                 packet.payload.len()
             );
         }
 
+        if !is_supported_video_codec(codec_mime) {
+            if !self.unsupported_video_codec_logged {
+                tracing::warn!(
+                    "[recorder] {} unsupported video codec {}; skip video packets",
+                    self.stream_name,
+                    codec_mime
+                );
+                self.unsupported_video_codec_logged = true;
+            }
+            return 0;
+        }
+
+        let accepted_packets = self.video_packets.push(
+            packet.header.ssrc,
+            packet.header.sequence_number,
+            packet.header.timestamp,
+            received_at,
+            packet,
+        );
+
+        let mut frames_written = 0usize;
+        let mut accepted_any = false;
+        for accepted in accepted_packets {
+            accepted_any = true;
+            if self
+                .process_accepted_video_packet(
+                    segmenter,
+                    codec_mime,
+                    &accepted.payload,
+                    accepted.received_at,
+                    accepted.epoch_reset,
+                    accepted.sequence_contiguous,
+                )
+                .await
+            {
+                frames_written += 1;
+            }
+        }
+
+        if !accepted_any {
+            tracing::debug!(
+                "[recorder] {} dropping or holding out-of-order video RTP packet ssrc={} sequence={} timestamp={}",
+                self.stream_name,
+                packet.header.ssrc,
+                packet.header.sequence_number,
+                packet.header.timestamp
+            );
+        }
+
+        frames_written
+    }
+
+    async fn process_accepted_video_packet(
+        &mut self,
+        segmenter: &mut Segmenter,
+        codec_mime: &str,
+        packet: &rtc::rtp::packet::Packet,
+        received_at: Instant,
+        epoch_reset: bool,
+        sequence_contiguous: bool,
+    ) -> bool {
+        let pkt_ts = packet.header.timestamp;
+
+        if epoch_reset {
+            self.reset_video_parsers();
+            self.video_epoch_reset_pending = true;
+            self.video_frame_contiguous = true;
+        } else {
+            if !sequence_contiguous {
+                self.video_frame_contiguous = false;
+            }
+            if let Some(partial_ts) = self.video_partial_timestamp
+                && (!sequence_contiguous || partial_ts != pkt_ts)
+            {
+                self.reset_video_parsers();
+                self.video_frame_contiguous = false;
+            }
+        }
+
         let mut frame_written = false;
-        let mut dropped_reordered = false;
-        let mut attempted_video_parser = false;
 
         if codec_mime.eq_ignore_ascii_case(MIME_TYPE_H264) {
-            attempted_video_parser = true;
             match self.parser_h264.push_packet(packet) {
                 Ok(Some((frame, _))) => {
-                    if let Some(duration_ticks) = timestamp_duration(
-                        &mut self.video_timestamps,
-                        &self.stream_name,
-                        "video",
-                        packet.header.ssrc,
-                        packet.header.sequence_number,
-                        pkt_ts,
-                        received_at,
-                    ) {
-                        if let Err(e) = segmenter
-                            .push_h264(Bytes::from(frame), duration_ticks)
-                            .await
-                        {
-                            tracing::warn!(
-                                "[recorder] {} failed to process H264 frame (storage error?): {}",
-                                self.stream_name,
-                                e
-                            );
-                        }
-                        frame_written = true;
-                    } else {
-                        dropped_reordered = true;
+                    let duration_ticks = self.next_video_duration_ticks(packet, received_at);
+                    if let Err(e) = segmenter
+                        .push_h264(Bytes::from(frame), duration_ticks)
+                        .await
+                    {
+                        tracing::warn!(
+                            "[recorder] {} failed to process H264 frame (storage error?): {}",
+                            self.stream_name,
+                            e
+                        );
                     }
+                    frame_written = true;
                 }
-                Ok(None) => self.parser_pending_cnt_video += 1,
+                Ok(None) => {
+                    self.video_partial_timestamp = Some(pkt_ts);
+                    self.parser_pending_cnt_video += 1;
+                }
                 Err(e) => {
+                    self.video_partial_timestamp = None;
                     self.parser_error_cnt_video += 1;
                     log_video_parser_error(
                         &self.stream_name,
@@ -729,37 +857,26 @@ impl MediaPacketProcessor {
                 }
             }
         } else if codec_mime.eq_ignore_ascii_case(MIME_TYPE_HEVC) {
-            attempted_video_parser = true;
             match self.parser_h265.push_packet(packet) {
                 Ok(Some((frame, is_keyframe))) => {
-                    if let Some(duration_ticks) = timestamp_duration(
-                        &mut self.video_timestamps,
-                        &self.stream_name,
-                        "video",
-                        packet.header.ssrc,
-                        packet.header.sequence_number,
-                        pkt_ts,
-                        received_at,
-                    ) {
-                        if let Err(e) = segmenter.push_h265(frame.freeze(), duration_ticks).await {
-                            tracing::warn!(
-                                "[recorder] {} failed to process H265 frame: {}",
-                                self.stream_name,
-                                e
-                            );
-                        } else if is_keyframe {
-                            tracing::trace!(
-                                "[recorder] {} processed H265 keyframe",
-                                self.stream_name
-                            );
-                        }
-                        frame_written = true;
-                    } else {
-                        dropped_reordered = true;
+                    let duration_ticks = self.next_video_duration_ticks(packet, received_at);
+                    if let Err(e) = segmenter.push_h265(frame.freeze(), duration_ticks).await {
+                        tracing::warn!(
+                            "[recorder] {} failed to process H265 frame: {}",
+                            self.stream_name,
+                            e
+                        );
+                    } else if is_keyframe {
+                        tracing::trace!("[recorder] {} processed H265 keyframe", self.stream_name);
                     }
+                    frame_written = true;
                 }
-                Ok(None) => self.parser_pending_cnt_video += 1,
+                Ok(None) => {
+                    self.video_partial_timestamp = Some(pkt_ts);
+                    self.parser_pending_cnt_video += 1;
+                }
                 Err(e) => {
+                    self.video_partial_timestamp = None;
                     self.parser_error_cnt_video += 1;
                     log_video_parser_error(
                         &self.stream_name,
@@ -772,32 +889,24 @@ impl MediaPacketProcessor {
                 }
             }
         } else if codec_mime.eq_ignore_ascii_case(MIME_TYPE_AV1) {
-            attempted_video_parser = true;
             match self.parser_av1.push_packet(packet) {
                 Ok(Some(frame)) => {
-                    if let Some(duration_ticks) = timestamp_duration(
-                        &mut self.video_timestamps,
-                        &self.stream_name,
-                        "video",
-                        packet.header.ssrc,
-                        packet.header.sequence_number,
-                        pkt_ts,
-                        received_at,
-                    ) {
-                        if let Err(e) = segmenter.push_av1(frame.freeze(), duration_ticks).await {
-                            tracing::warn!(
-                                "[recorder] {} failed to process AV1 frame: {}",
-                                self.stream_name,
-                                e
-                            );
-                        }
-                        frame_written = true;
-                    } else {
-                        dropped_reordered = true;
+                    let duration_ticks = self.next_video_duration_ticks(packet, received_at);
+                    if let Err(e) = segmenter.push_av1(frame.freeze(), duration_ticks).await {
+                        tracing::warn!(
+                            "[recorder] {} failed to process AV1 frame: {}",
+                            self.stream_name,
+                            e
+                        );
                     }
+                    frame_written = true;
                 }
-                Ok(None) => self.parser_pending_cnt_video += 1,
+                Ok(None) => {
+                    self.video_partial_timestamp = Some(pkt_ts);
+                    self.parser_pending_cnt_video += 1;
+                }
                 Err(e) => {
+                    self.video_partial_timestamp = None;
                     self.parser_error_cnt_video += 1;
                     log_video_parser_error(
                         &self.stream_name,
@@ -810,33 +919,24 @@ impl MediaPacketProcessor {
                 }
             }
         } else if codec_mime.eq_ignore_ascii_case(MIME_TYPE_VP9) {
-            attempted_video_parser = true;
             match self.parser_vp9.push_packet(packet) {
                 Ok(Some(frame)) => {
-                    if let Some(duration_ticks) = timestamp_duration(
-                        &mut self.video_timestamps,
-                        &self.stream_name,
-                        "video",
-                        packet.header.ssrc,
-                        packet.header.sequence_number,
-                        pkt_ts,
-                        received_at,
-                    ) {
-                        if let Err(e) = segmenter.push_vp9(Bytes::from(frame), duration_ticks).await
-                        {
-                            tracing::warn!(
-                                "[recorder] {} failed to process VP9 frame: {}",
-                                self.stream_name,
-                                e
-                            );
-                        }
-                        frame_written = true;
-                    } else {
-                        dropped_reordered = true;
+                    let duration_ticks = self.next_video_duration_ticks(packet, received_at);
+                    if let Err(e) = segmenter.push_vp9(Bytes::from(frame), duration_ticks).await {
+                        tracing::warn!(
+                            "[recorder] {} failed to process VP9 frame: {}",
+                            self.stream_name,
+                            e
+                        );
                     }
+                    frame_written = true;
                 }
-                Ok(None) => self.parser_pending_cnt_video += 1,
+                Ok(None) => {
+                    self.video_partial_timestamp = Some(pkt_ts);
+                    self.parser_pending_cnt_video += 1;
+                }
                 Err(e) => {
+                    self.video_partial_timestamp = None;
                     self.parser_error_cnt_video += 1;
                     log_video_parser_error(
                         &self.stream_name,
@@ -848,18 +948,9 @@ impl MediaPacketProcessor {
                     );
                 }
             }
-        } else if !self.unsupported_video_codec_logged {
-            tracing::warn!(
-                "[recorder] {} unsupported video codec {}; skip video packets",
-                self.stream_name,
-                codec_mime
-            );
-            self.unsupported_video_codec_logged = true;
         }
 
         if !frame_written
-            && !dropped_reordered
-            && attempted_video_parser
             && packet.header.marker
             && self.parser_error_cnt_video == 0
             && should_log_video_parser_counter(self.parser_pending_cnt_video)
@@ -879,79 +970,125 @@ impl MediaPacketProcessor {
         frame_written
     }
 
+    fn next_video_duration_ticks(
+        &mut self,
+        packet: &rtc::rtp::packet::Packet,
+        received_at: Instant,
+    ) -> u32 {
+        self.video_partial_timestamp = None;
+        let force_discontinuity = std::mem::take(&mut self.video_epoch_reset_pending);
+        let contiguous = std::mem::replace(&mut self.video_frame_contiguous, true);
+        let step = self.video_clock.advance(
+            packet.header.ssrc,
+            packet.header.timestamp,
+            received_at,
+            force_discontinuity,
+            contiguous,
+        );
+        if step.discontinuity {
+            log_timestamp_discontinuity(
+                &self.stream_name,
+                "video",
+                &mut self.video_discontinuity_cnt,
+                packet.header.ssrc,
+                packet.header.sequence_number,
+                packet.header.timestamp,
+                step,
+            );
+        }
+        step.duration_ticks
+    }
+
     pub(super) async fn push_audio_packet(
         &mut self,
         segmenter: &mut Segmenter,
         packet: &rtc::rtp::packet::Packet,
         received_at: Instant,
-    ) -> bool {
-        let (payload, pkt_ts) = match self.parser_audio.push_packet(packet) {
-            Ok(v) => v,
-            Err(_) => return false,
-        };
-        let Some(duration_ticks) = timestamp_duration(
-            &mut self.audio_timestamps,
-            &self.stream_name,
-            "audio",
+    ) -> usize {
+        let emitted = self.audio_timestamps.push(
             packet.header.ssrc,
             packet.header.sequence_number,
-            pkt_ts,
+            packet.header.timestamp,
             received_at,
-        ) else {
-            return false;
-        };
-        if let Err(e) = segmenter
-            .push_opus(Bytes::from(payload), duration_ticks)
-            .await
-        {
-            tracing::warn!(
-                "[recorder] {} failed to process Opus frame (storage error?): {}",
+            packet,
+        );
+
+        let mut written = 0usize;
+        for sample in emitted {
+            let (payload, _) = match self.parser_audio.push_packet(&sample.payload) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            if sample.step.discontinuity {
+                log_timestamp_discontinuity(
+                    &self.stream_name,
+                    "audio",
+                    &mut self.audio_discontinuity_cnt,
+                    sample.ssrc,
+                    sample.sequence,
+                    sample.timestamp,
+                    sample.step,
+                );
+            }
+            if let Err(e) = segmenter
+                .push_opus(Bytes::from(payload), sample.step.duration_ticks)
+                .await
+            {
+                tracing::warn!(
+                    "[recorder] {} failed to process Opus frame (storage error?): {}",
+                    self.stream_name,
+                    e
+                );
+            }
+            written += 1;
+        }
+
+        if written == 0 {
+            tracing::debug!(
+                "[recorder] {} dropping or holding out-of-order audio RTP packet ssrc={} sequence={} timestamp={}",
                 self.stream_name,
-                e
+                packet.header.ssrc,
+                packet.header.sequence_number,
+                packet.header.timestamp
             );
         }
-        true
+
+        written
     }
 }
 
-fn timestamp_duration(
-    tracker: &mut RtpTimestampTracker,
+fn log_timestamp_discontinuity(
     stream_name: &str,
     media: &str,
+    discontinuity_count: &mut u64,
     ssrc: u32,
     sequence: u16,
     timestamp: u32,
-    received_at: Instant,
-) -> Option<u32> {
-    match tracker.advance_at(ssrc, sequence, timestamp, received_at) {
-        TimestampDecision::Emit {
-            duration_ticks,
-            discontinuity,
-        } => {
-            if discontinuity {
-                tracing::warn!(
-                    "[recorder] {} {} RTP timestamp discontinuity at ssrc={} sequence={} timestamp={}; using {} ticks",
-                    stream_name,
-                    media,
-                    ssrc,
-                    sequence,
-                    timestamp,
-                    duration_ticks
-                );
-            }
-            Some(duration_ticks)
-        }
-        TimestampDecision::DropReordered => {
-            tracing::debug!(
-                "[recorder] {} dropping reordered {} RTP packet ssrc={} sequence={} timestamp={}",
-                stream_name,
-                media,
-                ssrc,
-                sequence,
-                timestamp
-            );
-            None
-        }
+    step: TimestampStep,
+) {
+    *discontinuity_count += 1;
+    if should_log_video_parser_counter(*discontinuity_count) {
+        tracing::warn!(
+            "[recorder] {} {} RTP timestamp discontinuity #{}; ssrc={} sequence={} timestamp={} using {} ticks",
+            stream_name,
+            media,
+            *discontinuity_count,
+            ssrc,
+            sequence,
+            timestamp,
+            step.duration_ticks
+        );
+    } else {
+        tracing::debug!(
+            "[recorder] {} {} RTP timestamp discontinuity #{}; ssrc={} sequence={} timestamp={} using {} ticks",
+            stream_name,
+            media,
+            *discontinuity_count,
+            ssrc,
+            sequence,
+            timestamp,
+            step.duration_ticks
+        );
     }
 }
 

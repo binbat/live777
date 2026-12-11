@@ -188,20 +188,22 @@ mod timeline_regression {
         seq: &mut u16,
         ts: u32,
         at: Instant,
-    ) -> bool {
+    ) -> usize {
         let sps = make_rtp(ssrc, *seq, ts, false, SPS_NALU);
         *seq = seq.wrapping_add(1);
-        assert!(
-            !processor
+        assert_eq!(
+            processor
                 .push_video_packet(seg, MIME_TYPE_H264, &sps, at)
-                .await
+                .await,
+            0
         );
         let pps = make_rtp(ssrc, *seq, ts, false, PPS_NALU);
         *seq = seq.wrapping_add(1);
-        assert!(
-            !processor
+        assert_eq!(
+            processor
                 .push_video_packet(seg, MIME_TYPE_H264, &pps, at)
-                .await
+                .await,
+            0
         );
         let idr = make_rtp(ssrc, *seq, ts, true, IDR_NALU);
         *seq = seq.wrapping_add(1);
@@ -223,7 +225,9 @@ mod timeline_regression {
 
         let mut durations = Vec::new();
         for line in section.lines() {
-            if let Some(d_pos) = line.find("d=\"") {
+            if line.trim_start().starts_with("<S ")
+                && let Some(d_pos) = line.find("d=\"")
+            {
                 let after = &line[d_pos + 3..];
                 if let Some(quote) = after.find('"')
                     && let Ok(dur) = after[..quote].parse::<u64>()
@@ -266,7 +270,10 @@ mod timeline_regression {
                     .push_video_packet(&mut seg, MIME_TYPE_H264, &p, at)
                     .await
             };
-            assert!(written, "normal video frame {frame_idx} should be written");
+            assert_eq!(
+                written, 1,
+                "normal video frame {frame_idx} should be written"
+            );
 
             // Inject single and 2-packet late/reordered video frames around normal playback.
             if frame_idx == 180 {
@@ -284,15 +291,17 @@ mod timeline_regression {
                     true,
                     NON_IDR_NALU,
                 );
-                assert!(
-                    !processor
+                assert_eq!(
+                    processor
                         .push_video_packet(&mut seg, MIME_TYPE_H264, &late_a, at)
-                        .await
+                        .await,
+                    0
                 );
-                assert!(
-                    !processor
+                assert_eq!(
+                    processor
                         .push_video_packet(&mut seg, MIME_TYPE_H264, &late_b, at)
-                        .await
+                        .await,
+                    0
                 );
             }
 
@@ -306,7 +315,7 @@ mod timeline_regression {
             }
             let pkt = make_rtp(0x2002, a_seq, a_ts, false, OPUS_FRAME);
             a_seq = a_seq.wrapping_add(1);
-            assert!(processor.push_audio_packet(&mut seg, &pkt, at).await);
+            assert_eq!(processor.push_audio_packet(&mut seg, &pkt, at).await, 1);
 
             if pkt_idx == 300 {
                 let reordered = make_rtp(
@@ -316,7 +325,10 @@ mod timeline_regression {
                     false,
                     OPUS_FRAME,
                 );
-                assert!(!processor.push_audio_packet(&mut seg, &reordered, at).await);
+                assert_eq!(
+                    processor.push_audio_packet(&mut seg, &reordered, at).await,
+                    0
+                );
             }
 
             a_ts = a_ts.wrapping_add(960);
@@ -379,7 +391,7 @@ mod timeline_regression {
                     .push_video_packet(&mut seg, MIME_TYPE_H264, &p, at)
                     .await
             };
-            assert!(written);
+            assert_eq!(written, 1);
             v_ts = v_ts.wrapping_add(3_000);
         }
 
@@ -400,8 +412,8 @@ mod timeline_regression {
                     .push_video_packet(&mut seg, MIME_TYPE_H264, &p, at)
                     .await
             };
-            assert!(
-                written,
+            assert_eq!(
+                written, 1,
                 "reconnected SSRC frame {frame_idx} must not be dropped"
             );
             v_ts2 = v_ts2.wrapping_add(3_000);
@@ -414,7 +426,7 @@ mod timeline_regression {
             let at = base + Duration::from_millis(u64::from(pkt_idx) * 20);
             let pkt = make_rtp(0x2002, a_seq, a_ts, false, OPUS_FRAME);
             a_seq = a_seq.wrapping_add(1);
-            assert!(processor.push_audio_packet(&mut seg, &pkt, at).await);
+            assert_eq!(processor.push_audio_packet(&mut seg, &pkt, at).await, 1);
             a_ts = a_ts.wrapping_add(960);
         }
 
@@ -442,6 +454,324 @@ mod timeline_regression {
             (video_secs - audio_secs).abs() < 0.25,
             "A/V sync lost across reconnect pause: video={video_secs:.3}s audio={audio_secs:.3}s"
         );
+    }
+
+    #[tokio::test]
+    async fn reordered_packets_mid_keyframe_do_not_corrupt_or_drop_sps_pps_idr() {
+        const POISON_NALU: &[u8] = &[0x41, 0xDE, 0xAD, 0xBE, 0xEF];
+
+        let (_tmp, op, mut seg) = test_segmenter("mid-keyframe-reorder").await;
+        let mut processor = MediaPacketProcessor::new("test_stream".to_string(), 48_000);
+        seg.expect_video_track(MIME_TYPE_H264, Some(96), Some(0x1001), None);
+
+        let t0 = Instant::now();
+        // Pre-keyframe P-frame (segmenter cannot initialize v_init.m4s yet).
+        let pre = make_rtp(0x1001, 100, 90_000, true, NON_IDR_NALU);
+        assert_eq!(
+            processor
+                .push_video_packet(&mut seg, MIME_TYPE_H264, &pre, t0)
+                .await,
+            1
+        );
+        assert!(!op.exists("mid-keyframe-reorder/v_init.m4s").await.unwrap());
+
+        // Start assembling multi-packet keyframe: SPS (seq=101, marker=false).
+        let t1 = t0 + Duration::from_millis(33);
+        let sps = make_rtp(0x1001, 101, 93_000, false, SPS_NALU);
+        assert_eq!(
+            processor
+                .push_video_packet(&mut seg, MIME_TYPE_H264, &sps, t1)
+                .await,
+            0
+        );
+
+        // Inject BOTH a late non-marker packet and a late marker=true packet
+        // mid-keyframe. Neither may poison parser_h264's buffer or flush SPS!
+        let late_non_marker = make_rtp(0x1001, 98, 84_000, false, POISON_NALU);
+        let late_marker = make_rtp(0x1001, 99, 87_000, true, POISON_NALU);
+        assert_eq!(
+            processor
+                .push_video_packet(
+                    &mut seg,
+                    MIME_TYPE_H264,
+                    &late_non_marker,
+                    t1 + Duration::from_millis(1),
+                )
+                .await,
+            0
+        );
+        assert_eq!(
+            processor
+                .push_video_packet(
+                    &mut seg,
+                    MIME_TYPE_H264,
+                    &late_marker,
+                    t1 + Duration::from_millis(2),
+                )
+                .await,
+            0
+        );
+
+        // Finish the keyframe: PPS (seq=102, marker=false) + IDR (seq=103, marker=true).
+        let pps = make_rtp(0x1001, 102, 93_000, false, PPS_NALU);
+        let idr = make_rtp(0x1001, 103, 93_000, true, IDR_NALU);
+        assert_eq!(
+            processor
+                .push_video_packet(&mut seg, MIME_TYPE_H264, &pps, t1)
+                .await,
+            0
+        );
+        assert_eq!(
+            processor
+                .push_video_packet(&mut seg, MIME_TYPE_H264, &idr, t1)
+                .await,
+            1
+        );
+
+        seg.flush().await.unwrap();
+        assert_eq!(seg.media_outcome(), RecordingMediaOutcome::Complete);
+        assert!(op.exists("mid-keyframe-reorder/v_init.m4s").await.unwrap());
+
+        let seg_bytes = op
+            .read("mid-keyframe-reorder/v_seg_0001.m4s")
+            .await
+            .unwrap()
+            .to_vec();
+        assert!(
+            !seg_bytes
+                .windows(POISON_NALU.len())
+                .any(|w| w == POISON_NALU),
+            "reordered NALU bytes leaked into fMP4 segment"
+        );
+    }
+
+    fn make_stap_a_keyframe_payload() -> Vec<u8> {
+        let mut stap = vec![0x78]; // STAP-A indicator (NRI=3, Type=24)
+        for nalu in [SPS_NALU, PPS_NALU, IDR_NALU] {
+            stap.extend_from_slice(&(nalu.len() as u16).to_be_bytes());
+            stap.extend_from_slice(nalu);
+        }
+        stap
+    }
+
+    #[tokio::test]
+    async fn same_ssrc_restart_preserves_leading_keyframe_and_av_sync() {
+        let (_tmp, op, mut seg) = test_segmenter("same-ssrc-restart").await;
+        let mut processor = MediaPacketProcessor::new("test_stream".to_string(), 48_000);
+        seg.expect_video_track(MIME_TYPE_H264, Some(96), Some(0x1001), None);
+
+        let base = Instant::now();
+
+        // Phase 1: short 1-second burst of P-frames only (seq 40..70, no SPS/PPS
+        // yet so v_init.m4s is still uninitialized).
+        let mut v_seq: u16 = 40;
+        let mut v_ts: u32 = 120_000;
+        for frame_idx in 0..30u32 {
+            let at = base + Duration::from_nanos(u64::from(frame_idx) * 33_333_333);
+            let p = make_rtp(0x1001, v_seq, v_ts, true, NON_IDR_NALU);
+            v_seq = v_seq.wrapping_add(1);
+            assert_eq!(
+                processor
+                    .push_video_packet(&mut seg, MIME_TYPE_H264, &p, at)
+                    .await,
+                1
+            );
+            v_ts = v_ts.wrapping_add(3_000);
+        }
+        assert!(!op.exists("same-ssrc-restart/v_init.m4s").await.unwrap());
+
+        // Phase 2: 4-second pause, then same-SSRC restart at seq=1, ts=0 using a
+        // single-packet STAP-A keyframe (SPS+PPS+IDR in 1 RTP packet) followed
+        // by P-frames only. packets 1..=2 are held until packet 3 confirms the
+        // reset and flushes all 3 frames in order, preserving the leading STAP-A
+        // keyframe so v_init.m4s initializes cleanly.
+        let stap_payload = Bytes::from(make_stap_a_keyframe_payload());
+        let mut v_seq2: u16 = 1;
+        let mut v_ts2: u32 = 0;
+        let mut total_phase2_written = 0usize;
+        for frame_idx in 0..150u32 {
+            let at = base
+                + Duration::from_secs(5)
+                + Duration::from_nanos(u64::from(frame_idx) * 33_333_333);
+            let pkt = if frame_idx == 0 {
+                let mut pkt = Packet::default();
+                pkt.header.ssrc = 0x1001;
+                pkt.header.sequence_number = v_seq2;
+                pkt.header.timestamp = v_ts2;
+                pkt.header.marker = true;
+                pkt.payload = stap_payload.clone();
+                pkt
+            } else {
+                make_rtp(0x1001, v_seq2, v_ts2, true, NON_IDR_NALU)
+            };
+            v_seq2 = v_seq2.wrapping_add(1);
+            let written = processor
+                .push_video_packet(&mut seg, MIME_TYPE_H264, &pkt, at)
+                .await;
+            if frame_idx < 2 {
+                assert_eq!(written, 0, "packets 1..=2 held awaiting confirmation");
+            } else if frame_idx == 2 {
+                assert_eq!(written, 3, "packet 3 flushes STAP-A keyframe + 2 P-frames");
+            } else {
+                assert_eq!(written, 1);
+            }
+            total_phase2_written += written;
+            v_ts2 = v_ts2.wrapping_add(3_000);
+        }
+        assert_eq!(total_phase2_written, 150);
+        assert!(
+            op.exists("same-ssrc-restart/v_init.m4s").await.unwrap(),
+            "leading STAP-A keyframe on same-SSRC reset must initialize v_init.m4s"
+        );
+
+        // Phase 3: another 3-second pause on the now-initialized stream, then a
+        // second same-SSRC restart at seq=1, ts=0 with a 3-packet keyframe
+        // (SPS+PPS+IDR) for 5 seconds, verifying timeline duration across pause.
+        let mut v_seq3: u16 = 1;
+        let mut v_ts3: u32 = 0;
+        for frame_idx in 0..150u32 {
+            let at = base
+                + Duration::from_secs(13)
+                + Duration::from_nanos(u64::from(frame_idx) * 33_333_333);
+            let written = if frame_idx == 0 {
+                push_h264_keyframe(&mut processor, &mut seg, 0x1001, &mut v_seq3, v_ts3, at).await
+            } else {
+                let p = make_rtp(0x1001, v_seq3, v_ts3, true, NON_IDR_NALU);
+                v_seq3 = v_seq3.wrapping_add(1);
+                processor
+                    .push_video_packet(&mut seg, MIME_TYPE_H264, &p, at)
+                    .await
+            };
+            assert_eq!(written, 1);
+            v_ts3 = v_ts3.wrapping_add(3_000);
+        }
+
+        seg.flush().await.unwrap();
+        assert_eq!(seg.media_outcome(), RecordingMediaOutcome::Complete);
+
+        let mpd_bytes = op.read("same-ssrc-restart/manifest.mpd").await.unwrap();
+        let mpd = String::from_utf8(mpd_bytes.to_vec()).unwrap();
+        let video_durs = parse_segment_durations(&mpd, "video");
+        let video_secs = video_durs.iter().sum::<u64>() as f64 / 90_000.0;
+        // Phase 1 had no SPS/PPS so Segmenter initialized at t=5s with the 4s
+        // pause duration (~4.03s) + 5s Phase 2 + 3s pause + 5s Phase 3 ≈ 17s.
+        assert!(
+            (video_secs - 17.0).abs() < 0.25,
+            "expected ~17s initialized video timeline across two same-SSRC resets, got {video_secs:.3}s"
+        );
+    }
+
+    #[tokio::test]
+    async fn video_track_disconnect_and_resubscribe_preserves_av_sync_and_clears_partial_nalu() {
+        const STALE_PARTIAL_NALU: &[u8] = &[0x41, 0xBA, 0xAD, 0xF0, 0x0D];
+
+        let (_tmp, op, mut seg) = test_segmenter("track-resubscribe").await;
+        let mut processor = MediaPacketProcessor::new("test_stream".to_string(), 48_000);
+        seg.expect_video_track(MIME_TYPE_H264, Some(96), Some(0x1001), None);
+
+        let base = Instant::now();
+
+        // Phase 1: 12 seconds of video on SSRC 0x1001.
+        let mut v_seq: u16 = 5_000;
+        let mut v_ts: u32 = 300_000;
+        for frame_idx in 0..360u32 {
+            let at = base + Duration::from_nanos(u64::from(frame_idx) * 33_333_333);
+            let written = if frame_idx.is_multiple_of(60) {
+                push_h264_keyframe(&mut processor, &mut seg, 0x1001, &mut v_seq, v_ts, at).await
+            } else {
+                let p = make_rtp(0x1001, v_seq, v_ts, true, NON_IDR_NALU);
+                v_seq = v_seq.wrapping_add(1);
+                processor
+                    .push_video_packet(&mut seg, MIME_TYPE_H264, &p, at)
+                    .await
+            };
+            assert_eq!(written, 1);
+            v_ts = v_ts.wrapping_add(3_000);
+        }
+
+        // Leave an incomplete non-marker packet in the H.264 parser right before
+        // the video track receiver closes (`reset_video()`).
+        let dangling = make_rtp(0x1001, v_seq, v_ts, false, STALE_PARTIAL_NALU);
+        assert_eq!(
+            processor
+                .push_video_packet(
+                    &mut seg,
+                    MIME_TYPE_H264,
+                    &dangling,
+                    base + Duration::from_secs(12),
+                )
+                .await,
+            0
+        );
+        processor.reset_video();
+
+        // Phase 2: 5-second video outage while audio continues, then video
+        // re-subscribes at t=17s (even reusing SSRC 0x1001 and seq=1) for 12s.
+        let mut v_seq2: u16 = 1;
+        let mut v_ts2: u32 = 0;
+        for frame_idx in 0..360u32 {
+            let at = base
+                + Duration::from_secs(17)
+                + Duration::from_nanos(u64::from(frame_idx) * 33_333_333);
+            let written = if frame_idx.is_multiple_of(60) {
+                push_h264_keyframe(&mut processor, &mut seg, 0x1001, &mut v_seq2, v_ts2, at).await
+            } else {
+                let p = make_rtp(0x1001, v_seq2, v_ts2, true, NON_IDR_NALU);
+                v_seq2 = v_seq2.wrapping_add(1);
+                processor
+                    .push_video_packet(&mut seg, MIME_TYPE_H264, &p, at)
+                    .await
+            };
+            assert_eq!(written, 1);
+            v_ts2 = v_ts2.wrapping_add(3_000);
+        }
+
+        // Continuous audio for all 29 seconds.
+        let mut a_seq: u16 = 1;
+        let mut a_ts: u32 = 0;
+        for pkt_idx in 0..1450u32 {
+            let at = base + Duration::from_millis(u64::from(pkt_idx) * 20);
+            let pkt = make_rtp(0x2002, a_seq, a_ts, false, OPUS_FRAME);
+            a_seq = a_seq.wrapping_add(1);
+            assert_eq!(processor.push_audio_packet(&mut seg, &pkt, at).await, 1);
+            a_ts = a_ts.wrapping_add(960);
+        }
+
+        seg.flush().await.unwrap();
+        assert_eq!(seg.media_outcome(), RecordingMediaOutcome::Complete);
+
+        let mpd_bytes = op.read("track-resubscribe/manifest.mpd").await.unwrap();
+        let mpd = String::from_utf8(mpd_bytes.to_vec()).unwrap();
+        let video_durs = parse_segment_durations(&mpd, "video");
+        let audio_durs = parse_segment_durations(&mpd, "audio");
+        let video_secs = video_durs.iter().sum::<u64>() as f64 / 90_000.0;
+        let audio_secs = audio_durs.iter().sum::<u64>() as f64 / 48_000.0;
+
+        assert!(
+            (video_secs - 29.0).abs() < 0.25,
+            "expected ~29s video timeline across reset_video() pause, got {video_secs:.3}s"
+        );
+        assert!(
+            (audio_secs - 29.0).abs() < 0.25,
+            "expected ~29s audio timeline, got {audio_secs:.3}s"
+        );
+        assert!(
+            (video_secs - audio_secs).abs() < 0.25,
+            "A/V sync lost across reset_video() pause: video={video_secs:.3}s audio={audio_secs:.3}s"
+        );
+
+        // Verify dangling partial NALU bytes before reset_video() never leaked
+        // into any recorded video segment.
+        for idx in 1..=video_durs.len() {
+            let seg_path = format!("track-resubscribe/v_seg_{idx:04}.m4s");
+            let bytes = op.read(&seg_path).await.unwrap().to_vec();
+            assert!(
+                !bytes
+                    .windows(STALE_PARTIAL_NALU.len())
+                    .any(|w| w == STALE_PARTIAL_NALU),
+                "stale partial NALU from before reset_video() leaked into {seg_path}"
+            );
+        }
     }
 }
 
