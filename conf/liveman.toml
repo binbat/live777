@@ -155,6 +155,12 @@ enabled = false
 # url = "http://127.0.0.1:7777"
 # Update mechanism: "poll" (default) or "sse"
 # mode = "sse"
+# Whether this node may receive new meeting/placement traffic. Setting false
+# drains the node: existing explicitly pinned streams and sessions continue.
+# accepting = true
+# Optional aggregate PeerConnection admission limit advertised to external
+# schedulers such as WOOM. Liveman reports current usage in GET /api/nodes/.
+# max_peer_connections = 2000
 # Per-stream subscriber capacity for WHEP routing and cascade target
 # selection (absent = unlimited). This is a liveman-side scheduling policy;
 # liveion does not enforce it.
@@ -179,6 +185,8 @@ enabled = false
 # token = "live777"
 # url = "http://127.0.0.1:7778"
 # mode = "poll"
+# accepting = true
+# max_peer_connections = 2000
 
 # [[nodes]]
 # Globally unique id

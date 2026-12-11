@@ -194,6 +194,12 @@ synthetic WHIP publish → WHEP decode smoke, and include `livewrk
 - `liveman` sits in front of multiple `live777` nodes, proxies requests,
   manages cascade state, records via cluster policy, and stores recording
   indexes in a database.
+- External meeting schedulers use `GET /api/nodes/` for health, accepting/
+  drain, PeerConnection capacity and bitrate, then pin signaling with the
+  existing `?nodes=<alias>` filter or `/api/whip|whep/{alias}/{stream}`.
+  A pin is strict: Liveman returns a typed routing error instead of silently
+  selecting another node; existing pinned sessions remain usable while a
+  node is draining.
 - `livetwo` is the protocol-conversion engine used by `whipinto`/`whepfrom`
   and the `cascade` feature — see [livetwo/AGENTS.md](livetwo/AGENTS.md).
 - `net4mqtt` exposes a local SOCKS proxy and tunnels traffic over MQTT for

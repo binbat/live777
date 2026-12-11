@@ -1,0 +1,259 @@
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use axum::{
+    Router,
+    body::{Body, Bytes},
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{any, get},
+};
+use serde_json::Value;
+use tokio::{net::TcpListener, sync::oneshot};
+
+#[derive(Clone)]
+struct UpstreamState {
+    alias: &'static str,
+    expected_token: &'static str,
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+async fn streams() -> impl IntoResponse {
+    axum::Json(Vec::<api::response::Stream>::new())
+}
+
+async fn upstream(
+    State(state): State<UpstreamState>,
+    Path(path): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    assert_eq!(
+        headers.get(header::AUTHORIZATION).unwrap(),
+        &format!("Bearer {}", state.expected_token)
+    );
+    assert!(!body.is_empty());
+    state
+        .calls
+        .lock()
+        .unwrap()
+        .push(format!("{}:{path}", state.alias));
+    Response::builder()
+        .status(StatusCode::CREATED)
+        .header(header::LOCATION, "/session/test/s1")
+        .header("x-upstream-node", state.alias)
+        .body(Body::from("answer"))
+        .unwrap()
+}
+
+async fn boot_upstream(
+    alias: &'static str,
+    token: &'static str,
+) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new()
+        .route("/api/streams/", get(streams))
+        .route("/whip/{*path}", any(upstream))
+        .route("/session/{*path}", any(upstream))
+        .with_state(UpstreamState {
+            alias,
+            expected_token: token,
+            calls: calls.clone(),
+        });
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (addr, calls)
+}
+
+async fn boot_liveman(nodes: Vec<liveman::config::Node>) -> (SocketAddr, oneshot::Sender<()>) {
+    let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut cfg = liveman::config::Config::default();
+    cfg.http.listen = addr;
+    cfg.database.url = "sqlite::memory:".to_string();
+    cfg.nodes = nodes;
+    cfg.validate().unwrap();
+    let (tx, rx) = oneshot::channel();
+    tokio::spawn(liveman::serve(cfg, listener, async {
+        let _ = rx.await;
+    }));
+    (addr, tx)
+}
+
+fn node(alias: &str, addr: SocketAddr, token: &str) -> liveman::config::Node {
+    liveman::config::Node {
+        alias: alias.to_string(),
+        token: token.to_string(),
+        url: format!("http://{addr}"),
+        mode: liveman::config::UpdateMode::Poll,
+        ..Default::default()
+    }
+}
+
+async fn wait_for_nodes(client: &reqwest::Client, liveman: SocketAddr) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let value: Value = client
+                .get(format!("http://{liveman}/api/nodes/"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if value
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|node| node["alias"] == "a" || node["alias"] == "b")
+                .all(|node| node["status"] == "running")
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn pinned_whip_and_session_never_cross_nodes() {
+    let (a, calls_a) = boot_upstream("a", "token-a").await;
+    let (b, calls_b) = boot_upstream("b", "token-b").await;
+    let (liveman, _shutdown) =
+        boot_liveman(vec![node("a", a, "token-a"), node("b", b, "token-b")]).await;
+    let client = reqwest::Client::new();
+    wait_for_nodes(&client, liveman).await;
+
+    for _ in 0..50 {
+        let response = client
+            .post(format!("http://{liveman}/api/whip/a/test"))
+            .header(header::AUTHORIZATION, "Bearer browser-token")
+            .body("offer")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(response.headers()["x-upstream-node"], "a");
+    }
+    // WOOM preserves its public /whip route and pins Liveman through the
+    // existing nodes query parameter. Keep this compatibility seam as strict
+    // as the explicit control-plane route above.
+    for _ in 0..50 {
+        let response = client
+            .post(format!("http://{liveman}/whip/test?nodes=a"))
+            .header(header::AUTHORIZATION, "Bearer browser-token")
+            .body("offer")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(response.headers()["x-upstream-node"], "a");
+    }
+
+    let response = client
+        .patch(format!("http://{liveman}/session/test/s1"))
+        .body("candidate")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(response.headers()["x-upstream-node"], "a");
+    assert_eq!(calls_a.lock().unwrap().len(), 101);
+    assert!(calls_b.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn pinned_route_returns_typed_errors_without_fallback() {
+    let (healthy, calls) = boot_upstream("healthy", "token").await;
+    let offline = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9);
+    let (liveman, _shutdown) = boot_liveman(vec![
+        node("healthy", healthy, "token"),
+        node("offline", offline, "offline-token"),
+    ])
+    .await;
+    let client = reqwest::Client::new();
+
+    let unknown = client
+        .post(format!("http://{liveman}/api/whip/missing/test"))
+        .body("offer")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        unknown.json::<Value>().await.unwrap()["code"],
+        "unknown_node"
+    );
+
+    let unavailable = client
+        .post(format!("http://{liveman}/api/whip/offline/test"))
+        .body("offer")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        unavailable.json::<Value>().await.unwrap()["code"],
+        "node_unhealthy"
+    );
+    assert!(calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn drain_stops_new_placement_but_keeps_pinned_signaling_available() {
+    let (a, calls) = boot_upstream("a", "token-a").await;
+    let (liveman, _shutdown) = boot_liveman(vec![node("a", a, "token-a")]).await;
+    let client = reqwest::Client::new();
+    wait_for_nodes(&client, liveman).await;
+
+    let before: Value = client
+        .get(format!("http://{liveman}/api/nodes/"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(before[0]["accepting"], true);
+    assert_eq!(before[0]["draining"], false);
+    assert_eq!(before[0]["peerConnectionCount"], 0);
+    assert!(before[0].get("ingressBps").is_some());
+    assert!(before[0].get("egressBps").is_some());
+    assert!(before[0].get("lastSeenAt").is_some());
+
+    let drained = client
+        .put(format!("http://{liveman}/api/nodes/a/state"))
+        .json(&serde_json::json!({"accepting": false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(drained.status(), StatusCode::OK);
+    let state: Value = drained.json().await.unwrap();
+    assert_eq!(state["accepting"], false);
+    assert_eq!(state["draining"], true);
+
+    // Drain affects new meeting placement, not a meeting already pinned to
+    // the node. Liveman cannot infer that lifecycle itself, so the pinned
+    // signaling route remains available.
+    let response = client
+        .post(format!("http://{liveman}/api/whip/a/test"))
+        .body("offer")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(calls.lock().unwrap().len(), 1);
+}

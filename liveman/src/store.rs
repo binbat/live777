@@ -24,7 +24,7 @@ pub struct Server {
     pub sub_max: u16,
 }
 
-#[derive(Default, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Node {
     pub token: String,
     pub kind: NodeKind,
@@ -37,6 +37,9 @@ pub struct Node {
     /// by their `/api/streams/` poll result, SSE nodes by their stream
     /// connection, and net4mqtt nodes by discovery presence.
     pub online: bool,
+    pub accepting: bool,
+    pub max_peer_connections: Option<u32>,
+    pub last_seen_at: Option<i64>,
 
     streams: Vec<Stream>,
     /// Round-trip of the last successful node contact: the poll RTT for
@@ -53,6 +56,26 @@ pub struct Node {
     pub info_fetched_at: Option<Instant>,
 }
 
+impl Default for Node {
+    fn default() -> Self {
+        Self {
+            token: String::new(),
+            kind: NodeKind::default(),
+            url: String::new(),
+            mode: UpdateMode::default(),
+            sub_max: None,
+            online: false,
+            accepting: true,
+            max_peer_connections: None,
+            last_seen_at: None,
+            streams: Vec::new(),
+            duration: None,
+            info: None,
+            info_fetched_at: None,
+        }
+    }
+}
+
 impl Node {
     pub fn new(token: String, kind: NodeKind, url: String, mode: UpdateMode) -> Self {
         Self {
@@ -62,6 +85,48 @@ impl Node {
             mode,
             ..Default::default()
         }
+    }
+
+    pub fn peer_connection_count(&self) -> u32 {
+        self.streams
+            .iter()
+            .flat_map(|stream| {
+                stream
+                    .publish
+                    .sessions
+                    .iter()
+                    .chain(&stream.subscribe.sessions)
+            })
+            .filter(|session| session.state != api::response::RTCPeerConnectionState::Closed)
+            .count() as u32
+    }
+
+    pub fn active_stream_count(&self) -> u32 {
+        self.streams
+            .iter()
+            .filter(|stream| {
+                stream
+                    .publish
+                    .sessions
+                    .iter()
+                    .chain(&stream.subscribe.sessions)
+                    .any(|session| session.state != api::response::RTCPeerConnectionState::Closed)
+            })
+            .count() as u32
+    }
+
+    pub fn ingress_bps(&self) -> u64 {
+        self.streams
+            .iter()
+            .map(|stream| stream.stats.publish.bitrate)
+            .sum()
+    }
+
+    pub fn egress_bps(&self) -> u64 {
+        self.streams
+            .iter()
+            .map(|stream| stream.stats.subscribe.bitrate)
+            .sum()
     }
 }
 
@@ -611,6 +676,14 @@ impl Storage {
             if online && let Some(rtt) = rtt {
                 node.duration = Some(rtt);
             }
+            if online {
+                node.last_seen_at = Some(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as i64,
+                );
+            }
             if !online {
                 // Force a re-fetch on the next contact: a node that
                 // restarted may come back running a different build. The
@@ -622,6 +695,18 @@ impl Storage {
         if need_info {
             self.info_notify.notify_one();
         }
+    }
+
+    pub fn node_set_accepting(&self, alias: &str, accepting: bool) -> Result<Node> {
+        let mut nodes = self.list.write().map_err(|e| anyhow!("{:?}", e))?;
+        let node = nodes
+            .get_mut(alias)
+            .ok_or_else(|| anyhow!("node not found"))?;
+        node.accepting = accepting;
+        let result = node.clone();
+        drop(nodes);
+        self.notify_change();
+        Ok(result)
     }
 
     /// Cache a node's `GET /api/info` response for the dashboard. The

@@ -2,7 +2,7 @@ use axum::{
     Router,
     extract::{Path, Request, State},
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
 };
 // https://docs.rs/axum/latest/axum/extract/struct.Query.html
 // For handling multiple values for the same query parameter, in a ?foo=1&foo=2&foo=3 fashion, use axum_extra::extract::Query instead.
@@ -50,6 +50,7 @@ pub fn route() -> Router<AppState> {
             post(api_whep),
         )
         .route("/api/nodes/", get(node::index))
+        .route("/api/nodes/{alias}/state", put(node::update_state))
         .route("/api/streams/", get(stream::index))
         .route("/api/streams/{stream}", get(stream::show))
         .route("/api/streams/{stream}", post(stream::create))
@@ -61,40 +62,52 @@ pub fn route() -> Router<AppState> {
 }
 
 async fn api_whip(
-    State(state): State<AppState>,
+    State(mut state): State<AppState>,
     Path((alias, stream)): Path<(String, String)>,
     mut req: Request,
 ) -> Result<Response> {
     let uri = format!("/whip/{stream}");
     *req.uri_mut() = Uri::try_from(uri).unwrap();
 
-    match state.storage.get_map_server().get(&alias).cloned() {
-        Some(server) => {
-            let res = request_proxy(state.clone(), req, &server).await?;
-            let location = session_location_of(&res, "WHIP");
-            record_session_location(&state, location, &stream, &server.alias, "WHIP").await;
-            Ok(res)
-        }
-        None => Err(AppError::NoAvailableNode),
-    }
+    let server = pinned_server(&mut state, &alias).await?;
+    let res = request_proxy(state.clone(), req, &server).await?;
+    let location = session_location_of(&res, "WHIP");
+    record_session_location(&state, location, &stream, &server.alias, "WHIP").await;
+    Ok(res)
 }
 
 async fn api_whep(
-    State(state): State<AppState>,
+    State(mut state): State<AppState>,
     Path((alias, stream)): Path<(String, String)>,
     mut req: Request,
 ) -> Result<Response> {
     let uri = format!("/whep/{stream}");
     *req.uri_mut() = Uri::try_from(uri).unwrap();
 
-    match state.storage.get_map_server().get(&alias).cloned() {
-        Some(server) => {
-            let res = request_proxy(state.clone(), req, &server).await?;
-            let location = session_location_of(&res, "WHEP");
-            record_session_location(&state, location, &stream, &server.alias, "WHEP").await;
-            Ok(res)
+    let server = pinned_server(&mut state, &alias).await?;
+    let res = request_proxy(state.clone(), req, &server).await?;
+    let location = session_location_of(&res, "WHEP");
+    record_session_location(&state, location, &stream, &server.alias, "WHEP").await;
+    Ok(res)
+}
+
+async fn pinned_server(state: &mut AppState, alias: &str) -> Result<Server> {
+    state.storage.nodes().await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+    loop {
+        let nodes = state.storage.get_map_nodes();
+        let node = nodes.get(alias).ok_or(AppError::UnknownNode)?;
+        if node.online {
+            return Ok((alias.to_string(), node.clone()).into());
         }
-        None => Err(AppError::NoAvailableNode),
+        if tokio::time::Instant::now() >= deadline {
+            return Err(AppError::NodeUnhealthy);
+        }
+        // SSE-mode nodes start offline and flip online as soon as their
+        // initial stream subscription is established. Preserve strict
+        // health routing while avoiding a startup race for the first pinned
+        // publisher after liveman itself has begun accepting requests.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 }
 

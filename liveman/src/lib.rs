@@ -105,6 +105,8 @@ where
     for v in cfg.nodes.clone() {
         let mut node = Node::new(v.token.clone(), NodeKind::Static, v.url.clone(), v.mode);
         node.sub_max = v.sub_max.or_else(|| cfg.node_sub_max(&v.alias));
+        node.accepting = v.accepting;
+        node.max_peer_connections = v.max_peer_connections;
         nodes.write().unwrap().insert(v.alias.clone(), node);
 
         if v.mode == UpdateMode::Sse {

@@ -93,7 +93,7 @@ pub enum UpdateMode {
     Sse,
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Node {
     #[serde(default)]
     pub alias: String,
@@ -109,6 +109,28 @@ pub struct Node {
     /// it and no longer carries `each_stream_max_sub` for liveman's sake.
     #[serde(default)]
     pub sub_max: Option<u16>,
+    #[serde(default = "true_value")]
+    pub accepting: bool,
+    #[serde(default)]
+    pub max_peer_connections: Option<u32>,
+}
+
+impl Default for Node {
+    fn default() -> Self {
+        Self {
+            alias: String::new(),
+            token: String::new(),
+            url: String::new(),
+            mode: UpdateMode::default(),
+            sub_max: None,
+            accepting: true,
+            max_peer_connections: None,
+        }
+    }
+}
+
+fn true_value() -> bool {
+    true
 }
 
 /// Policy rule applied to nodes whose alias matches `pattern` (glob) and
@@ -567,6 +589,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(node.sub_max, Some(1));
+    }
+
+    #[test]
+    fn node_accepts_new_meetings_by_default_and_parses_capacity() {
+        let node: Node = toml::from_str(
+            r#"
+            alias = "node-0"
+            url = "http://127.0.0.1:7777"
+            max_peer_connections = 200
+        "#,
+        )
+        .unwrap();
+        assert!(node.accepting);
+        assert_eq!(node.max_peer_connections, Some(200));
     }
 
     #[test]
