@@ -236,10 +236,16 @@ impl ClusterState {
             .limit(batch_size)
             .all(&transaction)
             .await?;
+        let mut routes_deleted = 0;
         for route in &routes {
-            cluster_session_route::Entity::delete_by_id(&route.session_path)
+            // Re-check the cutoff in DELETE. A signaling request may refresh
+            // this route after the candidate SELECT but before this statement.
+            routes_deleted += cluster_session_route::Entity::delete_many()
+                .filter(cluster_session_route::Column::SessionPath.eq(route.session_path.clone()))
+                .filter(cluster_session_route::Column::UpdatedAt.lte(route_cutoff_ms))
                 .exec(&transaction)
-                .await?;
+                .await?
+                .rows_affected;
         }
 
         let leases = cluster_node_lease::Entity::find()
@@ -248,13 +254,17 @@ impl ClusterState {
             .limit(batch_size)
             .all(&transaction)
             .await?;
+        let mut leases_deleted = 0;
         for lease in &leases {
-            cluster_node_lease::Entity::delete_by_id((
-                lease.alias.clone(),
-                lease.instance_id.clone(),
-            ))
-            .exec(&transaction)
-            .await?;
+            // Heartbeats race with cleanup by design; never remove a lease
+            // that became fresh after the candidate SELECT.
+            leases_deleted += cluster_node_lease::Entity::delete_many()
+                .filter(cluster_node_lease::Column::Alias.eq(lease.alias.clone()))
+                .filter(cluster_node_lease::Column::InstanceId.eq(lease.instance_id.clone()))
+                .filter(cluster_node_lease::Column::LastSeenAt.lte(lease_cutoff_ms))
+                .exec(&transaction)
+                .await?
+                .rows_affected;
         }
 
         transaction.commit().await?;
@@ -263,13 +273,13 @@ impl ClusterState {
             .store(now_millis(), Ordering::Relaxed);
         self.telemetry
             .last_routes_deleted
-            .store(routes.len() as u64, Ordering::Relaxed);
+            .store(routes_deleted, Ordering::Relaxed);
         self.telemetry
             .last_leases_deleted
-            .store(leases.len() as u64, Ordering::Relaxed);
+            .store(leases_deleted, Ordering::Relaxed);
         Ok(CleanupStats {
-            routes_deleted: routes.len() as u64,
-            leases_deleted: leases.len() as u64,
+            routes_deleted,
+            leases_deleted,
             skipped: false,
         })
     }
