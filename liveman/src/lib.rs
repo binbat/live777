@@ -284,6 +284,18 @@ where
     let usage = usage::Meter::open(&cfg.usage, database_service.get_connection().clone())
         .await
         .expect("failed to open the usage journal");
+    match cluster.cascade_intents().await {
+        Ok(intents) => {
+            for intent in intents {
+                store.cascade_intent_insert(crate::store::CascadeIntent::new(
+                    intent.stream,
+                    intent.source_node,
+                    intent.destination_node,
+                ));
+            }
+        }
+        Err(error) => error!(?error, "failed to restore shared cascade intents"),
+    }
     let app_state = AppState {
         #[cfg(feature = "usage")]
         usage,

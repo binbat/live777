@@ -218,12 +218,12 @@ pub struct Storage {
     /// erase the record and reopen the oversubscribe window).
     pending_subs: PendingSubs,
     update_lock: Arc<tokio::sync::Mutex<()>>,
-    /// Desired cascade hops, keyed by stream. The supervisor
+    /// Desired cascade hops, keyed by (stream, destination). The supervisor
     /// (`route::cascade::cascade_supervisor`) converges the actual hop to
     /// each intent and the reaper (`tick::cascade_check`) tears intents
     /// down; inserts notify `cascade_notify` so the first establishment
     /// attempt is immediate instead of waiting for a tick.
-    cascade_intents: Arc<RwLock<HashMap<String, CascadeIntent>>>,
+    cascade_intents: Arc<RwLock<HashMap<(String, String), CascadeIntent>>>,
     cascade_notify: Arc<tokio::sync::Notify>,
     /// Wakes `tick::node_info_check` when a node comes online without a
     /// fresh build-info fetch, so the dashboard shows its version
@@ -597,10 +597,8 @@ impl Storage {
     /// Insert or replace the cascade intent for a stream and wake the
     /// supervisor, so the first establishment attempt is immediate.
     pub fn cascade_intent_insert(&self, intent: CascadeIntent) {
-        self.cascade_intents
-            .write()
-            .unwrap()
-            .insert(intent.stream.clone(), intent);
+        let key = (intent.stream.clone(), intent.dst.clone());
+        self.cascade_intents.write().unwrap().insert(key, intent);
         self.cascade_notify.notify_one();
     }
 
@@ -609,22 +607,25 @@ impl Storage {
     /// after the supervisor snapshotted it (idle teardown, node gone), the
     /// write-back is dropped instead of resurrecting the intent.
     pub fn cascade_intent_update(&self, intent: CascadeIntent) {
-        if let Some(slot) = self
-            .cascade_intents
-            .write()
-            .unwrap()
-            .get_mut(&intent.stream)
-        {
+        let key = (intent.stream.clone(), intent.dst.clone());
+        if let Some(slot) = self.cascade_intents.write().unwrap().get_mut(&key) {
             *slot = intent;
         }
     }
 
-    pub fn cascade_intent_get(&self, stream: &str) -> Option<CascadeIntent> {
-        self.cascade_intents.read().unwrap().get(stream).cloned()
+    pub fn cascade_intent_get(&self, stream: &str, dst: &str) -> Option<CascadeIntent> {
+        self.cascade_intents
+            .read()
+            .unwrap()
+            .get(&(stream.to_string(), dst.to_string()))
+            .cloned()
     }
 
-    pub fn cascade_intent_remove(&self, stream: &str) -> Option<CascadeIntent> {
-        self.cascade_intents.write().unwrap().remove(stream)
+    pub fn cascade_intent_remove(&self, stream: &str, dst: &str) -> Option<CascadeIntent> {
+        self.cascade_intents
+            .write()
+            .unwrap()
+            .remove(&(stream.to_string(), dst.to_string()))
     }
 
     /// Mark demand on an existing intent: a viewer just arrived for its
@@ -633,9 +634,9 @@ impl Storage {
     /// destination stream is also gone (e.g. the destination restarted with
     /// `auto_create_whep = false`, so the viewer's WHEP keeps 404ing) would
     /// wait out the idle reaper before anyone rebuilt it.
-    pub fn cascade_intent_demand(&self, stream: &str) {
+    pub fn cascade_intent_demand(&self, stream: &str, dst: &str) {
         let mut intents = self.cascade_intents.write().unwrap();
-        if let Some(intent) = intents.get_mut(stream) {
+        if let Some(intent) = intents.get_mut(&(stream.to_string(), dst.to_string())) {
             intent.idle_since = None;
             intent.was_healthy = false;
             intent.next_attempt = Instant::now();
@@ -649,6 +650,16 @@ impl Storage {
             .read()
             .unwrap()
             .values()
+            .cloned()
+            .collect()
+    }
+
+    pub fn cascade_intents_for_stream(&self, stream: &str) -> Vec<CascadeIntent> {
+        self.cascade_intents
+            .read()
+            .unwrap()
+            .values()
+            .filter(|intent| intent.stream == stream)
             .cloned()
             .collect()
     }
@@ -849,5 +860,27 @@ mod tests {
         );
         let server: Server = ("cloud".to_string(), unlimited).into();
         assert_eq!(server.sub_max, u16::MAX);
+    }
+
+    #[test]
+    fn cascade_intents_are_isolated_by_stream_and_destination() {
+        let storage = Storage::new(reqwest::Client::new());
+        storage.cascade_intent_insert(CascadeIntent::new(
+            "camera".into(),
+            "anchor".into(),
+            "viewer-a".into(),
+        ));
+        storage.cascade_intent_insert(CascadeIntent::new(
+            "camera".into(),
+            "anchor".into(),
+            "viewer-b".into(),
+        ));
+
+        assert_eq!(storage.cascade_intents_for_stream("camera").len(), 2);
+        assert!(storage.cascade_intent_get("camera", "viewer-a").is_some());
+        assert!(storage.cascade_intent_get("camera", "viewer-b").is_some());
+        storage.cascade_intent_remove("camera", "viewer-a");
+        assert!(storage.cascade_intent_get("camera", "viewer-a").is_none());
+        assert!(storage.cascade_intent_get("camera", "viewer-b").is_some());
     }
 }

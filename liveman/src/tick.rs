@@ -29,6 +29,7 @@ pub async fn cascade_check(state: AppState) {
 }
 
 async fn do_cascade_check(mut state: AppState) -> Result<()> {
+    sync_shared_cascade_intents(&state).await?;
     let servers = state.storage.nodes().await;
 
     let mut map_url_server = HashMap::new();
@@ -102,7 +103,11 @@ async fn do_cascade_check(mut state: AppState) -> Result<()> {
                 if form != CascadeUrlForm::Pinned {
                     continue;
                 }
-                if state.storage.cascade_intent_get(&stream).is_some() {
+                if state
+                    .storage
+                    .cascade_intent_get(&stream, &dst.alias)
+                    .is_some()
+                {
                     continue;
                 }
                 if has_active_viewers(&nodes, &dst.alias, &stream) {
@@ -110,6 +115,10 @@ async fn do_cascade_check(mut state: AppState) -> Result<()> {
                         "adopt untracked push cascade: stream {}, {} -> {}",
                         stream, alias, dst.alias
                     );
+                    state
+                        .cluster
+                        .put_cascade_intent(&stream, alias, &dst.alias)
+                        .await?;
                     let mut intent = CascadeIntent::new(stream, alias.clone(), dst.alias.clone());
                     // The hop is already established and its cleanup ran
                     // before the restart; do not kick subscribers again.
@@ -151,7 +160,7 @@ async fn do_cascade_check(mut state: AppState) -> Result<()> {
                 else {
                     continue;
                 };
-                if state.storage.cascade_intent_get(&stream).is_some() {
+                if state.storage.cascade_intent_get(&stream, alias).is_some() {
                     continue;
                 }
                 if has_active_viewers(&nodes, alias, &stream) {
@@ -159,6 +168,10 @@ async fn do_cascade_check(mut state: AppState) -> Result<()> {
                         "adopt untracked pull cascade: stream {}, {} -> {}",
                         stream, src.alias, alias
                     );
+                    state
+                        .cluster
+                        .put_cascade_intent(&stream, &src.alias, alias)
+                        .await?;
                     let mut intent = CascadeIntent::new(stream, src.alias, alias.clone());
                     intent.subs_closed = true;
                     intent.was_healthy = true;
@@ -189,6 +202,35 @@ async fn do_cascade_check(mut state: AppState) -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+async fn sync_shared_cascade_intents(state: &AppState) -> Result<()> {
+    let shared = state.cluster.cascade_intents().await?;
+    let desired: std::collections::HashSet<(String, String)> = shared
+        .iter()
+        .map(|intent| (intent.stream.clone(), intent.destination_node.clone()))
+        .collect();
+    for intent in shared {
+        if state
+            .storage
+            .cascade_intent_get(&intent.stream, &intent.destination_node)
+            .is_none()
+        {
+            state.storage.cascade_intent_insert(CascadeIntent::new(
+                intent.stream,
+                intent.source_node,
+                intent.destination_node,
+            ));
+        }
+    }
+    for intent in state.storage.cascade_intents() {
+        if !desired.contains(&(intent.stream.clone(), intent.dst.clone())) {
+            state
+                .storage
+                .cascade_intent_remove(&intent.stream, &intent.dst);
+        }
+    }
     Ok(())
 }
 
@@ -277,7 +319,17 @@ async fn teardown_intent(state: &mut AppState, intent: &CascadeIntent, force_str
             delete_stream_if_idle(state, &dst, &intent.stream, &hop_id).await;
         }
     }
-    state.storage.cascade_intent_remove(&intent.stream);
+    if let Err(error) = state
+        .cluster
+        .remove_cascade_intent(&intent.stream, &intent.dst)
+        .await
+    {
+        error!(?error, "failed to remove shared cascade intent");
+        return;
+    }
+    state
+        .storage
+        .cascade_intent_remove(&intent.stream, &intent.dst);
 }
 
 /// Delete a cascade destination stream when nothing is left on it. The

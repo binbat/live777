@@ -88,12 +88,13 @@ mod cascade_cluster {
     /// Build the liveman config for the three-node edge+cloud topology. The
     /// listener is bound separately so a test can restart liveman (new port,
     /// independent shutdown) against the same nodes.
-    fn liveman_config(
+    fn liveman_config_with_cloud_limit(
         mode: CascadeMode,
         liveman: SocketAddr,
         edge0: SocketAddr,
         edge1: SocketAddr,
         cloud: SocketAddr,
+        cloud_sub_max: Option<u16>,
     ) -> liveman::config::Config {
         let mut cfg = liveman::config::Config::default();
         cfg.http.listen = liveman;
@@ -117,6 +118,7 @@ mod cascade_cluster {
                 alias: "cloud".to_string(),
                 url: format!("http://{cloud}"),
                 mode: liveman::config::UpdateMode::Sse,
+                sub_max: cloud_sub_max,
                 ..Default::default()
             },
         ];
@@ -136,13 +138,23 @@ mod cascade_cluster {
         edge1: SocketAddr,
         cloud: SocketAddr,
     ) -> (SocketAddr, oneshot::Sender<()>) {
+        boot_liveman_with_cloud_limit(mode, edge0, edge1, cloud, None).await
+    }
+
+    async fn boot_liveman_with_cloud_limit(
+        mode: CascadeMode,
+        edge0: SocketAddr,
+        edge1: SocketAddr,
+        cloud: SocketAddr,
+        cloud_sub_max: Option<u16>,
+    ) -> (SocketAddr, oneshot::Sender<()>) {
         let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
             .await
             .unwrap();
         let addr = listener.local_addr().unwrap();
         // Bound first: `http.public` (the pinned cascade endpoint nodes push
         // to) is derived from the real address by validate().
-        let cfg = liveman_config(mode, addr, edge0, edge1, cloud);
+        let cfg = liveman_config_with_cloud_limit(mode, addr, edge0, edge1, cloud, cloud_sub_max);
         let (tx, rx) = oneshot::channel::<()>();
         tokio::spawn(liveman::serve(cfg, listener, async {
             let _ = rx.await;
@@ -154,6 +166,13 @@ mod cascade_cluster {
     /// cloud node behind a single liveman. Nodes update liveman over SSE so
     /// routing decisions see fresh state.
     async fn boot_cluster(mode: CascadeMode) -> Cluster {
+        boot_cluster_with_cloud_limit(mode, None).await
+    }
+
+    async fn boot_cluster_with_cloud_limit(
+        mode: CascadeMode,
+        cloud_sub_max: Option<u16>,
+    ) -> Cluster {
         let edge0 = boot_liveion(|_| {}).await;
         let edge1 = boot_liveion(|_| {}).await;
         let cloud = boot_liveion(|cfg| {
@@ -163,7 +182,8 @@ mod cascade_cluster {
         })
         .await;
 
-        let (liveman, shutdown) = boot_liveman(mode, edge0, edge1, cloud).await;
+        let (liveman, shutdown) =
+            boot_liveman_with_cloud_limit(mode, edge0, edge1, cloud, cloud_sub_max).await;
         Cluster {
             liveman,
             edge0,
@@ -960,7 +980,56 @@ mod cascade_cluster {
         let _ = v1.close().await;
     }
 
-    /// Cascade intents are keyed by stream: two streams on two edges
+    /// A single stream may fan out to more than one destination. Every node
+    /// is capped at one viewer so the third viewer must create a second hop
+    /// instead of being returned to the already-full first destination.
+    #[tokio::test]
+    async fn one_stream_cascades_to_two_destinations() {
+        init_test_environment();
+        let cluster = boot_cluster_with_cloud_limit(CascadeMode::Pull, Some(1)).await;
+        let stream = "large-meeting";
+        let publisher = whip_publish(&cluster, "edge0", stream).await;
+        wait_liveman_sees(&cluster, stream).await;
+
+        let (viewer1, _) = whep_viewer(&cluster, stream, "viewer1").await;
+        let (viewer2, _) = whep_viewer(&cluster, stream, "viewer2").await;
+        let (viewer3, _) = whep_viewer(&cluster, stream, "viewer3").await;
+
+        for (address, destination) in [(cluster.edge1, "edge1"), (cluster.cloud, "cloud")] {
+            wait_until(
+                "destination has a connected cascade publisher and viewer",
+                Duration::from_secs(20),
+                || async {
+                    let streams = streams_of(address).await;
+                    find_stream(&streams, stream).is_some_and(|info| {
+                        info.publish.sessions.iter().any(|session| {
+                            session.state == api::response::RTCPeerConnectionState::Connected
+                        }) && active_subs(info).len() == 1
+                    })
+                },
+            )
+            .await;
+            assert!(
+                find_stream(&streams_of(address).await, stream).is_some(),
+                "{destination} must host the cascaded stream"
+            );
+        }
+        wait_until(
+            "anchor preserves both outbound cascade hops",
+            Duration::from_secs(20),
+            || async {
+                find_stream(&streams_of(cluster.edge0).await, stream)
+                    .is_some_and(|info| active_subs(info).len() == 2)
+            },
+        )
+        .await;
+
+        for peer in [publisher, viewer1, viewer2, viewer3] {
+            let _ = peer.close().await;
+        }
+    }
+
+    /// Cascade intents are keyed by stream and destination: two streams on two edges
     /// overflow independently, each cascades to the cloud, and neither
     /// edge ever carries the other's stream.
     #[tokio::test]

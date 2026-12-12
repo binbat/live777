@@ -3,6 +3,7 @@ pub use sea_orm_migration::prelude::*;
 mod m20250810_000001_create_recordings_index_table;
 mod m20261212_000002_create_cluster_state_tables;
 mod m20261212_000003_cluster_state_lifecycle;
+mod m20261212_000004_create_cascade_intents;
 
 pub struct Migrator;
 
@@ -13,6 +14,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20250810_000001_create_recordings_index_table::Migration),
             Box::new(m20261212_000002_create_cluster_state_tables::Migration),
             Box::new(m20261212_000003_cluster_state_lifecycle::Migration),
+            Box::new(m20261212_000004_create_cascade_intents::Migration),
         ]
     }
 }

@@ -25,13 +25,20 @@ pub async fn cascade_new_node(
     nodes: Vec<Server>,
     stream: String,
 ) -> Result<Server> {
-    // A stream cascades to at most one destination; an existing intent pins
-    // the choice so rapid successive viewers never spawn duplicate hops.
-    if let Some(intent) = state.storage.cascade_intent_get(&stream) {
+    let hosting: HashSet<&str> = nodes.iter().map(|node| node.alias.as_str()).collect();
+    // Reuse only a destination whose hop is still being established. If its
+    // stream is already in `nodes`, that destination participated in the
+    // failed capacity check and a new destination is required.
+    if let Some(intent) = state
+        .storage
+        .cascade_intents_for_stream(&stream)
+        .into_iter()
+        .find(|intent| !hosting.contains(intent.dst.as_str()))
+    {
         // A viewer just arrived: that's demand — reopen the supervisor's
         // no-viewers gates so the hop is (re)established immediately instead
         // of waiting out the idle reaper.
-        state.storage.cascade_intent_demand(&stream);
+        state.storage.cascade_intent_demand(&stream, &intent.dst);
         return state
             .storage
             .get_map_server()
@@ -52,6 +59,10 @@ pub async fn cascade_new_node(
         "cascade intent: stream {}, from: {:?}, to: {:?}",
         stream, server_src, server_dst
     );
+    state
+        .cluster
+        .put_cascade_intent(&stream, &server_src.alias, &server_dst.alias)
+        .await?;
     state.storage.cascade_intent_insert(CascadeIntent::new(
         stream,
         server_src.alias,
@@ -121,7 +132,17 @@ pub async fn cascade_supervisor(state: AppState) {
                 // teardown, node gone) stays removed.
                 IntentOutcome::Keep => state.storage.cascade_intent_update(intent),
                 IntentOutcome::Dropped => {
-                    state.storage.cascade_intent_remove(&intent.stream);
+                    if let Err(error) = state
+                        .cluster
+                        .remove_cascade_intent(&intent.stream, &intent.dst)
+                        .await
+                    {
+                        error!(?error, "failed to remove dropped shared cascade intent");
+                        continue;
+                    }
+                    state
+                        .storage
+                        .cascade_intent_remove(&intent.stream, &intent.dst);
                 }
             }
         }
@@ -178,24 +199,34 @@ async fn supervise_intent(state: &AppState, intent: &mut CascadeIntent) -> Inten
                     // `subs_closed` unset so a later healthy pass retries —
                     // running it blind would delete the hop's own source
                     // session along with the real subscribers.
-                    if let Some(hop) =
-                        hop_session_on_source(state.client.clone(), dst.clone(), &intent.stream)
-                            .await
-                    {
-                        cascade_close_other_sub(
-                            state.clone(),
-                            src,
-                            intent.stream.clone(),
-                            Some(hop),
-                        )
-                        .await;
+                    let mut hops = HashSet::new();
+                    for sibling in state.storage.cascade_intents_for_stream(&intent.stream) {
+                        let Some(sibling_dst) = map_server.get(&sibling.dst).cloned() else {
+                            continue;
+                        };
+                        if let Some(hop) =
+                            hop_session_on_source(state.client.clone(), sibling_dst, &intent.stream)
+                                .await
+                        {
+                            hops.insert(hop);
+                        }
+                    }
+                    if !hops.is_empty() {
+                        cascade_close_other_sub(state.clone(), src, intent.stream.clone(), hops)
+                            .await;
                         intent.subs_closed = true;
                     }
                 }
                 // Push mode needs nothing: the source marks its own outgoing
                 // push session.
                 CascadeMode::Push => {
-                    cascade_close_other_sub(state.clone(), src, intent.stream.clone(), None).await;
+                    cascade_close_other_sub(
+                        state.clone(),
+                        src,
+                        intent.stream.clone(),
+                        HashSet::new(),
+                    )
+                    .await;
                     intent.subs_closed = true;
                 }
             }
@@ -298,7 +329,7 @@ async fn cascade_close_other_sub(
     mut state: AppState,
     server: Server,
     stream: String,
-    known_hop_session: Option<String>,
+    known_hop_sessions: HashSet<String>,
 ) {
     match state.storage.info_get(server.clone().alias).await {
         Ok(streams) => {
@@ -308,7 +339,7 @@ async fn cascade_close_other_sub(
                         // A hop is either self-marked by the node (push mode)
                         // or identified by liveman (pull mode, see above).
                         let is_hop = sub_info.cascade.is_some()
-                            || known_hop_session.as_deref() == Some(sub_info.id.as_str());
+                            || known_hop_sessions.contains(sub_info.id.as_str());
                         if is_hop {
                             info!("Skip. Is cascade hop: {:?}", sub_info.id);
                         } else {

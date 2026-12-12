@@ -13,7 +13,16 @@ use sea_orm::{
 };
 use serde::Serialize;
 
-use crate::entity::{cluster_node_lease, cluster_node_policy, cluster_session_route};
+use crate::entity::{
+    cluster_cascade_intent, cluster_node_lease, cluster_node_policy, cluster_session_route,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CascadeIntentRecord {
+    pub stream: String,
+    pub source_node: String,
+    pub destination_node: String,
+}
 
 #[derive(Clone)]
 pub struct ClusterState {
@@ -158,6 +167,57 @@ impl ClusterState {
             .exec(&self.db)
             .await?;
         Ok(())
+    }
+
+    pub async fn put_cascade_intent(
+        &self,
+        stream: &str,
+        source_node: &str,
+        destination_node: &str,
+    ) -> Result<()> {
+        cluster_cascade_intent::Entity::insert(cluster_cascade_intent::ActiveModel {
+            stream: Set(stream.to_string()),
+            destination_node: Set(destination_node.to_string()),
+            source_node: Set(source_node.to_string()),
+            updated_at: Set(now_millis()),
+        })
+        .on_conflict(
+            OnConflict::columns([
+                cluster_cascade_intent::Column::Stream,
+                cluster_cascade_intent::Column::DestinationNode,
+            ])
+            .update_columns([
+                cluster_cascade_intent::Column::SourceNode,
+                cluster_cascade_intent::Column::UpdatedAt,
+            ])
+            .to_owned(),
+        )
+        .exec_without_returning(&self.db)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn remove_cascade_intent(&self, stream: &str, destination_node: &str) -> Result<()> {
+        cluster_cascade_intent::Entity::delete_by_id((
+            stream.to_string(),
+            destination_node.to_string(),
+        ))
+        .exec(&self.db)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn cascade_intents(&self) -> Result<Vec<CascadeIntentRecord>> {
+        Ok(cluster_cascade_intent::Entity::find()
+            .all(&self.db)
+            .await?
+            .into_iter()
+            .map(|intent| CascadeIntentRecord {
+                stream: intent.stream,
+                source_node: intent.source_node,
+                destination_node: intent.destination_node,
+            })
+            .collect())
     }
 
     pub async fn heartbeat(&self, nodes: &[(String, bool)]) -> Result<()> {
@@ -355,12 +415,47 @@ mod tests {
         for sql in [
             "CREATE TABLE liveman_session_routes (session_path TEXT PRIMARY KEY NOT NULL, node_alias TEXT NOT NULL, stream TEXT NOT NULL, updated_at BIGINT NOT NULL)",
             "CREATE TABLE liveman_node_leases (alias TEXT NOT NULL, instance_id TEXT NOT NULL, online BOOLEAN NOT NULL, last_seen_at BIGINT NOT NULL, PRIMARY KEY (alias, instance_id))",
+            "CREATE TABLE liveman_cascade_intents (stream TEXT NOT NULL, destination_node TEXT NOT NULL, source_node TEXT NOT NULL, updated_at BIGINT NOT NULL, PRIMARY KEY (stream, destination_node))",
         ] {
             db.execute(Statement::from_string(DbBackend::Sqlite, sql.to_string()))
                 .await
                 .unwrap();
         }
         ClusterState::new(db)
+    }
+
+    #[tokio::test]
+    async fn cascade_intents_persist_per_destination() {
+        let state = state().await;
+        let replica = ClusterState::new(state.db.clone());
+        state
+            .put_cascade_intent("camera", "anchor", "viewer-a")
+            .await
+            .unwrap();
+        state
+            .put_cascade_intent("camera", "anchor", "viewer-b")
+            .await
+            .unwrap();
+        let intents = replica.cascade_intents().await.unwrap();
+        assert_eq!(intents.len(), 2);
+        assert!(
+            intents
+                .iter()
+                .any(|intent| intent.destination_node == "viewer-a")
+        );
+        assert!(
+            intents
+                .iter()
+                .any(|intent| intent.destination_node == "viewer-b")
+        );
+
+        replica
+            .remove_cascade_intent("camera", "viewer-a")
+            .await
+            .unwrap();
+        let remaining = state.cascade_intents().await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].destination_node, "viewer-b");
     }
 
     #[tokio::test]
