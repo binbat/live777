@@ -153,6 +153,7 @@ rtc = { workspace = true }
 test-case = "3"
 anyhow = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time"] }
+tokio-stream = "0.1.15"
 
 # Wayland client for the wayland-source end-to-end test (tests/wayland_source.rs).
 [target.'cfg(target_os = "linux")'.dev-dependencies]

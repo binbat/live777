@@ -1,4 +1,5 @@
 use std::{
+    convert::Infallible,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex},
     time::Duration,
@@ -14,6 +15,7 @@ use axum::{
 };
 use serde_json::Value;
 use tokio::{net::TcpListener, sync::oneshot};
+use tokio_stream::wrappers::ReceiverStream;
 
 #[derive(Clone)]
 struct UpstreamState {
@@ -74,6 +76,38 @@ async fn boot_upstream(
     (addr, calls)
 }
 
+async fn sse_keepalive() -> Response {
+    let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Bytes, Infallible>>(4);
+    tokio::spawn(async move {
+        loop {
+            if sender
+                .send(Ok(Bytes::from_static(b": keepalive\n\n")))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    });
+    Response::builder()
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .body(Body::from_stream(ReceiverStream::new(receiver)))
+        .unwrap()
+}
+
+async fn boot_sse_upstream() -> SocketAddr {
+    let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new().route(api::path::streams_sse(), get(sse_keepalive));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    addr
+}
+
 async fn boot_liveman(nodes: Vec<liveman::config::Node>) -> (SocketAddr, oneshot::Sender<()>) {
     let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
         .await
@@ -126,6 +160,36 @@ async fn wait_for_nodes(client: &reqwest::Client, liveman: SocketAddr) {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn sse_keepalive_refreshes_node_last_seen() {
+    let upstream = boot_sse_upstream().await;
+    let mut configured = node("a", upstream, "token-a");
+    configured.mode = liveman::config::UpdateMode::Sse;
+    let (liveman, _shutdown) = boot_liveman(vec![configured]).await;
+    let client = reqwest::Client::new();
+    wait_for_nodes(&client, liveman).await;
+    let first: Value = client
+        .get(format!("http://{liveman}/api/nodes/"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let first_seen = first[0]["lastSeenAt"].as_i64().unwrap();
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let second: Value = client
+        .get(format!("http://{liveman}/api/nodes/"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(second[0]["lastSeenAt"].as_i64().unwrap() > first_seen);
 }
 
 #[tokio::test]
