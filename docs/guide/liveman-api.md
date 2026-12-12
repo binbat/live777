@@ -144,9 +144,10 @@ Request:
 ```
 
 The response is the updated node view. Unknown aliases return `404` with
-`{"code":"unknown_node",...}`. This state is process-local in phase one;
-also set `accepting = false` in configuration before restarting Liveman if the
-drain must survive a restart.
+`{"code":"unknown_node",...}`. With a PostgreSQL database configured, the
+policy is shared by every Liveman replica and survives restarts. Without a
+database, it remains process-local; also set `accepting = false` in
+configuration when a drain must survive a restart in that mode.
 
 ## Explicit node pinning
 
