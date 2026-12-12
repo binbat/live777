@@ -1,10 +1,17 @@
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicI64, AtomicU64, Ordering},
+    },
+};
 
 use anyhow::Result;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, QueryFilter,
-    QueryOrder, QuerySelect, Set, Statement, TransactionTrait, sea_query::OnConflict,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, PaginatorTrait,
+    QueryFilter, QueryOrder, QuerySelect, Set, Statement, TransactionTrait, sea_query::OnConflict,
 };
+use serde::Serialize;
 
 use crate::entity::{cluster_node_lease, cluster_node_policy, cluster_session_route};
 
@@ -12,6 +19,17 @@ use crate::entity::{cluster_node_lease, cluster_node_policy, cluster_session_rou
 pub struct ClusterState {
     db: DatabaseConnection,
     instance_id: String,
+    telemetry: Arc<CleanupTelemetry>,
+}
+
+#[derive(Debug, Default)]
+struct CleanupTelemetry {
+    last_started_at_ms: AtomicI64,
+    last_success_at_ms: AtomicI64,
+    last_routes_deleted: AtomicU64,
+    last_leases_deleted: AtomicU64,
+    skipped_total: AtomicU64,
+    failures_total: AtomicU64,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +39,23 @@ pub struct CleanupStats {
     pub skipped: bool,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterStateSnapshot {
+    pub session_route_count: u64,
+    pub node_lease_count: u64,
+    pub oldest_session_route_updated_at_ms: Option<i64>,
+    pub oldest_session_route_age_ms: Option<i64>,
+    pub oldest_node_lease_seen_at_ms: Option<i64>,
+    pub oldest_node_lease_age_ms: Option<i64>,
+    pub last_cleanup_started_at_ms: Option<i64>,
+    pub last_success_at_ms: Option<i64>,
+    pub last_routes_deleted: u64,
+    pub last_leases_deleted: u64,
+    pub cleanup_skipped_total: u64,
+    pub cleanup_failures_total: u64,
+}
+
 const CLEANUP_ADVISORY_LOCK: i64 = 7_778_891;
 
 impl ClusterState {
@@ -28,6 +63,7 @@ impl ClusterState {
         Self {
             db,
             instance_id: uuid::Uuid::new_v4().to_string(),
+            telemetry: Arc::new(CleanupTelemetry::default()),
         }
     }
 
@@ -170,6 +206,9 @@ impl ClusterState {
         lease_cutoff_ms: i64,
         batch_size: u64,
     ) -> Result<CleanupStats> {
+        self.telemetry
+            .last_started_at_ms
+            .store(now_millis(), Ordering::Relaxed);
         let transaction = self.db.begin().await?;
         if transaction.get_database_backend() == DbBackend::Postgres {
             let acquired = transaction
@@ -182,6 +221,7 @@ impl ClusterState {
                 .and_then(|row| row.try_get::<bool>("", "acquired").ok())
                 .unwrap_or(false);
             if !acquired {
+                self.telemetry.skipped_total.fetch_add(1, Ordering::Relaxed);
                 transaction.rollback().await?;
                 return Ok(CleanupStats {
                     skipped: true,
@@ -218,12 +258,74 @@ impl ClusterState {
         }
 
         transaction.commit().await?;
+        self.telemetry
+            .last_success_at_ms
+            .store(now_millis(), Ordering::Relaxed);
+        self.telemetry
+            .last_routes_deleted
+            .store(routes.len() as u64, Ordering::Relaxed);
+        self.telemetry
+            .last_leases_deleted
+            .store(leases.len() as u64, Ordering::Relaxed);
         Ok(CleanupStats {
             routes_deleted: routes.len() as u64,
             leases_deleted: leases.len() as u64,
             skipped: false,
         })
     }
+
+    pub fn record_cleanup_failure(&self) {
+        self.telemetry
+            .failures_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub async fn snapshot(&self) -> Result<ClusterStateSnapshot> {
+        let session_route_count = cluster_session_route::Entity::find()
+            .count(&self.db)
+            .await?;
+        let node_lease_count = cluster_node_lease::Entity::find().count(&self.db).await?;
+        let backend = self.db.get_database_backend();
+        let oldest_session_route_updated_at_ms = self
+            .db
+            .query_one(Statement::from_string(
+                backend,
+                "SELECT MIN(updated_at) AS oldest FROM liveman_session_routes".to_string(),
+            ))
+            .await?
+            .and_then(|row| row.try_get::<Option<i64>>("", "oldest").ok().flatten());
+        let oldest_node_lease_seen_at_ms = self
+            .db
+            .query_one(Statement::from_string(
+                backend,
+                "SELECT MIN(last_seen_at) AS oldest FROM liveman_node_leases".to_string(),
+            ))
+            .await?
+            .and_then(|row| row.try_get::<Option<i64>>("", "oldest").ok().flatten());
+        let now = now_millis();
+        Ok(ClusterStateSnapshot {
+            session_route_count,
+            node_lease_count,
+            oldest_session_route_updated_at_ms,
+            oldest_session_route_age_ms: oldest_session_route_updated_at_ms
+                .map(|timestamp| now.saturating_sub(timestamp).max(0)),
+            oldest_node_lease_seen_at_ms,
+            oldest_node_lease_age_ms: oldest_node_lease_seen_at_ms
+                .map(|timestamp| now.saturating_sub(timestamp).max(0)),
+            last_cleanup_started_at_ms: nonzero(
+                self.telemetry.last_started_at_ms.load(Ordering::Relaxed),
+            ),
+            last_success_at_ms: nonzero(self.telemetry.last_success_at_ms.load(Ordering::Relaxed)),
+            last_routes_deleted: self.telemetry.last_routes_deleted.load(Ordering::Relaxed),
+            last_leases_deleted: self.telemetry.last_leases_deleted.load(Ordering::Relaxed),
+            cleanup_skipped_total: self.telemetry.skipped_total.load(Ordering::Relaxed),
+            cleanup_failures_total: self.telemetry.failures_total.load(Ordering::Relaxed),
+        })
+    }
+}
+
+fn nonzero(value: i64) -> Option<i64> {
+    (value != 0).then_some(value)
 }
 
 fn now_millis() -> i64 {
@@ -308,5 +410,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stats.routes_deleted, 0);
+    }
+
+    #[tokio::test]
+    async fn snapshot_exposes_only_aggregate_lifecycle_health() {
+        let state = state().await;
+        state
+            .put_session("/session/private-meeting/secret", "node-a", "private")
+            .await
+            .unwrap();
+        state
+            .heartbeat(&[("node-a".to_string(), true)])
+            .await
+            .unwrap();
+        state
+            .cleanup_expired_before(now_millis() - 60_000, now_millis() - 60_000, 10)
+            .await
+            .unwrap();
+
+        let snapshot = state.snapshot().await.unwrap();
+        assert_eq!(snapshot.session_route_count, 1);
+        assert_eq!(snapshot.node_lease_count, 1);
+        assert_eq!(snapshot.last_routes_deleted, 0);
+        assert_eq!(snapshot.last_leases_deleted, 0);
+        assert!(snapshot.last_success_at_ms.is_some());
+        let json = serde_json::to_string(&snapshot).unwrap();
+        assert!(!json.contains("private-meeting"));
+        assert!(!json.contains("secret"));
     }
 }

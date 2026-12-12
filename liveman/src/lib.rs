@@ -365,6 +365,7 @@ where
                                 );
                             }
                             Err(error) => {
+                                cluster.record_cleanup_failure();
                                 error!(?error, "cluster state cleanup failed");
                             }
                         }

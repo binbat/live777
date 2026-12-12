@@ -176,6 +176,16 @@ async fn postgres_replicas_share_session_routes() {
     wait_for_nodes(&client, replica_a).await;
     wait_for_nodes(&client, replica_b).await;
 
+    let cluster_state = client
+        .get(format!("http://{replica_a}/api/cluster-state"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cluster_state.status(), StatusCode::OK);
+    let cluster_state = cluster_state.json::<Value>().await.unwrap();
+    assert_eq!(cluster_state["sessionRouteCount"], 0);
+    assert!(cluster_state.get("cleanupFailuresTotal").is_some());
+
     let created = client
         .post(format!("http://{replica_a}/api/whip/a/test"))
         .body("offer")

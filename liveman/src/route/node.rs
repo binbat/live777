@@ -85,6 +85,12 @@ pub async fn index(State(mut state): State<AppState>) -> Result<Json<Vec<Node>>>
     Ok(Json(nodes))
 }
 
+pub async fn cluster_state(
+    State(state): State<AppState>,
+) -> Result<Json<crate::service::cluster_state::ClusterStateSnapshot>> {
+    Ok(Json(state.cluster.snapshot().await?))
+}
+
 pub async fn update_state(
     State(state): State<AppState>,
     Path(alias): Path<String>,
