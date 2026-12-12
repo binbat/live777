@@ -53,6 +53,7 @@ pub struct CleanupStats {
 pub struct ClusterStateSnapshot {
     pub session_route_count: u64,
     pub node_lease_count: u64,
+    pub cascade_intent_count: u64,
     pub oldest_session_route_updated_at_ms: Option<i64>,
     pub oldest_session_route_age_ms: Option<i64>,
     pub oldest_node_lease_seen_at_ms: Option<i64>,
@@ -355,6 +356,9 @@ impl ClusterState {
             .count(&self.db)
             .await?;
         let node_lease_count = cluster_node_lease::Entity::find().count(&self.db).await?;
+        let cascade_intent_count = cluster_cascade_intent::Entity::find()
+            .count(&self.db)
+            .await?;
         let backend = self.db.get_database_backend();
         let oldest_session_route_updated_at_ms = self
             .db
@@ -376,6 +380,7 @@ impl ClusterState {
         Ok(ClusterStateSnapshot {
             session_route_count,
             node_lease_count,
+            cascade_intent_count,
             oldest_session_route_updated_at_ms,
             oldest_session_route_age_ms: oldest_session_route_updated_at_ms
                 .map(|timestamp| now.saturating_sub(timestamp).max(0)),
@@ -438,6 +443,7 @@ mod tests {
             .unwrap();
         let intents = replica.cascade_intents().await.unwrap();
         assert_eq!(intents.len(), 2);
+        assert_eq!(replica.snapshot().await.unwrap().cascade_intent_count, 2);
         assert!(
             intents
                 .iter()
