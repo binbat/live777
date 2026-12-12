@@ -193,7 +193,9 @@ synthetic WHIP publish → WHEP decode smoke, and include `livewrk
   endpoints, admin/session APIs, Prometheus metrics, optional embedded WebUI.
 - `liveman` sits in front of multiple `live777` nodes, proxies requests,
   manages cascade state, records via cluster policy, and stores recording
-  indexes in a database.
+  indexes in a database. With a shared PostgreSQL `database.url`, replicas
+  also share drain policy, WHIP/WHEP session routes and per-replica node
+  leases; SQLite remains a single-process development profile.
 - External meeting schedulers use `GET /api/nodes/` for health, accepting/
   drain, PeerConnection capacity and bitrate, then pin signaling with the
   existing `?nodes=<alias>` filter or `/api/whip|whep/{alias}/{stream}`.
@@ -343,7 +345,8 @@ Notes:
 - Recording storage supports local filesystem and S3/S3-compatible backends via
   OpenDAL; credentials belong in config files or environment, never in source.
 - `liveman` database URL can be set via `DATABASE_URL`; default is SQLite
-  (`sqlite://./liveman.db?mode=rwc`).
+  (`sqlite://./liveman.db?mode=rwc`). Use PostgreSQL for multiple replicas;
+  startup migrations are serialized with a transaction advisory lock.
 
 ## Deployment & Packaging
 

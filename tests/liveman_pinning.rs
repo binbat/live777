@@ -109,13 +109,20 @@ async fn boot_sse_upstream() -> SocketAddr {
 }
 
 async fn boot_liveman(nodes: Vec<liveman::config::Node>) -> (SocketAddr, oneshot::Sender<()>) {
+    boot_liveman_with_database(nodes, "sqlite::memory:").await
+}
+
+async fn boot_liveman_with_database(
+    nodes: Vec<liveman::config::Node>,
+    database_url: &str,
+) -> (SocketAddr, oneshot::Sender<()>) {
     let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
         .await
         .unwrap();
     let addr = listener.local_addr().unwrap();
     let mut cfg = liveman::config::Config::default();
     cfg.http.listen = addr;
-    cfg.database.url = "sqlite::memory:".to_string();
+    cfg.database.url = database_url.to_string();
     cfg.nodes = nodes;
     cfg.validate().unwrap();
     let (tx, rx) = oneshot::channel();
@@ -123,6 +130,93 @@ async fn boot_liveman(nodes: Vec<liveman::config::Node>) -> (SocketAddr, oneshot
         let _ = rx.await;
     }));
     (addr, tx)
+}
+
+#[tokio::test]
+async fn postgres_replicas_share_session_routes() {
+    let Ok(database_url) = std::env::var("LIVEMAN_TEST_DATABASE_URL") else {
+        return;
+    };
+    let (upstream, calls) = boot_upstream("a", "token-a").await;
+    let configured = vec![node("a", upstream, "token-a")];
+    let (replica_a, _shutdown_a) =
+        boot_liveman_with_database(configured.clone(), &database_url).await;
+    let (replica_b, _shutdown_b) = boot_liveman_with_database(configured, &database_url).await;
+    let client = reqwest::Client::new();
+    wait_for_nodes(&client, replica_a).await;
+    wait_for_nodes(&client, replica_b).await;
+
+    let created = client
+        .post(format!("http://{replica_a}/api/whip/a/test"))
+        .body("offer")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let patched = client
+        .patch(format!("http://{replica_b}/session/test/s1"))
+        .body("candidate")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patched.status(), StatusCode::CREATED);
+    assert_eq!(patched.headers()["x-upstream-node"], "a");
+    assert_eq!(calls.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn postgres_replicas_share_drain_policy_across_restart() {
+    let Ok(database_url) = std::env::var("LIVEMAN_TEST_DATABASE_URL") else {
+        return;
+    };
+    let (upstream, calls) = boot_upstream("a", "token-a").await;
+    let configured = vec![node("a", upstream, "token-a")];
+    let (replica_a, _shutdown_a) =
+        boot_liveman_with_database(configured.clone(), &database_url).await;
+    let (replica_b, _shutdown_b) =
+        boot_liveman_with_database(configured.clone(), &database_url).await;
+    let client = reqwest::Client::new();
+    wait_for_nodes(&client, replica_a).await;
+    wait_for_nodes(&client, replica_b).await;
+
+    let drained = client
+        .put(format!("http://{replica_a}/api/nodes/a/state"))
+        .json(&serde_json::json!({"accepting": false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(drained.status(), StatusCode::OK);
+    let observed = client
+        .get(format!("http://{replica_b}/api/nodes/"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(observed[0]["accepting"], false);
+    assert_eq!(observed[0]["draining"], true);
+
+    let (replica_c, _shutdown_c) = boot_liveman_with_database(configured, &database_url).await;
+    wait_for_nodes(&client, replica_c).await;
+    let restarted = client
+        .get(format!("http://{replica_c}/api/nodes/"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(restarted[0]["accepting"], false);
+
+    let pinned = client
+        .post(format!("http://{replica_b}/api/whip/a/existing-meeting"))
+        .body("offer")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pinned.status(), StatusCode::CREATED);
+    assert_eq!(calls.lock().unwrap().len(), 1);
 }
 
 fn node(alias: &str, addr: SocketAddr, token: &str) -> liveman::config::Node {

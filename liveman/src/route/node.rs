@@ -69,6 +69,11 @@ fn view(alias: String, node: store::Node) -> Node {
 }
 
 pub async fn index(State(mut state): State<AppState>) -> Result<Json<Vec<Node>>> {
+    if let Ok(policies) = state.cluster.node_policies().await {
+        for (alias, accepting) in policies {
+            let _ = state.storage.node_set_accepting(&alias, accepting);
+        }
+    }
     state.storage.nodes().await;
     let mut nodes = state
         .storage
@@ -85,6 +90,10 @@ pub async fn update_state(
     Path(alias): Path<String>,
     Json(update): Json<StateUpdate>,
 ) -> Result<Json<Node>> {
+    state
+        .cluster
+        .set_node_accepting(&alias, update.accepting)
+        .await?;
     let node = state
         .storage
         .node_set_accepting(&alias, update.accepting)

@@ -72,7 +72,7 @@ async fn api_whip(
     let server = pinned_server(&mut state, &alias).await?;
     let res = request_proxy(state.clone(), req, &server).await?;
     let location = session_location_of(&res, "WHIP");
-    record_session_location(&state, location, &stream, &server.alias, "WHIP").await;
+    record_session_location(&state, location, &stream, &server.alias, "WHIP").await?;
     Ok(res)
 }
 
@@ -87,7 +87,7 @@ async fn api_whep(
     let server = pinned_server(&mut state, &alias).await?;
     let res = request_proxy(state.clone(), req, &server).await?;
     let location = session_location_of(&res, "WHEP");
-    record_session_location(&state, location, &stream, &server.alias, "WHEP").await;
+    record_session_location(&state, location, &stream, &server.alias, "WHEP").await?;
     Ok(res)
 }
 
@@ -122,10 +122,10 @@ async fn record_session_location(
     stream: &str,
     alias: &str,
     op: &str,
-) {
+) -> Result<()> {
     let Some(location) = location else {
         error!("{op} Error: Location not found");
-        return;
+        return Ok(());
     };
     state
         .storage
@@ -137,6 +137,7 @@ async fn record_session_location(
         .session_put(location.clone(), alias.to_string())
         .await
         .unwrap();
+    state.cluster.put_session(&location, alias, stream).await?;
     // Overlay the session on capacity accounting until the next snapshot
     // makes it authoritative (publishers don't consume subscriber capacity).
     if op == "WHEP" {
@@ -144,6 +145,7 @@ async fn record_session_location(
             .storage
             .pending_sub_add(location, alias.to_string(), stream.to_string());
     }
+    Ok(())
 }
 
 /// Pull the fields `record_session_location` needs out of a proxied
@@ -231,7 +233,8 @@ async fn whip(
             match resp {
                 Ok(mut res) => {
                     let location = session_location_of(&res, "WHIP");
-                    record_session_location(&state, location, &stream, &server.alias, "WHIP").await;
+                    record_session_location(&state, location, &stream, &server.alias, "WHIP")
+                        .await?;
                     extra_ice(res.headers_mut(), state.config.extra_ice).await?;
                     Ok(res)
                 }
@@ -279,7 +282,8 @@ async fn whep(
             match resp {
                 Ok(mut res) => {
                     let location = session_location_of(&res, "WHEP");
-                    record_session_location(&state, location, &stream, &server.alias, "WHEP").await;
+                    record_session_location(&state, location, &stream, &server.alias, "WHEP")
+                        .await?;
                     extra_ice(res.headers_mut(), state.config.extra_ice).await?;
                     Ok(res)
                 }
@@ -297,17 +301,25 @@ async fn session(
 ) -> Result<Response> {
     let session_path = api::path::session(&stream, &session);
     let is_delete = req.method() == http::Method::DELETE;
-    match state.storage.session_get(session_path.clone()).await {
-        Ok(server) => {
+    let server = match state.storage.session_get(session_path.clone()).await {
+        Ok(server) => Some(server),
+        Err(_) => match state.cluster.session_node(&session_path).await? {
+            Some(alias) => Some(state.storage.server_by_alias(&alias)?),
+            None => None,
+        },
+    };
+    match server {
+        Some(server) => {
             let res = request_proxy(state.clone(), req, &server).await?;
             // A deleted session leaves the routing table immediately; the
             // node snapshot (SSE or poll) only converges later.
             if is_delete && res.status().is_success() {
                 state.storage.session_remove(&session_path).await?;
+                state.cluster.remove_session(&session_path).await?;
             }
             Ok(res)
         }
-        Err(_) => Err(AppError::ResourceNotFound),
+        None => Err(AppError::ResourceNotFound),
     }
 }
 

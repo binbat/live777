@@ -10,7 +10,7 @@ use tracing::{error, info, info_span};
 
 use crate::admin::{authorize, token};
 use crate::config::{Config, UpdateMode};
-use crate::service::database::DatabaseService;
+use crate::service::{cluster_state::ClusterState, database::DatabaseService};
 use crate::store::{Node, NodeKind, Storage};
 
 #[cfg(feature = "webui")]
@@ -100,12 +100,16 @@ where
     };
 
     let store = Storage::new(client_mem.build().unwrap());
+    let cluster = ClusterState::new(database_service.get_connection().clone());
     let cancel = CancellationToken::new();
     let nodes = store.get_map_nodes_mut();
     for v in cfg.nodes.clone() {
         let mut node = Node::new(v.token.clone(), NodeKind::Static, v.url.clone(), v.mode);
         node.sub_max = v.sub_max.or_else(|| cfg.node_sub_max(&v.alias));
-        node.accepting = v.accepting;
+        node.accepting = cluster
+            .ensure_node(&v.alias, v.accepting)
+            .await
+            .unwrap_or(v.accepting);
         node.max_peer_connections = v.max_peer_connections;
         nodes.write().unwrap().insert(v.alias.clone(), node);
 
@@ -287,12 +291,37 @@ where
         client: client_req.build().unwrap(),
         storage: store,
         database: database_service,
+        cluster: cluster.clone(),
         record_sync_cursor: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         cancel: cancel.clone(),
         whep_locks: Arc::new(std::sync::RwLock::new(HashMap::new())),
         #[cfg(feature = "recorder")]
         file_storage,
     };
+
+    {
+        let cluster = cluster.clone();
+        let storage = app_state.storage.clone();
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = interval.tick() => {
+                        let nodes = storage
+                            .get_map_nodes()
+                            .into_iter()
+                            .map(|(alias, node)| (alias, node.online))
+                            .collect::<Vec<_>>();
+                        if let Err(error) = cluster.heartbeat(&nodes).await {
+                            error!(?error, "cluster heartbeat failed");
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     #[cfg(feature = "usage")]
     usage::spawn(app_state.clone());
@@ -390,6 +419,7 @@ struct AppState {
     client: reqwest::Client,
     storage: Storage,
     database: DatabaseService,
+    cluster: ClusterState,
     record_sync_cursor: Arc<tokio::sync::RwLock<HashMap<String, i64>>>,
     /// Shutdown signal shared with long-lived per-request tasks (the
     /// dashboard SSE loop), so graceful shutdown is not held open by a

@@ -330,6 +330,17 @@ impl Storage {
             .collect()
     }
 
+    pub fn server_by_alias(&self, alias: &str) -> Result<Server> {
+        let node = self
+            .list
+            .read()
+            .map_err(|error| anyhow!("{error:?}"))?
+            .get(alias)
+            .cloned()
+            .ok_or_else(|| anyhow!("node not found"))?;
+        Ok((alias.to_string(), node).into())
+    }
+
     /// Drop offline nodes from a routing candidate list (`Node::online` is
     /// maintained by poll/SSE/net4mqtt contact health). Candidates built
     /// from snapshots keep stale entries after a node departs; picking one
