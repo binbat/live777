@@ -52,6 +52,10 @@ pub fn route() -> Router<AppState> {
         .route("/api/nodes/", get(node::index))
         .route("/api/cluster-state", get(node::cluster_state))
         .route("/api/nodes/{alias}/state", put(node::update_state))
+        .route(
+            "/api/cascades/{stream}/{destination}",
+            put(cascade::put_intent),
+        )
         .route("/api/streams/", get(stream::index))
         .route("/api/streams/{stream}", get(stream::show))
         .route("/api/streams/{stream}", post(stream::create))
@@ -86,6 +90,7 @@ async fn api_whep(
     *req.uri_mut() = Uri::try_from(uri).unwrap();
 
     let server = pinned_server(&mut state, &alias).await?;
+    cascade::wait_for_destination_stream(&mut state, &stream, &alias).await;
     let res = request_proxy(state.clone(), req, &server).await?;
     let location = session_location_of(&res, "WHEP");
     record_session_location(&state, location, &stream, &server.alias, "WHEP").await?;

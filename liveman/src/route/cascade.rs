@@ -3,6 +3,13 @@ use std::time::{Duration, Instant};
 
 use tracing::{error, info};
 
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::StatusCode,
+};
+use serde::Deserialize;
+
 use crate::config::CascadeMode;
 use crate::route::utils::{cascade_pull, cascade_push, session_delete};
 use crate::store::{CascadeIntent, Server};
@@ -15,6 +22,85 @@ const CASCADE_RETRY_INITIAL: Duration = Duration::from_secs(5);
 const CASCADE_RETRY_MAX: Duration = Duration::from_secs(60);
 /// How often the supervisor re-evaluates intents between notifications.
 const SUPERVISOR_TICK: Duration = Duration::from_millis(500);
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PutCascadeIntent {
+    source_node: String,
+}
+
+pub async fn put_intent(
+    State(mut state): State<AppState>,
+    Path((stream, destination)): Path<(String, String)>,
+    Json(request): Json<PutCascadeIntent>,
+) -> Result<StatusCode> {
+    if request.source_node == destination {
+        return Err(AppError::NoAvailableNode);
+    }
+    state.storage.nodes().await;
+    let nodes = state.storage.get_map_nodes();
+    for alias in [&request.source_node, &destination] {
+        let Some(node) = nodes.get(alias) else {
+            return Err(AppError::UnknownNode);
+        };
+        if !node.online {
+            return Err(AppError::NodeUnhealthy);
+        }
+    }
+    state
+        .cluster
+        .put_cascade_intent(&stream, &request.source_node, &destination)
+        .await?;
+    if state
+        .storage
+        .cascade_intent_get(&stream, &destination)
+        .is_none()
+    {
+        state.storage.cascade_intent_insert(CascadeIntent::new(
+            stream,
+            request.source_node,
+            destination,
+        ));
+    } else {
+        state.storage.cascade_intent_demand(&stream, &destination);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// A topology-controlled WHEP can arrive immediately after its cascade
+/// intent. Give the supervisor a bounded window to materialize the stream on
+/// the pinned destination instead of returning a transient 404 to the client.
+pub async fn wait_for_destination_stream(state: &mut AppState, stream: &str, destination: &str) {
+    if state
+        .storage
+        .cascade_intent_get(stream, destination)
+        .is_none()
+    {
+        return;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if state
+            .storage
+            .info_get(destination.to_string())
+            .await
+            .is_ok_and(|streams| {
+                streams.iter().any(|info| {
+                    info.id == stream
+                        && info.publish.sessions.iter().any(|session| {
+                            session.state == api::response::RTCPeerConnectionState::Connected
+                        })
+                })
+            })
+        {
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
 
 /// Called from the WHEP path when every node hosting the stream is full.
 /// Records (or reuses) a cascade *intent* and returns the destination node
