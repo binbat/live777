@@ -44,9 +44,14 @@ async fn upstream(
         .lock()
         .unwrap()
         .push(format!("{}:{path}", state.alias));
+    let stream = path
+        .split('/')
+        .next_back()
+        .filter(|part| !part.is_empty())
+        .unwrap_or("test");
     Response::builder()
         .status(StatusCode::CREATED)
-        .header(header::LOCATION, "/session/test/s1")
+        .header(header::LOCATION, format!("/session/{stream}/s1"))
         .header("x-upstream-node", state.alias)
         .body(Body::from("answer"))
         .unwrap()
@@ -124,6 +129,31 @@ async fn boot_liveman_with_database(
     cfg.http.listen = addr;
     cfg.database.url = database_url.to_string();
     cfg.nodes = nodes;
+    cfg.validate().unwrap();
+    let (tx, rx) = oneshot::channel();
+    tokio::spawn(liveman::serve(cfg, listener, async {
+        let _ = rx.await;
+    }));
+    (addr, tx)
+}
+
+async fn boot_liveman_with_lifecycle(
+    nodes: Vec<liveman::config::Node>,
+    database_url: &str,
+    route_ttl_secs: u64,
+) -> (SocketAddr, oneshot::Sender<()>) {
+    let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut cfg = liveman::config::Config::default();
+    cfg.http.listen = addr;
+    cfg.database.url = database_url.to_string();
+    cfg.nodes = nodes;
+    cfg.cluster_state.session_route_ttl_secs = route_ttl_secs;
+    cfg.cluster_state.node_lease_ttl_secs = 1;
+    cfg.cluster_state.cleanup_interval_secs = 1;
+    cfg.cluster_state.cleanup_batch_size = 500;
     cfg.validate().unwrap();
     let (tx, rx) = oneshot::channel();
     tokio::spawn(liveman::serve(cfg, listener, async {
@@ -217,6 +247,116 @@ async fn postgres_replicas_share_drain_policy_across_restart() {
         .unwrap();
     assert_eq!(pinned.status(), StatusCode::CREATED);
     assert_eq!(calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn two_replicas_keep_two_hundred_sessions_pinned_through_failure_and_cleanup() {
+    let directory = tempfile::tempdir().unwrap();
+    let database_url = format!(
+        "sqlite://{}?mode=rwc",
+        directory.path().join("liveman.db").display()
+    );
+    let (upstream, calls) = boot_upstream("a", "token-a").await;
+    let configured = vec![node("a", upstream, "token-a")];
+    let (replica_a, shutdown_a) =
+        boot_liveman_with_lifecycle(configured.clone(), &database_url, 5).await;
+    let client = reqwest::Client::new();
+    wait_for_nodes(&client, replica_a).await;
+    let (replica_b, _shutdown_b) =
+        boot_liveman_with_lifecycle(configured.clone(), &database_url, 5).await;
+    wait_for_nodes(&client, replica_b).await;
+
+    for index in 0..200 {
+        let creator = if index % 2 == 0 { replica_a } else { replica_b };
+        let signaler = if index % 2 == 0 { replica_b } else { replica_a };
+        let created = client
+            .post(format!("http://{creator}/api/whip/a/meeting-{index}"))
+            .body("offer")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        assert_eq!(created.headers()["x-upstream-node"], "a");
+        let patched = client
+            .patch(format!("http://{signaler}/session/meeting-{index}/s1"))
+            .body("candidate")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(patched.status(), StatusCode::CREATED);
+        assert_eq!(patched.headers()["x-upstream-node"], "a");
+    }
+
+    // Graceful sessions leave the shared route table immediately.
+    for index in (0..200).step_by(2) {
+        let deleted = client
+            .delete(format!("http://{replica_b}/session/meeting-{index}/s1"))
+            .body("end")
+            .send()
+            .await
+            .unwrap();
+        assert!(deleted.status().is_success());
+        let gone = client
+            .patch(format!("http://{replica_a}/session/meeting-{index}/s1"))
+            .body("candidate")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+    }
+
+    // Drain is shared before one replica is lost.
+    let drained = client
+        .put(format!("http://{replica_a}/api/nodes/a/state"))
+        .json(&serde_json::json!({"accepting": false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(drained.status(), StatusCode::OK);
+    let observed = client
+        .get(format!("http://{replica_b}/api/nodes/"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(observed[0]["draining"], true);
+
+    shutdown_a.send(()).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let survivor = client
+        .patch(format!("http://{replica_b}/session/meeting-199/s1"))
+        .body("candidate-after-failure")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(survivor.status(), StatusCode::CREATED);
+    assert_eq!(survivor.headers()["x-upstream-node"], "a");
+
+    let (replica_c, _shutdown_c) = boot_liveman_with_lifecycle(configured, &database_url, 5).await;
+    wait_for_nodes(&client, replica_c).await;
+    let restarted = client
+        .get(format!("http://{replica_c}/api/nodes/"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(restarted[0]["draining"], true);
+
+    // Odd sessions emulate abrupt browser closure. They eventually expire,
+    // while the surviving replicas and heartbeat loop remain available.
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    let expired = client
+        .patch(format!("http://{replica_b}/session/meeting-197/s1"))
+        .body("late-candidate")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(expired.status(), StatusCode::NOT_FOUND);
+    assert_eq!(calls.lock().unwrap().len(), 501);
 }
 
 fn node(alias: &str, addr: SocketAddr, token: &str) -> liveman::config::Node {

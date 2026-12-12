@@ -560,27 +560,6 @@ impl Storage {
         Ok(())
     }
 
-    pub async fn session_get(&mut self, session: String) -> Result<Server> {
-        self.update().await;
-        let alias = self
-            .session
-            .read()
-            .map_err(|e| anyhow!("{:?}", e))?
-            .get(&session)
-            .ok_or(anyhow!("session not found"))?
-            .clone();
-
-        let node = self
-            .list
-            .read()
-            .map_err(|e| anyhow!("{:?}", e))?
-            .get(&alias)
-            .ok_or(anyhow!("node not found"))?
-            .clone();
-
-        Ok((alias, node).into())
-    }
-
     // Serialize with snapshot updates so proxy writes are not interleaved
     // with apply_snapshot_body rebuilding the stream/session indexes.
     pub async fn session_remove(&self, session: &str) -> Result<()> {

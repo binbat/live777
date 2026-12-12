@@ -295,18 +295,18 @@ async fn whep(
 }
 
 async fn session(
-    State(mut state): State<AppState>,
+    State(state): State<AppState>,
     Path((stream, session)): Path<(String, String)>,
     req: Request,
 ) -> Result<Response> {
     let session_path = api::path::session(&stream, &session);
     let is_delete = req.method() == http::Method::DELETE;
-    let server = match state.storage.session_get(session_path.clone()).await {
-        Ok(server) => Some(server),
-        Err(_) => match state.cluster.session_node(&session_path).await? {
-            Some(alias) => Some(state.storage.server_by_alias(&alias)?),
-            None => None,
-        },
+    // Replicated cluster state is authoritative in HA mode. A process-local
+    // storage snapshot can outlive a DELETE handled by another replica and
+    // must never resurrect that route.
+    let server = match state.cluster.session_node(&session_path).await? {
+        Some(alias) => Some(state.storage.server_by_alias(&alias)?),
+        None => None,
     };
     match server {
         Some(server) => {
@@ -314,8 +314,14 @@ async fn session(
             // A deleted session leaves the routing table immediately; the
             // node snapshot (SSE or poll) only converges later.
             if is_delete && res.status().is_success() {
-                state.storage.session_remove(&session_path).await?;
                 state.cluster.remove_session(&session_path).await?;
+                if let Err(error) = state.storage.session_remove(&session_path).await {
+                    tracing::debug!(
+                        ?error,
+                        session_path,
+                        "local session snapshot was already absent after cluster delete"
+                    );
+                }
             }
             Ok(res)
         }
