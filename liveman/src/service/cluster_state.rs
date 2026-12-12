@@ -2,7 +2,8 @@ use std::collections::HashMap;
 
 use anyhow::Result;
 use sea_orm::{
-    ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set, sea_query::OnConflict,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, QueryFilter,
+    QueryOrder, QuerySelect, Set, Statement, TransactionTrait, sea_query::OnConflict,
 };
 
 use crate::entity::{cluster_node_lease, cluster_node_policy, cluster_session_route};
@@ -12,6 +13,15 @@ pub struct ClusterState {
     db: DatabaseConnection,
     instance_id: String,
 }
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CleanupStats {
+    pub routes_deleted: u64,
+    pub leases_deleted: u64,
+    pub skipped: bool,
+}
+
+const CLEANUP_ADVISORY_LOCK: i64 = 7_778_891;
 
 impl ClusterState {
     pub fn new(db: DatabaseConnection) -> Self {
@@ -90,10 +100,21 @@ impl ClusterState {
     }
 
     pub async fn session_node(&self, path: &str) -> Result<Option<String>> {
-        Ok(cluster_session_route::Entity::find_by_id(path)
+        let Some(route) = cluster_session_route::Entity::find_by_id(path)
             .one(&self.db)
             .await?
-            .map(|route| route.node_alias))
+        else {
+            return Ok(None);
+        };
+        cluster_session_route::Entity::update_many()
+            .col_expr(
+                cluster_session_route::Column::UpdatedAt,
+                sea_orm::sea_query::Expr::value(now_millis()),
+            )
+            .filter(cluster_session_route::Column::SessionPath.eq(path))
+            .exec(&self.db)
+            .await?;
+        Ok(Some(route.node_alias))
     }
 
     pub async fn remove_session(&self, path: &str) -> Result<()> {
@@ -139,6 +160,70 @@ impl ClusterState {
             .len();
         Ok(count > 0)
     }
+
+    /// Remove bounded batches of expired replicated state. PostgreSQL
+    /// replicas coordinate with a transaction-scoped advisory lock; a losing
+    /// replica returns `skipped` instead of waiting behind the active sweep.
+    pub async fn cleanup_expired_before(
+        &self,
+        route_cutoff_ms: i64,
+        lease_cutoff_ms: i64,
+        batch_size: u64,
+    ) -> Result<CleanupStats> {
+        let transaction = self.db.begin().await?;
+        if transaction.get_database_backend() == DbBackend::Postgres {
+            let acquired = transaction
+                .query_one(Statement::from_sql_and_values(
+                    DbBackend::Postgres,
+                    "SELECT pg_try_advisory_xact_lock($1) AS acquired",
+                    [CLEANUP_ADVISORY_LOCK.into()],
+                ))
+                .await?
+                .and_then(|row| row.try_get::<bool>("", "acquired").ok())
+                .unwrap_or(false);
+            if !acquired {
+                transaction.rollback().await?;
+                return Ok(CleanupStats {
+                    skipped: true,
+                    ..Default::default()
+                });
+            }
+        }
+
+        let routes = cluster_session_route::Entity::find()
+            .filter(cluster_session_route::Column::UpdatedAt.lte(route_cutoff_ms))
+            .order_by_asc(cluster_session_route::Column::UpdatedAt)
+            .limit(batch_size)
+            .all(&transaction)
+            .await?;
+        for route in &routes {
+            cluster_session_route::Entity::delete_by_id(&route.session_path)
+                .exec(&transaction)
+                .await?;
+        }
+
+        let leases = cluster_node_lease::Entity::find()
+            .filter(cluster_node_lease::Column::LastSeenAt.lte(lease_cutoff_ms))
+            .order_by_asc(cluster_node_lease::Column::LastSeenAt)
+            .limit(batch_size)
+            .all(&transaction)
+            .await?;
+        for lease in &leases {
+            cluster_node_lease::Entity::delete_by_id((
+                lease.alias.clone(),
+                lease.instance_id.clone(),
+            ))
+            .exec(&transaction)
+            .await?;
+        }
+
+        transaction.commit().await?;
+        Ok(CleanupStats {
+            routes_deleted: routes.len() as u64,
+            leases_deleted: leases.len() as u64,
+            skipped: false,
+        })
+    }
 }
 
 fn now_millis() -> i64 {
@@ -146,4 +231,82 @@ fn now_millis() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sea_orm::{ConnectionTrait, Database, DbBackend, Statement};
+
+    async fn state() -> ClusterState {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        for sql in [
+            "CREATE TABLE liveman_session_routes (session_path TEXT PRIMARY KEY NOT NULL, node_alias TEXT NOT NULL, stream TEXT NOT NULL, updated_at BIGINT NOT NULL)",
+            "CREATE TABLE liveman_node_leases (alias TEXT NOT NULL, instance_id TEXT NOT NULL, online BOOLEAN NOT NULL, last_seen_at BIGINT NOT NULL, PRIMARY KEY (alias, instance_id))",
+        ] {
+            db.execute(Statement::from_string(DbBackend::Sqlite, sql.to_string()))
+                .await
+                .unwrap();
+        }
+        ClusterState::new(db)
+    }
+
+    #[tokio::test]
+    async fn cleanup_preserves_fresh_state_and_removes_expired_state_in_batches() {
+        let state = state().await;
+        state
+            .put_session("/session/a/1", "node-a", "a")
+            .await
+            .unwrap();
+        state
+            .put_session("/session/b/1", "node-a", "b")
+            .await
+            .unwrap();
+        state
+            .heartbeat(&[("node-a".to_string(), true)])
+            .await
+            .unwrap();
+
+        let fresh = state
+            .cleanup_expired_before(now_millis() - 60_000, now_millis() - 60_000, 1)
+            .await
+            .unwrap();
+        assert_eq!(fresh.routes_deleted, 0);
+        assert_eq!(fresh.leases_deleted, 0);
+
+        let first = state
+            .cleanup_expired_before(now_millis() + 60_000, now_millis() + 60_000, 1)
+            .await
+            .unwrap();
+        assert_eq!(first.routes_deleted, 1);
+        assert_eq!(first.leases_deleted, 1);
+
+        let second = state
+            .cleanup_expired_before(now_millis() + 60_000, now_millis() + 60_000, 1)
+            .await
+            .unwrap();
+        assert_eq!(second.routes_deleted, 1);
+        assert_eq!(second.leases_deleted, 0);
+    }
+
+    #[tokio::test]
+    async fn resolving_a_pinned_session_refreshes_its_lifetime() {
+        let state = state().await;
+        state
+            .put_session("/session/a/1", "node-a", "a")
+            .await
+            .unwrap();
+        let before_refresh = now_millis();
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+
+        assert_eq!(
+            state.session_node("/session/a/1").await.unwrap(),
+            Some("node-a".to_string())
+        );
+        let stats = state
+            .cleanup_expired_before(before_refresh, now_millis() + 1, 10)
+            .await
+            .unwrap();
+        assert_eq!(stats.routes_deleted, 0);
+    }
 }

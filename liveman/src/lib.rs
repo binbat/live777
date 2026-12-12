@@ -323,6 +323,57 @@ where
         });
     }
 
+    {
+        let cluster = cluster.clone();
+        let cancel = cancel.clone();
+        let lifecycle = cfg.cluster_state.clone();
+        tokio::spawn(async move {
+            let mut interval =
+                tokio::time::interval(Duration::from_secs(lifecycle.cleanup_interval_secs));
+            // Startup heartbeats should be visible before the first sweep.
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = interval.tick() => {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis() as i64;
+                        let route_cutoff = now.saturating_sub(
+                            (lifecycle.session_route_ttl_secs.saturating_mul(1000)) as i64,
+                        );
+                        let lease_cutoff = now.saturating_sub(
+                            (lifecycle.node_lease_ttl_secs.saturating_mul(1000)) as i64,
+                        );
+                        match cluster
+                            .cleanup_expired_before(
+                                route_cutoff,
+                                lease_cutoff,
+                                lifecycle.cleanup_batch_size,
+                            )
+                            .await
+                        {
+                            Ok(stats) if stats.skipped => {
+                                tracing::debug!("cluster state cleanup skipped; another replica owns the sweep");
+                            }
+                            Ok(stats) => {
+                                tracing::info!(
+                                    routes_deleted = stats.routes_deleted,
+                                    leases_deleted = stats.leases_deleted,
+                                    "cluster state cleanup completed"
+                                );
+                            }
+                            Err(error) => {
+                                error!(?error, "cluster state cleanup failed");
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     #[cfg(feature = "usage")]
     usage::spawn(app_state.clone());
     let app = Router::new()
