@@ -270,3 +270,9 @@ codegen-units = 1
 strip = "symbols"
 panic = "abort"
 
+# Temporary pin carrying webrtc-rs/webrtc#1003 (flush outbound writes after
+# polling events/reads so SCTP INIT and DCEP DATA_CHANNEL_OPEN don't stall
+# until a timer tick) backported onto v0.21.3. Drop once webrtc 0.21.4+ ships.
+[patch.crates-io]
+webrtc = { git = "https://github.com/a-wing/webrtc-fork", rev = "75f1c4c21762403df2f5bb7d686c522742504894" }
+
