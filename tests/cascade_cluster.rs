@@ -1060,6 +1060,94 @@ mod cascade_cluster {
         let _ = v1.close().await;
     }
 
+    /// A designated recording node is an independent consumer of a cascade.
+    /// Losing the last WHEP viewer must not reap that hop until WOOM releases
+    /// the durable recording lease.
+    #[tokio::test]
+    async fn recording_lease_keeps_a_viewerless_cascade_alive() {
+        init_test_environment();
+        let cluster = boot_cluster(CascadeMode::Push).await;
+        let stream = "recorded-cam";
+        let publisher = whip_publish(&cluster, "edge0", stream).await;
+        wait_liveman_sees(&cluster, stream).await;
+        let (viewer1, _) = whep_viewer(&cluster, stream, "record-viewer1").await;
+        let (viewer2, _) = whep_viewer(&cluster, stream, "record-viewer2").await;
+
+        let destinations = [("edge1", cluster.edge1), ("cloud", cluster.cloud)];
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let destination = loop {
+            let mut found = None;
+            for (alias, address) in destinations {
+                if find_stream(&streams_of(address).await, stream).is_some_and(|info| {
+                    info.publish.sessions.iter().any(|session| {
+                        session.state == api::response::RTCPeerConnectionState::Connected
+                    })
+                }) {
+                    found = Some((alias, address));
+                    break;
+                }
+            }
+            if let Some(destination) = found {
+                break destination;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for recording cascade destination"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+
+        let client = reqwest::Client::new();
+        let retained = client
+            .put(format!(
+                "http://{}/api/cascades/{stream}/{}",
+                cluster.liveman, destination.0
+            ))
+            .json(&serde_json::json!({
+                "sourceNode": "edge0",
+                "recordingRequired": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(retained.status(), http::StatusCode::NO_CONTENT);
+
+        let _ = viewer1.close().await;
+        let _ = viewer2.close().await;
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(
+            find_stream(&streams_of(destination.1).await, stream).is_some_and(|info| {
+                info.publish.sessions.iter().any(|session| {
+                    session.state == api::response::RTCPeerConnectionState::Connected
+                })
+            }),
+            "recording lease must outlive the one-second viewer idle timeout"
+        );
+
+        let released = client
+            .delete(format!(
+                "http://{}/api/cascades/{stream}/{}/recording",
+                cluster.liveman, destination.0
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(released.status(), http::StatusCode::NO_CONTENT);
+        wait_until(
+            "released recording cascade is reaped",
+            Duration::from_secs(20),
+            || async {
+                find_stream(&streams_of(destination.1).await, stream).is_none_or(|info| {
+                    !info.publish.sessions.iter().any(|session| {
+                        session.state != api::response::RTCPeerConnectionState::Closed
+                    })
+                })
+            },
+        )
+        .await;
+        let _ = publisher.close().await;
+    }
+
     /// A single stream may fan out to more than one destination. Every node
     /// is capped at one viewer so the third viewer must create a second hop
     /// instead of being returned to the already-full first destination.

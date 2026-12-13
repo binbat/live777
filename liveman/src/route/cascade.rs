@@ -27,6 +27,8 @@ const SUPERVISOR_TICK: Duration = Duration::from_millis(500);
 #[serde(rename_all = "camelCase")]
 pub struct PutCascadeIntent {
     source_node: String,
+    #[serde(default)]
+    recording_required: Option<bool>,
 }
 
 pub async fn put_intent(
@@ -49,7 +51,12 @@ pub async fn put_intent(
     }
     state
         .cluster
-        .put_cascade_intent(&stream, &request.source_node, &destination)
+        .put_cascade_intent(
+            &stream,
+            &request.source_node,
+            &destination,
+            request.recording_required,
+        )
         .await?;
     if state
         .storage
@@ -57,13 +64,32 @@ pub async fn put_intent(
         .is_none()
     {
         state.storage.cascade_intent_insert(CascadeIntent::new(
-            stream,
+            stream.clone(),
             request.source_node,
-            destination,
+            destination.clone(),
         ));
     } else {
         state.storage.cascade_intent_demand(&stream, &destination);
     }
+    if let Some(required) = request.recording_required {
+        state
+            .storage
+            .cascade_intent_recording_required(&stream, &destination, required);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn release_recording(
+    State(state): State<AppState>,
+    Path((stream, destination)): Path<(String, String)>,
+) -> Result<StatusCode> {
+    state
+        .cluster
+        .set_cascade_recording_required(&stream, &destination, false)
+        .await?;
+    state
+        .storage
+        .cascade_intent_recording_required(&stream, &destination, false);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -147,7 +173,7 @@ pub async fn cascade_new_node(
     );
     state
         .cluster
-        .put_cascade_intent(&stream, &server_src.alias, &server_dst.alias)
+        .put_cascade_intent(&stream, &server_src.alias, &server_dst.alias, None)
         .await?;
     state.storage.cascade_intent_insert(CascadeIntent::new(
         stream,
@@ -328,7 +354,7 @@ async fn supervise_intent(state: &AppState, intent: &mut CascadeIntent) -> Inten
     // the counter — otherwise a dead hop would be rebuilt exactly once into
     // a viewer-less stream and thrash with the destination's
     // auto_delete_whep.
-    if intent.was_healthy && !has_viewers {
+    if intent.was_healthy && !has_viewers && !intent.recording_required {
         return IntentOutcome::Keep;
     }
 

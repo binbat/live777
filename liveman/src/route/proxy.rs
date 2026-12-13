@@ -56,6 +56,10 @@ pub fn route() -> Router<AppState> {
             "/api/cascades/{stream}/{destination}",
             put(cascade::put_intent),
         )
+        .route(
+            "/api/cascades/{stream}/{destination}/recording",
+            delete(cascade::release_recording),
+        )
         .route("/api/streams/", get(stream::index))
         .route("/api/streams/{stream}", get(stream::show))
         .route("/api/streams/{stream}", post(stream::create))

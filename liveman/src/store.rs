@@ -244,6 +244,9 @@ pub struct CascadeIntent {
     pub stream: String,
     pub src: String,
     pub dst: String,
+    /// A recording consumer is reading this destination. Such a hop remains
+    /// live even when there are no WHEP viewers.
+    pub recording_required: bool,
     /// Whether the one-time `close_other_sub` cleanup already ran for this
     /// hop. Runs once per intent, right after the hop first establishes.
     pub subs_closed: bool,
@@ -271,12 +274,18 @@ impl CascadeIntent {
             stream,
             src,
             dst,
+            recording_required: false,
             subs_closed: false,
             attempts: 0,
             next_attempt: Instant::now(),
             idle_since: None,
             was_healthy: false,
         }
+    }
+
+    pub fn with_recording_required(mut self, required: bool) -> Self {
+        self.recording_required = required;
+        self
     }
 }
 
@@ -645,6 +654,20 @@ impl Storage {
         self.cascade_notify.notify_one();
     }
 
+    pub fn cascade_intent_recording_required(&self, stream: &str, dst: &str, required: bool) {
+        let mut intents = self.cascade_intents.write().unwrap();
+        if let Some(intent) = intents.get_mut(&(stream.to_string(), dst.to_string())) {
+            intent.recording_required = required;
+            if required {
+                intent.idle_since = None;
+                intent.was_healthy = false;
+                intent.next_attempt = Instant::now();
+            }
+        }
+        drop(intents);
+        self.cascade_notify.notify_one();
+    }
+
     pub fn cascade_intents(&self) -> Vec<CascadeIntent> {
         self.cascade_intents
             .read()
@@ -879,6 +902,21 @@ mod tests {
         assert_eq!(storage.cascade_intents_for_stream("camera").len(), 2);
         assert!(storage.cascade_intent_get("camera", "viewer-a").is_some());
         assert!(storage.cascade_intent_get("camera", "viewer-b").is_some());
+        storage.cascade_intent_recording_required("camera", "viewer-b", true);
+        assert!(
+            storage
+                .cascade_intent_get("camera", "viewer-b")
+                .unwrap()
+                .recording_required
+        );
+        storage.cascade_intent_demand("camera", "viewer-b");
+        assert!(
+            storage
+                .cascade_intent_get("camera", "viewer-b")
+                .unwrap()
+                .recording_required,
+            "viewer demand must not clear an independent recording lease"
+        );
         storage.cascade_intent_remove("camera", "viewer-a");
         assert!(storage.cascade_intent_get("camera", "viewer-a").is_none());
         assert!(storage.cascade_intent_get("camera", "viewer-b").is_some());

@@ -54,7 +54,7 @@ async fn do_cascade_check(mut state: AppState) -> Result<()> {
             .map(|streams| streams.iter().any(|s| s.id == intent.stream))
             .unwrap_or(false);
         let mut intent = intent;
-        if has_active_viewers(&nodes, &intent.dst, &intent.stream) {
+        if intent.recording_required || has_active_viewers(&nodes, &intent.dst, &intent.stream) {
             intent.idle_since = None;
         } else if intent.idle_since.is_none() {
             intent.idle_since = Some(Instant::now());
@@ -117,7 +117,7 @@ async fn do_cascade_check(mut state: AppState) -> Result<()> {
                     );
                     state
                         .cluster
-                        .put_cascade_intent(&stream, alias, &dst.alias)
+                        .put_cascade_intent(&stream, alias, &dst.alias, None)
                         .await?;
                     let mut intent = CascadeIntent::new(stream, alias.clone(), dst.alias.clone());
                     // The hop is already established and its cleanup ran
@@ -170,7 +170,7 @@ async fn do_cascade_check(mut state: AppState) -> Result<()> {
                     );
                     state
                         .cluster
-                        .put_cascade_intent(&stream, &src.alias, alias)
+                        .put_cascade_intent(&stream, &src.alias, alias, None)
                         .await?;
                     let mut intent = CascadeIntent::new(stream, src.alias, alias.clone());
                     intent.subs_closed = true;

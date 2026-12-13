@@ -287,11 +287,14 @@ where
     match cluster.cascade_intents().await {
         Ok(intents) => {
             for intent in intents {
-                store.cascade_intent_insert(crate::store::CascadeIntent::new(
-                    intent.stream,
-                    intent.source_node,
-                    intent.destination_node,
-                ));
+                store.cascade_intent_insert(
+                    crate::store::CascadeIntent::new(
+                        intent.stream,
+                        intent.source_node,
+                        intent.destination_node,
+                    )
+                    .with_recording_required(intent.recording_required),
+                );
             }
         }
         Err(error) => error!(?error, "failed to restore shared cascade intents"),

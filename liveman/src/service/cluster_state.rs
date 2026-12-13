@@ -9,7 +9,8 @@ use std::{
 use anyhow::Result;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, Set, Statement, TransactionTrait, sea_query::OnConflict,
+    QueryFilter, QueryOrder, QuerySelect, Set, Statement, TransactionTrait,
+    sea_query::{Expr, OnConflict},
 };
 use serde::Serialize;
 
@@ -22,6 +23,7 @@ pub struct CascadeIntentRecord {
     pub stream: String,
     pub source_node: String,
     pub destination_node: String,
+    pub recording_required: bool,
 }
 
 #[derive(Clone)]
@@ -175,26 +177,51 @@ impl ClusterState {
         stream: &str,
         source_node: &str,
         destination_node: &str,
+        recording_required: Option<bool>,
     ) -> Result<()> {
+        let mut conflict = OnConflict::columns([
+            cluster_cascade_intent::Column::Stream,
+            cluster_cascade_intent::Column::DestinationNode,
+        ]);
+        conflict.update_columns([
+            cluster_cascade_intent::Column::SourceNode,
+            cluster_cascade_intent::Column::UpdatedAt,
+        ]);
+        if recording_required.is_some() {
+            conflict.update_column(cluster_cascade_intent::Column::RecordingRequired);
+        }
         cluster_cascade_intent::Entity::insert(cluster_cascade_intent::ActiveModel {
             stream: Set(stream.to_string()),
             destination_node: Set(destination_node.to_string()),
             source_node: Set(source_node.to_string()),
+            recording_required: Set(recording_required.unwrap_or(false)),
             updated_at: Set(now_millis()),
         })
-        .on_conflict(
-            OnConflict::columns([
-                cluster_cascade_intent::Column::Stream,
-                cluster_cascade_intent::Column::DestinationNode,
-            ])
-            .update_columns([
-                cluster_cascade_intent::Column::SourceNode,
-                cluster_cascade_intent::Column::UpdatedAt,
-            ])
-            .to_owned(),
-        )
+        .on_conflict(conflict.to_owned())
         .exec_without_returning(&self.db)
         .await?;
+        Ok(())
+    }
+
+    pub async fn set_cascade_recording_required(
+        &self,
+        stream: &str,
+        destination_node: &str,
+        required: bool,
+    ) -> Result<()> {
+        cluster_cascade_intent::Entity::update_many()
+            .col_expr(
+                cluster_cascade_intent::Column::RecordingRequired,
+                Expr::value(required),
+            )
+            .col_expr(
+                cluster_cascade_intent::Column::UpdatedAt,
+                Expr::value(now_millis()),
+            )
+            .filter(cluster_cascade_intent::Column::Stream.eq(stream))
+            .filter(cluster_cascade_intent::Column::DestinationNode.eq(destination_node))
+            .exec(&self.db)
+            .await?;
         Ok(())
     }
 
@@ -217,6 +244,7 @@ impl ClusterState {
                 stream: intent.stream,
                 source_node: intent.source_node,
                 destination_node: intent.destination_node,
+                recording_required: intent.recording_required,
             })
             .collect())
     }
@@ -420,7 +448,7 @@ mod tests {
         for sql in [
             "CREATE TABLE liveman_session_routes (session_path TEXT PRIMARY KEY NOT NULL, node_alias TEXT NOT NULL, stream TEXT NOT NULL, updated_at BIGINT NOT NULL)",
             "CREATE TABLE liveman_node_leases (alias TEXT NOT NULL, instance_id TEXT NOT NULL, online BOOLEAN NOT NULL, last_seen_at BIGINT NOT NULL, PRIMARY KEY (alias, instance_id))",
-            "CREATE TABLE liveman_cascade_intents (stream TEXT NOT NULL, destination_node TEXT NOT NULL, source_node TEXT NOT NULL, updated_at BIGINT NOT NULL, PRIMARY KEY (stream, destination_node))",
+            "CREATE TABLE liveman_cascade_intents (stream TEXT NOT NULL, destination_node TEXT NOT NULL, source_node TEXT NOT NULL, recording_required BOOLEAN NOT NULL DEFAULT FALSE, updated_at BIGINT NOT NULL, PRIMARY KEY (stream, destination_node))",
         ] {
             db.execute(Statement::from_string(DbBackend::Sqlite, sql.to_string()))
                 .await
@@ -434,11 +462,11 @@ mod tests {
         let state = state().await;
         let replica = ClusterState::new(state.db.clone());
         state
-            .put_cascade_intent("camera", "anchor", "viewer-a")
+            .put_cascade_intent("camera", "anchor", "viewer-a", None)
             .await
             .unwrap();
         state
-            .put_cascade_intent("camera", "anchor", "viewer-b")
+            .put_cascade_intent("camera", "anchor", "viewer-b", Some(true))
             .await
             .unwrap();
         let intents = replica.cascade_intents().await.unwrap();
@@ -448,6 +476,35 @@ mod tests {
             intents
                 .iter()
                 .any(|intent| intent.destination_node == "viewer-a")
+        );
+        assert!(
+            intents.iter().any(|intent| {
+                intent.destination_node == "viewer-b" && intent.recording_required
+            })
+        );
+        replica
+            .put_cascade_intent("camera", "anchor", "viewer-b", None)
+            .await
+            .unwrap();
+        assert!(
+            state
+                .cascade_intents()
+                .await
+                .unwrap()
+                .iter()
+                .any(|intent| intent.destination_node == "viewer-b" && intent.recording_required)
+        );
+        replica
+            .set_cascade_recording_required("camera", "viewer-b", false)
+            .await
+            .unwrap();
+        assert!(
+            state
+                .cascade_intents()
+                .await
+                .unwrap()
+                .iter()
+                .any(|intent| intent.destination_node == "viewer-b" && !intent.recording_required)
         );
         assert!(
             intents
