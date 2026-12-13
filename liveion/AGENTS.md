@@ -26,6 +26,13 @@ you change behavior documented here, update this file.
 
 ## Forwarding Core (`src/forward/`)
 
+Liveman-issued cascade requests carry a raw bearer token in
+`api::request::Cascade.token`; both pull and push clients add the `Bearer`
+scheme when constructing the HTTP Authorization header, including session
+cleanup. Push mode normally targets liveman's alias-pinned WHIP proxy, so
+liveman supplies its first configured static `auth.tokens` credential for
+that re-entrant leg; token values must never be logged.
+
 ### Media statistics (issue #252)
 
 Per-track and per-session counters live in `forward/stats.rs`

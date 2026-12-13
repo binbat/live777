@@ -67,6 +67,7 @@ mod cascade_cluster {
 
     struct Cluster {
         liveman: SocketAddr,
+        liveman_token: Option<String>,
         edge0: SocketAddr,
         edge1: SocketAddr,
         cloud: SocketAddr,
@@ -95,6 +96,7 @@ mod cascade_cluster {
         edge1: SocketAddr,
         cloud: SocketAddr,
         cloud_sub_max: Option<u16>,
+        liveman_token: Option<&str>,
     ) -> liveman::config::Config {
         let mut cfg = liveman::config::Config::default();
         cfg.http.listen = liveman;
@@ -126,6 +128,7 @@ mod cascade_cluster {
         cfg.cascade.close_other_sub = true;
         cfg.cascade.check_tick_time = CheckCascadeTickTime(1000);
         cfg.cascade.maximum_idle_time = 1000;
+        cfg.auth.tokens = liveman_token.into_iter().map(str::to_owned).collect();
         cfg.validate().unwrap();
         cfg
     }
@@ -148,13 +151,32 @@ mod cascade_cluster {
         cloud: SocketAddr,
         cloud_sub_max: Option<u16>,
     ) -> (SocketAddr, oneshot::Sender<()>) {
+        boot_liveman_with_options(mode, edge0, edge1, cloud, cloud_sub_max, None).await
+    }
+
+    async fn boot_liveman_with_options(
+        mode: CascadeMode,
+        edge0: SocketAddr,
+        edge1: SocketAddr,
+        cloud: SocketAddr,
+        cloud_sub_max: Option<u16>,
+        liveman_token: Option<&str>,
+    ) -> (SocketAddr, oneshot::Sender<()>) {
         let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
             .await
             .unwrap();
         let addr = listener.local_addr().unwrap();
         // Bound first: `http.public` (the pinned cascade endpoint nodes push
         // to) is derived from the real address by validate().
-        let cfg = liveman_config_with_cloud_limit(mode, addr, edge0, edge1, cloud, cloud_sub_max);
+        let cfg = liveman_config_with_cloud_limit(
+            mode,
+            addr,
+            edge0,
+            edge1,
+            cloud,
+            cloud_sub_max,
+            liveman_token,
+        );
         let (tx, rx) = oneshot::channel::<()>();
         tokio::spawn(liveman::serve(cfg, listener, async {
             let _ = rx.await;
@@ -173,6 +195,14 @@ mod cascade_cluster {
         mode: CascadeMode,
         cloud_sub_max: Option<u16>,
     ) -> Cluster {
+        boot_cluster_with_options(mode, cloud_sub_max, None).await
+    }
+
+    async fn boot_cluster_with_options(
+        mode: CascadeMode,
+        cloud_sub_max: Option<u16>,
+        liveman_token: Option<&str>,
+    ) -> Cluster {
         let edge0 = boot_liveion(|_| {}).await;
         let edge1 = boot_liveion(|_| {}).await;
         let cloud = boot_liveion(|cfg| {
@@ -183,9 +213,11 @@ mod cascade_cluster {
         .await;
 
         let (liveman, shutdown) =
-            boot_liveman_with_cloud_limit(mode, edge0, edge1, cloud, cloud_sub_max).await;
+            boot_liveman_with_options(mode, edge0, edge1, cloud, cloud_sub_max, liveman_token)
+                .await;
         Cluster {
             liveman,
+            liveman_token: liveman_token.map(str::to_owned),
             edge0,
             edge1,
             cloud,
@@ -267,14 +299,20 @@ mod cascade_cluster {
         );
     }
 
-    async fn post_sdp(client: &reqwest::Client, url: String, sdp: String) -> String {
-        let res = client
+    async fn post_sdp(
+        client: &reqwest::Client,
+        url: String,
+        sdp: String,
+        token: Option<&str>,
+    ) -> String {
+        let mut request = client
             .post(url)
             .header(http::header::CONTENT_TYPE, "application/sdp")
-            .body(sdp)
-            .send()
-            .await
-            .unwrap();
+            .body(sdp);
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        let res = request.send().await.unwrap();
         assert_eq!(http::StatusCode::CREATED, res.status());
         res.text().await.unwrap()
     }
@@ -311,6 +349,7 @@ mod cascade_cluster {
             &reqwest::Client::new(),
             format!("http://{}{}", cluster.liveman, api::path::whep(stream)),
             offer_sdp,
+            cluster.liveman_token.as_deref(),
         )
         .await;
         peer.set_remote_description(RTCSessionDescription::answer(answer).unwrap())
@@ -358,6 +397,7 @@ mod cascade_cluster {
                 api::path::whip_with_node(stream, alias)
             ),
             offer_sdp,
+            cluster.liveman_token.as_deref(),
         )
         .await;
         peer.set_remote_description(RTCSessionDescription::answer(answer).unwrap())
@@ -447,14 +487,15 @@ mod cascade_cluster {
     }
 
     async fn delete_viewer(cluster: &Cluster, stream: &str, session: &str) {
-        let res = reqwest::Client::new()
-            .delete(format!(
-                "http://{}/session/{}/{}",
-                cluster.liveman, stream, session
-            ))
-            .send()
-            .await
-            .unwrap();
+        let client = reqwest::Client::new();
+        let mut request = client.delete(format!(
+            "http://{}/session/{}/{}",
+            cluster.liveman, stream, session
+        ));
+        if let Some(token) = cluster.liveman_token.as_deref() {
+            request = request.bearer_auth(token);
+        }
+        let res = request.send().await.unwrap();
         assert_eq!(http::StatusCode::NO_CONTENT, res.status());
     }
 
@@ -464,13 +505,16 @@ mod cascade_cluster {
             "liveman sees the stream",
             Duration::from_secs(10),
             || async {
-                let res = reqwest::get(format!(
+                let client = reqwest::Client::new();
+                let mut request = client.get(format!(
                     "http://{}{}",
                     cluster.liveman,
                     api::path::streams("")
-                ))
-                .await
-                .unwrap();
+                ));
+                if let Some(token) = cluster.liveman_token.as_deref() {
+                    request = request.bearer_auth(token);
+                }
+                let res = request.send().await.unwrap();
                 let body: Vec<serde_json::Value> = res.json().await.unwrap();
                 body.iter().any(|s| s["id"] == stream)
             },
@@ -721,6 +765,40 @@ mod cascade_cluster {
         run_edge_cloud_loop(CascadeMode::Push).await;
     }
 
+    /// A push cascade re-enters liveman through its alias-pinned WHIP API.
+    /// When liveman protects that API, the cascade command must pass one of
+    /// liveman's own accepted tokens to the source node for the WHIP leg.
+    #[tokio::test]
+    async fn cascade_push_authenticates_the_liveman_whip_leg() {
+        init_test_environment();
+        let token = "cascade-service-token";
+        let cluster = boot_cluster_with_options(CascadeMode::Push, None, Some(token)).await;
+        let stream = "protected-cascade";
+
+        let publisher = whip_publish(&cluster, "edge0", stream).await;
+        wait_liveman_sees(&cluster, stream).await;
+        let (direct_viewer, _) = whep_viewer(&cluster, stream, "direct-viewer").await;
+        let (overflow_viewer, _) = whep_viewer(&cluster, stream, "overflow-viewer").await;
+
+        wait_until(
+            "authenticated push cascade publishes on the destination",
+            Duration::from_secs(15),
+            || async {
+                let streams = streams_of(cluster.cloud).await;
+                find_stream(&streams, stream).is_some_and(|stream| {
+                    stream.publish.sessions.iter().any(|publisher| {
+                        publisher.state == api::response::RTCPeerConnectionState::Connected
+                    })
+                })
+            },
+        )
+        .await;
+
+        for peer in [publisher, direct_viewer, overflow_viewer] {
+            let _ = peer.close().await;
+        }
+    }
+
     /// Cluster operators manage per-node sources through liveman only
     /// (alias-pinned proxy of liveion's `/api/sources/...`): create a WHEP
     /// source on the cloud pulling from the edge, watch the bridge come up,
@@ -901,6 +979,7 @@ mod cascade_cluster {
         let (liveman, shutdown) = boot_liveman(CascadeMode::Push, edge0, edge1, cloud).await;
         let cluster1 = Cluster {
             liveman,
+            liveman_token: None,
             edge0,
             edge1,
             cloud,
@@ -947,6 +1026,7 @@ mod cascade_cluster {
         let (liveman, shutdown) = boot_liveman(CascadeMode::Push, edge0, edge1, cloud).await;
         let _cluster2 = Cluster {
             liveman,
+            liveman_token: None,
             edge0,
             edge1,
             cloud,

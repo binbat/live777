@@ -482,10 +482,7 @@ impl PeerForward {
                 .await
                 .ok_or(AppError::throw("pending_local_description error"))?;
 
-            let mut client = Client::new(
-                src.clone(),
-                Client::get_authorization_header_map(token.clone())?,
-            );
+            let mut client = Client::new(src.clone(), Client::get_auth_header_map(token.clone())?);
 
             let local_sdp = rewrite_local_sdp_for_nat(&description.sdp);
             let (target_sdp, _) = client
@@ -841,10 +838,7 @@ impl PeerForward {
                 .await
                 .ok_or(AppError::throw("pending_local_description error"))?;
 
-            let mut client = Client::new(
-                dst.clone(),
-                Client::get_authorization_header_map(token.clone())?,
-            );
+            let mut client = Client::new(dst.clone(), Client::get_auth_header_map(token.clone())?);
 
             let local_sdp = rewrite_local_sdp_for_nat(&description.sdp);
             let (target_sdp, _) = client.wish(local_sdp).await.map_err(|err| {

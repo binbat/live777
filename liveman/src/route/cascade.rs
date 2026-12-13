@@ -340,6 +340,11 @@ async fn supervise_intent(state: &AppState, intent: &mut CascadeIntent) -> Inten
         CascadeMode::Push => {
             cascade_push(
                 state.config.http.public.clone(),
+                // Push re-enters liveman through its protected alias-pinned
+                // WHIP proxy. `auth.tokens` are equivalent accepted static
+                // credentials; the first is the service identity used by
+                // internal cascade clients.
+                state.config.auth.tokens.first().cloned(),
                 state.client.clone(),
                 src.clone(),
                 dst.clone(),

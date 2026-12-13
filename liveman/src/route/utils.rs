@@ -9,6 +9,7 @@ use crate::store::Server;
 
 pub async fn cascade_push(
     public: String,
+    proxy_token: Option<String>,
     client: reqwest::Client,
     server_src: Server,
     server_dst: Server,
@@ -23,11 +24,11 @@ pub async fn cascade_push(
             public,
             api::path::whip_with_node(&stream, &server_dst.alias)
         )),
-        token: None,
+        token: proxy_token,
         source_url: None,
     })
     .unwrap();
-    trace!("{:?}", body);
+    trace!(stream, source = %server_src.alias, destination = %server_dst.alias, "issuing cascade push");
 
     // The node's /api/cascade route sits behind liveion's auth middleware;
     // without this every issue 401s once the node configures auth.tokens.
