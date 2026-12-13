@@ -11,7 +11,7 @@ use axum::{
 use serde::Deserialize;
 
 use crate::config::CascadeMode;
-use crate::route::utils::{cascade_pull, cascade_push, session_delete};
+use crate::route::utils::{CascadeIssueError, cascade_pull, cascade_push, session_delete};
 use crate::store::{CascadeIntent, Server};
 use crate::{AppState, error::AppError, result::Result};
 
@@ -210,6 +210,10 @@ enum IntentOutcome {
     Dropped,
 }
 
+fn issue_error_is_terminal(error: &CascadeIssueError, was_healthy: bool) -> bool {
+    was_healthy && matches!(error, CascadeIssueError::SourceStreamGone)
+}
+
 /// Keeps every cascade intent's actual hop converged to the desired state:
 /// (re)issues the cascade with exponential backoff while the destination
 /// lacks a connected publisher for the stream, and runs the one-time
@@ -362,7 +366,7 @@ async fn supervise_intent(state: &AppState, intent: &mut CascadeIntent) -> Inten
         return IntentOutcome::Keep;
     }
     let mode = state.config.cascade.mode.clone();
-    let result = match mode {
+    let result: std::result::Result<(), CascadeIssueError> = match mode {
         CascadeMode::Push => {
             cascade_push(
                 state.config.http.public.clone(),
@@ -378,32 +382,44 @@ async fn supervise_intent(state: &AppState, intent: &mut CascadeIntent) -> Inten
             )
             .await
         }
-        CascadeMode::Pull => {
-            cascade_pull(
-                state.client.clone(),
-                src.clone(),
-                dst.clone(),
-                intent.stream.clone(),
-            )
-            .await
-        }
+        CascadeMode::Pull => cascade_pull(
+            state.client.clone(),
+            src.clone(),
+            dst.clone(),
+            intent.stream.clone(),
+        )
+        .await
+        .map_err(CascadeIssueError::Other),
     };
-    intent.attempts += 1;
-    intent.next_attempt = Instant::now() + retry_delay(intent.attempts);
     match result {
-        Ok(()) => info!(
-            "cascade {:?} issued: stream {}, {} -> {} (attempt {})",
-            mode, intent.stream, intent.src, intent.dst, intent.attempts
-        ),
-        Err(e) => error!(
-            "cascade {:?} issue error: stream {}, {} -> {}: {:?} (retry in {:?})",
-            mode,
-            intent.stream,
-            intent.src,
-            intent.dst,
-            e,
-            retry_delay(intent.attempts)
-        ),
+        Ok(()) => {
+            intent.attempts += 1;
+            intent.next_attempt = Instant::now() + retry_delay(intent.attempts);
+            info!(
+                "cascade {:?} issued: stream {}, {} -> {} (attempt {})",
+                mode, intent.stream, intent.src, intent.dst, intent.attempts
+            );
+        }
+        Err(error) if issue_error_is_terminal(&error, intent.was_healthy) => {
+            info!(
+                "cascade intent completed (source stream gone): stream {}, {} -> {}",
+                intent.stream, intent.src, intent.dst
+            );
+            return IntentOutcome::Dropped;
+        }
+        Err(error) => {
+            intent.attempts += 1;
+            intent.next_attempt = Instant::now() + retry_delay(intent.attempts);
+            error!(
+                "cascade {:?} issue error: stream {}, {} -> {}: {} (retry in {:?})",
+                mode,
+                intent.stream,
+                intent.src,
+                intent.dst,
+                error,
+                retry_delay(intent.attempts)
+            );
+        }
     }
     IntentOutcome::Keep
 }
@@ -551,5 +567,21 @@ mod tests {
         assert_eq!(retry_delay(2), CASCADE_RETRY_INITIAL * 2);
         assert_eq!(retry_delay(3), CASCADE_RETRY_INITIAL * 4);
         assert_eq!(retry_delay(100), CASCADE_RETRY_MAX);
+    }
+
+    #[test]
+    fn missing_source_is_terminal_only_after_the_hop_was_healthy() {
+        assert!(issue_error_is_terminal(
+            &CascadeIssueError::SourceStreamGone,
+            true
+        ));
+        assert!(!issue_error_is_terminal(
+            &CascadeIssueError::SourceStreamGone,
+            false
+        ));
+        assert!(!issue_error_is_terminal(
+            &CascadeIssueError::Other(anyhow::anyhow!("network")),
+            true
+        ));
     }
 }

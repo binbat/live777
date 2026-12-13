@@ -887,6 +887,152 @@ mod cascade_cluster {
         }
     }
 
+    /// Liveman replicas deliver cascade intents at least once. The source
+    /// live777 node owns idempotency: concurrent commands for the same
+    /// `(stream, target)` must converge on one outbound cascade session.
+    #[tokio::test]
+    async fn concurrent_identical_push_commands_create_one_cascade() {
+        init_test_environment();
+        let cluster = boot_cluster(CascadeMode::Push).await;
+        let stream = "idempotent-push";
+        let publisher = whip_publish(&cluster, "edge0", stream).await;
+        wait_liveman_sees(&cluster, stream).await;
+
+        let target_url = format!(
+            "http://{}{}",
+            cluster.liveman,
+            api::path::whip_with_node(stream, "cloud")
+        );
+        let source_url = format!("http://{}{}", cluster.edge0, api::path::cascade(stream));
+        let mut requests = tokio::task::JoinSet::new();
+        for _ in 0..20 {
+            let source_url = source_url.clone();
+            let target_url = target_url.clone();
+            requests.spawn(async move {
+                reqwest::Client::new()
+                    .post(source_url)
+                    .json(&api::request::Cascade {
+                        source_url: None,
+                        target_url: Some(target_url),
+                        token: None,
+                    })
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+            });
+        }
+        while let Some(result) = requests.join_next().await {
+            assert!(result.unwrap().is_success());
+        }
+
+        wait_until(
+            "one connected push cascade on the destination",
+            Duration::from_secs(15),
+            || async {
+                find_stream(&streams_of(cluster.cloud).await, stream).is_some_and(|stream| {
+                    stream.publish.sessions.iter().any(|publisher| {
+                        publisher.state == api::response::RTCPeerConnectionState::Connected
+                    })
+                })
+            },
+        )
+        .await;
+
+        let edge_streams = streams_of(cluster.edge0).await;
+        let edge_stream = find_stream(&edge_streams, stream).unwrap();
+        let active_matching = active_subs(edge_stream)
+            .into_iter()
+            .filter(|session| {
+                session
+                    .cascade
+                    .as_ref()
+                    .and_then(|cascade| cascade.target_url.as_deref())
+                    == Some(target_url.as_str())
+            })
+            .count();
+        assert_eq!(1, active_matching);
+
+        let _ = publisher.close().await;
+    }
+
+    #[tokio::test]
+    async fn push_idempotency_is_scoped_to_each_destination() {
+        init_test_environment();
+        let cluster = boot_cluster(CascadeMode::Push).await;
+        let stream = "two-push-targets";
+        let publisher = whip_publish(&cluster, "edge0", stream).await;
+        wait_liveman_sees(&cluster, stream).await;
+
+        let targets = [
+            format!(
+                "http://{}{}",
+                cluster.liveman,
+                api::path::whip_with_node(stream, "edge1")
+            ),
+            format!(
+                "http://{}{}",
+                cluster.liveman,
+                api::path::whip_with_node(stream, "cloud")
+            ),
+        ];
+        let source_url = format!("http://{}{}", cluster.edge0, api::path::cascade(stream));
+        let mut requests = tokio::task::JoinSet::new();
+        for target_url in targets.clone() {
+            let source_url = source_url.clone();
+            requests.spawn(async move {
+                reqwest::Client::new()
+                    .post(source_url)
+                    .json(&api::request::Cascade {
+                        source_url: None,
+                        target_url: Some(target_url),
+                        token: None,
+                    })
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+            });
+        }
+        while let Some(result) = requests.join_next().await {
+            assert!(result.unwrap().is_success());
+        }
+
+        for (address, target_url) in [cluster.edge1, cluster.cloud]
+            .into_iter()
+            .zip(targets.iter())
+        {
+            wait_until(
+                "each push destination has a connected publisher",
+                Duration::from_secs(15),
+                || async {
+                    find_stream(&streams_of(address).await, stream).is_some_and(|stream| {
+                        stream.publish.sessions.iter().any(|publisher| {
+                            publisher.state == api::response::RTCPeerConnectionState::Connected
+                        })
+                    })
+                },
+            )
+            .await;
+
+            let edge_streams = streams_of(cluster.edge0).await;
+            let edge_stream = find_stream(&edge_streams, stream).unwrap();
+            let matching = active_subs(edge_stream)
+                .into_iter()
+                .filter(|session| {
+                    session
+                        .cascade
+                        .as_ref()
+                        .and_then(|cascade| cascade.target_url.as_deref())
+                        == Some(target_url.as_str())
+                })
+                .count();
+            assert_eq!(1, matching);
+        }
+
+        let _ = publisher.close().await;
+    }
+
     /// A viewer that joins the cascade destination after the source node's
     /// startup PLI burst still needs a fresh keyframe. Its PLI/FIR must cross
     /// the cascade subscriber and reach the original WHIP publisher.

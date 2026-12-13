@@ -112,6 +112,11 @@ pub mod bridge;
 pub struct PeerForward {
     pub(crate) stream: String,
     publish_lock: Arc<Mutex<()>>,
+    /// Serializes one outbound cascade target per stream. Liveman delivers
+    /// intents at least once, so duplicate replicas must converge here at
+    /// the node that owns the actual WebRTC side effect.
+    #[cfg(feature = "cascade")]
+    cascade_push_locks: Arc<Mutex<std::collections::HashMap<String, Arc<Mutex<()>>>>>,
     pub(crate) internal: Arc<PeerForwardInternal>,
 }
 
@@ -174,6 +179,8 @@ impl PeerForward {
         PeerForward {
             stream: stream.to_string(),
             publish_lock: Arc::new(Mutex::new(())),
+            #[cfg(feature = "cascade")]
+            cascade_push_locks: Default::default(),
             internal: Arc::new(PeerForwardInternal::new(
                 stream,
                 ice_server,
@@ -817,6 +824,18 @@ impl PeerForward {
 
     #[cfg(feature = "cascade")]
     pub async fn subscribe_push(&self, dst: String, token: Option<String>) -> Result<String> {
+        let target_lock = self
+            .cascade_push_locks
+            .lock()
+            .await
+            .entry(dst.clone())
+            .or_default()
+            .clone();
+        let _target_guard = target_lock.lock().await;
+        if let Some(session_id) = self.internal.active_cascade_push_session(&dst).await {
+            return Ok(session_id);
+        }
+
         let media_info = MediaInfo {
             _codec: vec![],
             video_transceiver: (0, 1, false),

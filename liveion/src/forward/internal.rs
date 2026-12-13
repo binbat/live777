@@ -1007,6 +1007,29 @@ pub(crate) struct PeerForwardInternal {
 }
 
 impl PeerForwardInternal {
+    #[cfg(feature = "cascade")]
+    pub(crate) async fn active_cascade_push_session(&self, target: &str) -> Option<String> {
+        let subscribe_group = self.subscribe_group.read().await;
+        for subscribe in subscribe_group.iter() {
+            let Some(cascade) = subscribe.cascade.as_ref() else {
+                continue;
+            };
+            if cascade.target_url.as_deref() != Some(target) {
+                continue;
+            }
+            let state = subscribe.info().await.state;
+            if !matches!(
+                state,
+                RTCPeerConnectionState::Disconnected
+                    | RTCPeerConnectionState::Failed
+                    | RTCPeerConnectionState::Closed
+            ) {
+                return Some(subscribe.id.clone());
+            }
+        }
+        None
+    }
+
     pub(crate) fn new(
         stream: impl ToString,
         ice_server: Vec<RTCIceServer>,

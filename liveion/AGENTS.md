@@ -33,6 +33,14 @@ cleanup. Push mode normally targets liveman's alias-pinned WHIP proxy, so
 liveman supplies its first configured static `auth.tokens` credential for
 that re-entrant leg; token values must never be logged.
 
+Push cascade delivery is intentionally at-least-once. `PeerForward` owns
+idempotency at the side-effect seam: concurrent commands for the same
+`(stream, target_url)` serialize locally and reuse the active cascade
+subscriber, while different targets remain independent. Liveman therefore
+does not need a distributed execution lease; after a hop was healthy, a 404
+from the source node means the stream ended and the durable intent is
+removed without another retry.
+
 Subscriber PLI/FIR is application feedback, not connection-local control.
 `forward/subscribe_feedback.rs` marks only those inbound RTCP packets for
 application delivery; `SubscribeRTCPeerConnection` then relays them to the
