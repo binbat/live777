@@ -33,6 +33,16 @@ cleanup. Push mode normally targets liveman's alias-pinned WHIP proxy, so
 liveman supplies its first configured static `auth.tokens` credential for
 that re-entrant leg; token values must never be logged.
 
+Subscriber PLI/FIR is application feedback, not connection-local control.
+`forward/subscribe_feedback.rs` marks only those inbound RTCP packets for
+application delivery; `SubscribeRTCPeerConnection` then relays them to the
+original publisher with the current source SSRC. This mapping is refreshed
+on bind, unbind and simulcast-layer changes. The same path is required for a
+cascade subscriber: a viewer that joins the destination node after the
+cascade startup PLI burst must still be able to request an IDR from the
+browser publisher on the source node. Do not replace this with a longer
+startup timeout; it would only move the late-join failure window.
+
 ### Media statistics (issue #252)
 
 Per-track and per-session counters live in `forward/stats.rs`

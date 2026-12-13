@@ -21,15 +21,17 @@ mod common;
 
 #[cfg(feature = "cascade")]
 mod cascade_cluster {
+    use std::collections::VecDeque;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Once};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use tokio::net::TcpListener;
     use tokio::sync::{Notify, oneshot, watch};
     use webrtc::media_stream::MediaStreamTrack;
-    use webrtc::media_stream::track_local::TrackLocal;
     use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
+    use webrtc::media_stream::track_local::{TrackLocal, TrackLocalEvent};
     use webrtc::peer_connection::{
         MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
         RTCConfigurationBuilder, RTCIceGatheringState, RTCPeerConnectionState,
@@ -37,17 +39,91 @@ mod cascade_cluster {
     };
     use webrtc::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit};
 
+    use rtc::interceptor::{
+        Attribute, Interceptor, Packet as InterceptorPacket, Slot, StreamInfo, TaggedPacket,
+    };
+    use rtc::peer_connection::configuration::interceptor_registry::{
+        Registry, register_default_interceptors,
+    };
+    use rtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
+    use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
     use rtc::rtp::header::Header;
     use rtc::rtp::packet::Packet;
     use rtc::rtp_transceiver::rtp_sender::{
         RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
     };
+    use rtc::sansio::Protocol;
+    use rtc::shared::error::Error as RtcError;
 
     use liveman::config::{CascadeMode, CheckCascadeTickTime};
 
     use crate::common::shutdown_signal;
 
     static TRACING_INIT: Once = Once::new();
+
+    /// Deliver only downstream keyframe requests to the test publisher's
+    /// local track. The production peer installs the equivalent interceptor;
+    /// without it inbound RTCP stops at the end of rtc's interceptor chain.
+    struct KeyframeFeedbackToApplication {
+        read_queue: VecDeque<TaggedPacket>,
+        write_queue: VecDeque<TaggedPacket>,
+    }
+
+    impl KeyframeFeedbackToApplication {
+        fn new() -> Self {
+            Self {
+                read_queue: VecDeque::new(),
+                write_queue: VecDeque::new(),
+            }
+        }
+    }
+
+    impl Protocol<TaggedPacket, TaggedPacket, ()> for KeyframeFeedbackToApplication {
+        type Rout = TaggedPacket;
+        type Wout = TaggedPacket;
+        type Eout = ();
+        type Time = Instant;
+        type Error = RtcError;
+
+        fn handle_read(&mut self, mut msg: TaggedPacket) -> Result<(), Self::Error> {
+            if let InterceptorPacket::Rtcp(packets) = &msg.message.packet {
+                let requests = packets
+                    .iter()
+                    .filter(|packet| {
+                        let any = packet.as_any();
+                        any.is::<PictureLossIndication>() || any.is::<FullIntraRequest>()
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if !requests.is_empty() {
+                    msg.message.packet = InterceptorPacket::Rtcp(requests);
+                    msg.message.add(Attribute::DeliverToApplication);
+                }
+            }
+            self.read_queue.push_back(msg);
+            Ok(())
+        }
+
+        fn poll_read(&mut self) -> Option<Self::Rout> {
+            self.read_queue.pop_front()
+        }
+
+        fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
+            self.write_queue.push_back(msg);
+            Ok(())
+        }
+
+        fn poll_write(&mut self) -> Option<Self::Wout> {
+            self.write_queue.pop_front()
+        }
+    }
+
+    impl Interceptor for KeyframeFeedbackToApplication {
+        fn bind_local_stream(&mut self, _info: &StreamInfo) {}
+        fn unbind_local_stream(&mut self, _info: &StreamInfo) {}
+        fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
+        fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
+    }
 
     fn init_test_environment() {
         TRACING_INIT.call_once(|| {
@@ -256,9 +332,12 @@ mod cascade_cluster {
         });
         let mut media_engine = MediaEngine::default();
         media_engine.register_default_codecs().unwrap();
+        let registry = register_default_interceptors(Registry::new(), &mut media_engine).unwrap();
+        let registry = registry.with(Slot::from(1000), KeyframeFeedbackToApplication::new());
         let peer: Arc<dyn PeerConnection> = Arc::new(
             PeerConnectionBuilder::<SocketAddr>::new()
                 .with_media_engine(media_engine)
+                .with_interceptor_registry(registry)
                 .with_handler(handler)
                 .with_udp_addrs(livetwo::utils::webrtc::ice_udp_addrs())
                 .with_configuration(RTCConfigurationBuilder::new().build())
@@ -361,7 +440,11 @@ mod cascade_cluster {
 
     /// The camera: a WHIP publisher pinned to its edge node through liveman,
     /// so a new stream can never land on the cloud directly.
-    async fn whip_publish(cluster: &Cluster, alias: &str, stream: &str) -> Arc<dyn PeerConnection> {
+    async fn whip_publish_with_track(
+        cluster: &Cluster,
+        alias: &str,
+        stream: &str,
+    ) -> (Arc<dyn PeerConnection>, Arc<dyn TrackLocal>) {
         let (peer, state_rx, gather_complete) = build_peer().await;
         let track: Arc<dyn TrackLocal> = Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
             stream.to_string(),
@@ -408,6 +491,7 @@ mod cascade_cluster {
         // Pump dummy VP8 packets so codec-readiness checks (WHEP sources,
         // subscriber answers) see real media. Stops on its own when the
         // peer closes (writes start failing).
+        let pump_track = track.clone();
         tokio::spawn(async move {
             let mut sequence_number: u16 = 0;
             let mut timestamp: u32 = 0;
@@ -425,7 +509,7 @@ mod cascade_cluster {
                     // the SFU forwards RTP without parsing the payload.
                     payload: vec![0x10, 0x80, 0x01, 0x02, 0x03, 0x04].into(),
                 };
-                if track.write_rtp(packet).await.is_err() {
+                if pump_track.write_rtp(packet).await.is_err() {
                     break;
                 }
                 sequence_number = sequence_number.wrapping_add(1);
@@ -433,7 +517,11 @@ mod cascade_cluster {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         });
-        peer
+        (peer, track)
+    }
+
+    async fn whip_publish(cluster: &Cluster, alias: &str, stream: &str) -> Arc<dyn PeerConnection> {
+        whip_publish_with_track(cluster, alias, stream).await.0
     }
 
     async fn streams_of(addr: SocketAddr) -> Vec<api::response::Stream> {
@@ -795,6 +883,67 @@ mod cascade_cluster {
         .await;
 
         for peer in [publisher, direct_viewer, overflow_viewer] {
+            let _ = peer.close().await;
+        }
+    }
+
+    /// A viewer that joins the cascade destination after the source node's
+    /// startup PLI burst still needs a fresh keyframe. Its PLI/FIR must cross
+    /// the cascade subscriber and reach the original WHIP publisher.
+    #[tokio::test]
+    async fn cascade_push_relays_late_viewer_keyframe_requests() {
+        init_test_environment();
+        let cluster = boot_cluster(CascadeMode::Push).await;
+        let stream = "late-viewer-keyframe";
+        let (publisher, publisher_track) = whip_publish_with_track(&cluster, "edge0", stream).await;
+        let keyframe_requests = Arc::new(AtomicU64::new(0));
+        let keyframe_requests_task = keyframe_requests.clone();
+        tokio::spawn(async move {
+            while let Some(event) = publisher_track.poll().await {
+                let TrackLocalEvent::OnRtcpPacket(packets) = event else {
+                    continue;
+                };
+                let count = packets
+                    .iter()
+                    .filter(|packet| {
+                        let any = packet.as_any();
+                        any.is::<PictureLossIndication>() || any.is::<FullIntraRequest>()
+                    })
+                    .count() as u64;
+                keyframe_requests_task.fetch_add(count, Ordering::Relaxed);
+            }
+        });
+
+        wait_liveman_sees(&cluster, stream).await;
+        let (direct_viewer, _) = whep_viewer(&cluster, stream, "direct-viewer").await;
+        let (overflow_viewer, _) = whep_viewer(&cluster, stream, "overflow-viewer").await;
+        wait_until(
+            "push cascade is connected before the late viewer",
+            Duration::from_secs(15),
+            || async {
+                find_stream(&streams_of(cluster.cloud).await, stream).is_some_and(|stream| {
+                    stream.publish.sessions.iter().any(|publisher| {
+                        publisher.state == api::response::RTCPeerConnectionState::Connected
+                    })
+                })
+            },
+        )
+        .await;
+
+        // The source subscriber's startup requests end after 7.5 seconds.
+        // Reset after that window so the assertion can only be satisfied by
+        // feedback caused by the newly attached destination viewer.
+        tokio::time::sleep(Duration::from_secs(9)).await;
+        keyframe_requests.store(0, Ordering::Relaxed);
+        let (late_viewer, _) = whep_viewer(&cluster, stream, "late-viewer").await;
+        wait_until(
+            "late destination viewer keyframe request reaches original publisher",
+            Duration::from_secs(5),
+            || async { keyframe_requests.load(Ordering::Relaxed) > 0 },
+        )
+        .await;
+
+        for peer in [publisher, direct_viewer, overflow_viewer, late_viewer] {
             let _ = peer.close().await;
         }
     }

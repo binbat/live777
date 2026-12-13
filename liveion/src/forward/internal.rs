@@ -2521,6 +2521,14 @@ impl PeerForwardInternal {
         configure_simulcast_extension_headers(&mut m)?;
         let registry = configure_twcc_sender_only(registry, &mut m)?;
 
+        // Last on the inbound RTCP path: after NACK/TWCC/RR interceptors
+        // have observed their packets, surface only PLI/FIR to the local
+        // sender track so the SFU can relay keyframe requests upstream.
+        let registry = registry.with(
+            rtc::interceptor::Slot::from(1000),
+            super::subscribe_feedback::SubscribeFeedbackInterceptor::new(),
+        );
+
         // Wire-most slot: tap inbound subscriber feedback (NACK / RR /
         // TWCC / PLI) into per-subscriber quality counters for the
         // adaptive-bitrate controller (issue #409), also mirrored into the

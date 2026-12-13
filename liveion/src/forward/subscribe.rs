@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use chrono::Utc;
 use rtc::rtp_transceiver::PayloadType;
@@ -10,7 +11,7 @@ use tokio::time::{Duration, Instant, sleep};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use webrtc::data_channel::DataChannel;
-use webrtc::media_stream::track_local::TrackLocal;
+use webrtc::media_stream::track_local::{TrackLocal, TrackLocalEvent};
 use webrtc::peer_connection::{PeerConnection, RTCPeerConnectionState};
 use webrtc::rtp_transceiver::RtpSender;
 
@@ -66,6 +67,10 @@ struct SubscribeForwardChannel {
     /// Per-session outbound counters, shared by the audio/video forward
     /// tasks of one subscriber.
     stats: Arc<MediaStats>,
+    /// SSRC of the publisher track currently bound to this outbound sender.
+    /// Downstream PLI/FIR names the rewritten sender SSRC, so the feedback
+    /// relay uses this mapping to address the original publisher track.
+    source_ssrc: Arc<AtomicU32>,
 }
 
 pub(crate) struct SubscribeRuntime {
@@ -126,6 +131,15 @@ impl SubscribeRTCPeerConnection {
                 continue;
             }
             let sender = sender.unwrap();
+            let source_ssrc = Arc::new(AtomicU32::new(0));
+            Self::spawn_keyframe_feedback_relay(
+                stream.clone(),
+                id.clone(),
+                kind,
+                sender.track().clone(),
+                publish_rtcp_sender.clone(),
+                source_ssrc.clone(),
+            );
             tokio::spawn(Self::sender_forward_rtp(
                 stream.clone(),
                 id.clone(),
@@ -141,6 +155,7 @@ impl SubscribeRTCPeerConnection {
                     connection_state_rx: connection_state_rx.clone(),
                     generation_id: runtime.generation_id,
                     stats: stats.clone(),
+                    source_ssrc,
                 },
             ));
         }
@@ -158,6 +173,46 @@ impl SubscribeRTCPeerConnection {
             cables_spawned: std::sync::atomic::AtomicBool::new(false),
             channels: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
+    }
+
+    fn spawn_keyframe_feedback_relay(
+        stream: String,
+        id: String,
+        kind: RtpCodecKind,
+        track: Arc<dyn TrackLocal>,
+        publish_rtcp_sender: broadcast::Sender<(RtcpMessage, u32)>,
+        source_ssrc: Arc<AtomicU32>,
+    ) {
+        if kind != RtpCodecKind::Video {
+            return;
+        }
+        tokio::spawn(async move {
+            while let Some(event) = track.poll().await {
+                let TrackLocalEvent::OnRtcpPacket(packets) = event else {
+                    continue;
+                };
+                let mapped_ssrc = source_ssrc.load(Ordering::Relaxed);
+                if mapped_ssrc == 0 {
+                    continue;
+                }
+                for packet in packets {
+                    let Some(message) = RtcpMessage::_from_rtcp_packet(packet) else {
+                        continue;
+                    };
+                    if publish_rtcp_sender.send((message, mapped_ssrc)).is_err() {
+                        debug!(
+                            "[{}] [{}] {} keyframe feedback relay stopped for source ssrc {}",
+                            stream, id, kind, mapped_ssrc
+                        );
+                        return;
+                    }
+                    debug!(
+                        "[{}] [{}] {} relayed downstream keyframe feedback to source ssrc {}",
+                        stream, id, kind, mapped_ssrc
+                    );
+                }
+            }
+        });
     }
 
     /// This session's own connection-state channel, used to gate data-channel
@@ -613,6 +668,9 @@ impl SubscribeRTCPeerConnection {
             source_codec = Some(bound.source_codec);
             selected_codec = Some(bound.selected_codec);
             publish_ssrc = Some(bound.publish_ssrc);
+            forward_channel
+                .source_ssrc
+                .store(bound.publish_ssrc, Ordering::Relaxed);
             transient_write_error_since = None;
         }
 
@@ -645,6 +703,7 @@ impl SubscribeRTCPeerConnection {
                                 &mut publish_ssrc,
                                 &mut transient_write_error_since,
                             );
+                            forward_channel.source_ssrc.store(0, Ordering::Relaxed);
                             continue;
                         }
 
@@ -694,6 +753,7 @@ impl SubscribeRTCPeerConnection {
                                 &mut publish_ssrc,
                                 &mut transient_write_error_since,
                             );
+                            forward_channel.source_ssrc.store(0, Ordering::Relaxed);
                         }
 
                         if current_rid.as_deref() == Some(constant::RID_DISABLE) {
@@ -711,6 +771,9 @@ impl SubscribeRTCPeerConnection {
                         source_codec = Some(bound.source_codec);
                         selected_codec = Some(bound.selected_codec);
                         publish_ssrc = Some(bound.publish_ssrc);
+                        forward_channel
+                            .source_ssrc
+                            .store(bound.publish_ssrc, Ordering::Relaxed);
                         transient_write_error_since = None;
                     }
                 }
@@ -897,6 +960,9 @@ impl SubscribeRTCPeerConnection {
                                                     &mut publish_ssrc,
                                                     &mut transient_write_error_since,
                                                 );
+                                                forward_channel
+                                                    .source_ssrc
+                                                    .store(0, Ordering::Relaxed);
                                             }
                                             // Nudge an immediate re-bind
                                             // attempt; if writes keep
@@ -980,6 +1046,7 @@ impl SubscribeRTCPeerConnection {
                                         &mut publish_ssrc,
                                         &mut transient_write_error_since,
                                     );
+                                    forward_channel.source_ssrc.store(0, Ordering::Relaxed);
                                 }
                                 let _ = forward_channel.publish_track_change_sender.send(());
                                 continue;
@@ -1030,6 +1097,7 @@ impl SubscribeRTCPeerConnection {
                                     source_codec = None;
                                     selected_codec = None;
                                     publish_ssrc = None;
+                                    forward_channel.source_ssrc.store(0, Ordering::Relaxed);
                                     pre_rid = Some(rid.clone());
                                     {
                                         let mut binding = track_binding_publish_rid.write().await;
@@ -1153,6 +1221,7 @@ impl SubscribeRTCPeerConnection {
                                 PublishTrackRemote::Virtual(v) => v.ssrc(),
                             };
                             publish_ssrc = Some(ssrc);
+                            forward_channel.source_ssrc.store(ssrc, Ordering::Relaxed);
 
                             let _ = forward_channel
                                 .publish_rtcp_sender

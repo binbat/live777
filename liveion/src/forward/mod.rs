@@ -91,6 +91,7 @@ mod publish;
 pub mod rtcp;
 pub(crate) mod stats;
 mod subscribe;
+mod subscribe_feedback;
 #[cfg(feature = "source")]
 pub(crate) mod subscribe_quality;
 
