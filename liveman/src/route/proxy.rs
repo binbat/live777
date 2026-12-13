@@ -341,21 +341,7 @@ pub(crate) async fn request_proxy(
     target: &Server,
 ) -> Result<Response> {
     Span::current().record("target_addr", target.url.clone());
-    let path = req.uri().path();
-    let path_query = req
-        .uri()
-        .path_and_query()
-        .map(|v| v.as_str())
-        .unwrap_or(path);
-    let uri = format!("{}{}", target.url, path_query);
-    *req.uri_mut() = Uri::try_from(uri).unwrap();
-    req.headers_mut().remove("Authorization");
-    if !target.token.is_empty() {
-        req.headers_mut().insert(
-            &header::AUTHORIZATION,
-            HeaderValue::from_str(&format!("Bearer {}", target.token))?,
-        );
-    };
+    retarget_request(&mut req, target)?;
 
     let (headers, body) = req.into_parts();
     use http_body_util::BodyExt;
@@ -370,6 +356,29 @@ pub(crate) async fn request_proxy(
         .map_err(|_| AppError::RequestProxyError)?;
     let res = http::Response::from(res);
     Ok(res.into_response())
+}
+
+fn retarget_request(req: &mut Request, target: &Server) -> Result<()> {
+    let path = req.uri().path();
+    let path_query = req
+        .uri()
+        .path_and_query()
+        .map(|v| v.as_str())
+        .unwrap_or(path);
+    let uri = format!("{}{}", target.url, path_query);
+    *req.uri_mut() = Uri::try_from(uri).unwrap();
+    // The incoming Host belongs to WOOM/Liveman. Keeping it while dialing a
+    // remote HTTPS node breaks virtual-host routing at the node's reverse
+    // proxy. Let reqwest derive Host from the rewritten absolute URI.
+    req.headers_mut().remove(header::HOST);
+    req.headers_mut().remove("Authorization");
+    if !target.token.is_empty() {
+        req.headers_mut().insert(
+            &header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {}", target.token))?,
+        );
+    };
+    Ok(())
 }
 
 async fn maximum_idle_node(
@@ -444,4 +453,36 @@ async fn maximum_idle_node(
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retargeting_removes_the_original_virtual_host() {
+        let mut request = Request::builder()
+            .uri("https://meet.example/whip/stream-1?nodes=media-cd")
+            .header(header::HOST, "meet.example")
+            .header(header::AUTHORIZATION, "Bearer browser-token")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let target = Server {
+            url: "https://media-cd.example:10443/live777".into(),
+            token: "node-token".into(),
+            ..Default::default()
+        };
+
+        retarget_request(&mut request, &target).unwrap();
+
+        assert_eq!(
+            request.uri(),
+            "https://media-cd.example:10443/live777/whip/stream-1?nodes=media-cd"
+        );
+        assert!(!request.headers().contains_key(header::HOST));
+        assert_eq!(
+            request.headers().get(header::AUTHORIZATION).unwrap(),
+            "Bearer node-token"
+        );
+    }
 }

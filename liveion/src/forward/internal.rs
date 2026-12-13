@@ -26,6 +26,7 @@ use rtc::peer_connection::configuration::interceptor_registry::{
     configure_twcc_receiver_only, configure_twcc_sender_only,
 };
 use rtc::peer_connection::configuration::media_engine::{MIME_TYPE_OPUS, MIME_TYPE_VP8};
+use rtc::peer_connection::transport::RTCIceCandidateType;
 use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
 };
@@ -34,7 +35,7 @@ use webrtc::media_stream::track_remote::TrackRemote;
 use webrtc::peer_connection::{
     MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
     RTCConfigurationBuilder, RTCIceCandidateInit, RTCIceGatheringState, RTCIceServer,
-    RTCPeerConnectionState, Registry, SettingEngineBuilder,
+    RTCPeerConnectionState, Registry, SettingEngine, SettingEngineBuilder,
 };
 use webrtc::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit, RtpSender};
 
@@ -49,6 +50,19 @@ use super::subscribe_quality::{self, SubscribeQualityInterceptor};
 use super::track::{PublishTrackRemote, SharedManualTwccFeedback};
 
 const CLOSED_SESSION_TTL_MS: i64 = 30_000;
+
+fn setting_engine(ice_lite: bool) -> SettingEngine {
+    let builder = SettingEngineBuilder::new()
+        .with_multicast_dns_mode(MulticastDnsMode::Disabled)
+        .with_lite(ice_lite);
+    let nat_ips = api::webrtc::resolve_webrtc_nat_1to1_ips();
+    let builder = if nat_ips.is_empty() {
+        builder
+    } else {
+        builder.with_nat_1to1_ips(nat_ips, RTCIceCandidateType::Host)
+    };
+    builder.build()
+}
 
 fn video_rtcp_feedback() -> Vec<rtc::rtp_transceiver::rtp_sender::RTCPFeedback> {
     vec![
@@ -2191,10 +2205,7 @@ impl PeerForwardInternal {
         );
         *self.rtcp_egress_counters.lock().unwrap() = Some(egress_counters);
 
-        let s = SettingEngineBuilder::new()
-            .with_multicast_dns_mode(MulticastDnsMode::Disabled)
-            .with_lite(self.ice_lite)
-            .build();
+        let s = setting_engine(self.ice_lite);
 
         // ICE Lite agents gather host candidates only (RFC 8445 section 2.7),
         // so configured ICE servers must not reach the agent: rtc rejects
@@ -2530,10 +2541,7 @@ impl PeerForwardInternal {
             )
         };
 
-        let s = SettingEngineBuilder::new()
-            .with_multicast_dns_mode(MulticastDnsMode::Disabled)
-            .with_lite(self.ice_lite)
-            .build();
+        let s = setting_engine(self.ice_lite);
 
         // ICE Lite agents gather host candidates only (RFC 8445 section 2.7),
         // so configured ICE servers must not reach the agent: rtc rejects

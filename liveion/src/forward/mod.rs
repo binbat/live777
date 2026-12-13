@@ -487,8 +487,9 @@ impl PeerForward {
                 Client::get_authorization_header_map(token.clone())?,
             );
 
+            let local_sdp = rewrite_local_sdp_for_nat(&description.sdp);
             let (target_sdp, _) = client
-                .wish(description.sdp.clone())
+                .wish(local_sdp)
                 .await
                 .map_err(AppError::InternalServerError)?;
             let _ = peer.set_remote_description(target_sdp).await;
@@ -845,7 +846,8 @@ impl PeerForward {
                 Client::get_authorization_header_map(token.clone())?,
             );
 
-            let (target_sdp, _) = client.wish(description.sdp.clone()).await.map_err(|err| {
+            let local_sdp = rewrite_local_sdp_for_nat(&description.sdp);
+            let (target_sdp, _) = client.wish(local_sdp).await.map_err(|err| {
                 error!("cascade push dst: {}, err: {}", dst, err);
                 AppError::InternalServerError(err)
             })?;
@@ -971,12 +973,69 @@ async fn peer_complete(
         }
     }
 
-    let description = peer
+    let mut description = peer
         .local_description()
         .await
         .ok_or(anyhow::anyhow!("failed to get local description"))?;
+    description.sdp = rewrite_local_sdp_for_nat(&description.sdp);
 
     Ok(description)
+}
+
+fn rewrite_local_sdp_for_nat(sdp: &str) -> String {
+    rewrite_nat_1to1_host_candidates(sdp, &api::webrtc::resolve_webrtc_nat_1to1_ips())
+}
+
+fn rewrite_nat_1to1_host_candidates(sdp: &str, external_ips: &[String]) -> String {
+    let external_v4 = external_ips
+        .iter()
+        .find_map(|value| value.parse::<IpAddr>().ok().filter(IpAddr::is_ipv4));
+    let external_v6 = external_ips
+        .iter()
+        .find_map(|value| value.parse::<IpAddr>().ok().filter(IpAddr::is_ipv6));
+    if external_v4.is_none() && external_v6.is_none() {
+        return sdp.to_owned();
+    }
+
+    sdp.split_inclusive('\n')
+        .map(|line| {
+            let newline = if line.ends_with("\r\n") {
+                "\r\n"
+            } else if line.ends_with('\n') {
+                "\n"
+            } else {
+                ""
+            };
+            let content = line.trim_end_matches(['\r', '\n']);
+            if !content.starts_with("a=candidate:") {
+                return line.to_owned();
+            }
+
+            let mut fields = content
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            if fields.get(6).map(String::as_str) != Some("typ")
+                || fields.get(7).map(String::as_str) != Some("host")
+            {
+                return line.to_owned();
+            }
+            let Some(candidate_ip) = fields.get(4).and_then(|value| value.parse::<IpAddr>().ok())
+            else {
+                return line.to_owned();
+            };
+            let replacement = if candidate_ip.is_ipv4() {
+                external_v4.as_ref()
+            } else {
+                external_v6.as_ref()
+            };
+            let Some(replacement) = replacement else {
+                return line.to_owned();
+            };
+            fields[4] = replacement.to_string();
+            format!("{}{}", fields.join(" "), newline)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1286,7 +1345,10 @@ impl PeerForward {
 mod test {
     use crate::forward::PeerForward;
     use crate::forward::parse_ice_candidate;
-    use crate::forward::{sdp_has_ice_candidate, strip_unusable_remote_ice_candidates};
+    use crate::forward::{
+        rewrite_nat_1to1_host_candidates, sdp_has_ice_candidate,
+        strip_unusable_remote_ice_candidates,
+    };
     use rtc::media_stream::MediaStreamTrack;
     use rtc::peer_connection::configuration::interceptor_registry::{
         configure_nack, configure_rtcp_reports, configure_simulcast_extension_headers,
@@ -1398,6 +1460,25 @@ a=end-of-candidates";
             "v=0\na=candidate:1 1 udp 2122260223 127.0.0.1 5000 typ host\n"
         ));
         assert!(!sdp_has_ice_candidate("v=0\na=end-of-candidates\n"));
+    }
+
+    #[test]
+    fn nat_mapping_rewrites_host_candidates_by_address_family() {
+        let sdp = "v=0\r\n\
+a=candidate:1 1 udp 2130706431 10.6.0.4 53151 typ host\r\n\
+a=candidate:2 1 udp 2130706431 fd00::4 53152 typ host\r\n\
+a=candidate:3 1 udp 1694498815 203.0.113.8 3478 typ srflx raddr 10.6.0.4 rport 53151\r\n\
+a=end-of-candidates\r\n";
+
+        let rewritten = rewrite_nat_1to1_host_candidates(
+            sdp,
+            &["139.155.152.145".into(), "2001:db8::145".into()],
+        );
+
+        assert!(rewritten.contains("139.155.152.145 53151 typ host"));
+        assert!(rewritten.contains("2001:db8::145 53152 typ host"));
+        assert!(rewritten.contains("203.0.113.8 3478 typ srflx raddr 10.6.0.4"));
+        assert!(!rewritten.contains("10.6.0.4 53151 typ host"));
     }
 
     /// A declared cable with `create = true` makes the server create the

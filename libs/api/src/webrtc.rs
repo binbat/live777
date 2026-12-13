@@ -5,6 +5,29 @@ const LOOPBACK_WEBRTC_ICE_UDP_ADDR: &str = "127.0.0.1:0";
 const WEBRTC_ICE_UDP_ADDRS_ENV: &str = "LIVE777_WEBRTC_ICE_UDP_ADDRS";
 const LEGACY_WEBRTC_ICE_UDP_ADDR_ENV: &str = "LIVE777_WEBRTC_ICE_UDP_ADDR";
 const LEGACY_LIVETWO_WEBRTC_ICE_UDP_ADDR_ENV: &str = "LIVETWO_WEBRTC_ICE_UDP_ADDR";
+const WEBRTC_NAT_1TO1_IPS_ENV: &str = "LIVE777_WEBRTC_NAT_1TO1_IPS";
+
+pub fn resolve_webrtc_nat_1to1_ips() -> Vec<String> {
+    std::env::var(WEBRTC_NAT_1TO1_IPS_ENV)
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|raw| {
+            let value = raw.trim();
+            match value.parse::<IpAddr>() {
+                Ok(ip) if !ip.is_unspecified() => Some(ip.to_string()),
+                Ok(_) => {
+                    tracing::warn!("Ignoring unspecified WebRTC NAT 1:1 IP '{value}'");
+                    None
+                }
+                Err(error) if !value.is_empty() => {
+                    tracing::warn!("Ignoring invalid WebRTC NAT 1:1 IP '{value}': {error}");
+                    None
+                }
+                Err(_) => None,
+            }
+        })
+        .collect()
+}
 
 pub fn resolve_webrtc_ice_udp_addrs(configured: Option<Vec<String>>) -> Vec<SocketAddr> {
     let raw_addrs = std::env::var(WEBRTC_ICE_UDP_ADDRS_ENV)
@@ -195,6 +218,28 @@ mod tests {
                 ]
             );
         });
+    }
+
+    #[test]
+    fn parses_public_nat_mapping_ips_and_rejects_non_ips() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let name = "LIVE777_WEBRTC_NAT_1TO1_IPS";
+        let previous = std::env::var(name).ok();
+        unsafe {
+            std::env::set_var(name, "139.155.152.145, invalid, 2001:db8::1");
+        }
+
+        assert_eq!(
+            resolve_webrtc_nat_1to1_ips(),
+            vec!["139.155.152.145".to_string(), "2001:db8::1".to_string()]
+        );
+
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
     }
 
     #[test]
