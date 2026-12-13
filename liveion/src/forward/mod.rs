@@ -1287,6 +1287,7 @@ mod test {
     use crate::forward::PeerForward;
     use crate::forward::parse_ice_candidate;
     use crate::forward::{sdp_has_ice_candidate, strip_unusable_remote_ice_candidates};
+    use rtc::ice::mdns::MulticastDnsMode;
     use rtc::media_stream::MediaStreamTrack;
     use rtc::peer_connection::configuration::interceptor_registry::{
         configure_nack, configure_rtcp_reports, configure_simulcast_extension_headers,
@@ -1296,13 +1297,15 @@ mod test {
     use rtc::rtp_transceiver::rtp_sender::{
         RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
     };
+    use rtc::stun::message::{BINDING_SUCCESS, Message as StunMessage, Setter as StunSetter};
+    use rtc::stun::xoraddr::XorMappedAddress;
     use sdp::extmap::TRANSPORT_CC_URI;
     use std::sync::Arc;
     use webrtc::data_channel::DataChannel;
     use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
     use webrtc::peer_connection::{
         MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
-        RTCConfigurationBuilder, Registry,
+        RTCConfigurationBuilder, RTCIceServer, Registry, SettingEngineBuilder,
     };
 
     #[derive(Clone)]
@@ -1462,11 +1465,11 @@ a=end-of-candidates";
             !dc.ordered().await.unwrap(),
             "configured ordered=false lost"
         );
-        // Known limitation of the rtc accept path: the reliability parameter
-        // is not surfaced on the accepted side, even though it applies to the
-        // wire. Pinned here so an upstream fix turns this into a failure to
-        // revisit.
-        assert_eq!(dc.max_retransmits().await.unwrap(), None);
+        assert_eq!(
+            dc.max_retransmits().await.unwrap(),
+            Some(0),
+            "configured max_retransmits=0 lost"
+        );
 
         forward.remove_peer(session).await?;
         offer_peer.close().await?;
@@ -2124,6 +2127,174 @@ a=end-of-candidates";
                 .is_none()
         );
         assert!(forward.internal.publish_is_some().await);
+        Ok(())
+    }
+
+    fn build_stun_binding_response(
+        req_bytes: &[u8],
+        peer: std::net::SocketAddr,
+    ) -> Option<Vec<u8>> {
+        let mut req = StunMessage::new();
+        req.raw = req_bytes.to_vec();
+        req.decode().ok()?;
+        let mut resp = StunMessage::new();
+        let setters: Vec<Box<dyn StunSetter>> = vec![
+            Box::new(req.transaction_id),
+            Box::new(BINDING_SUCCESS),
+            Box::new(XorMappedAddress {
+                ip: peer.ip(),
+                port: peer.port(),
+            }),
+        ];
+        resp.build(&setters).ok()?;
+        Some(resp.raw)
+    }
+
+    async fn spawn_mock_stun_server() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            while let Ok((len, peer)) = socket.recv_from(&mut buf).await {
+                if let Some(raw) = build_stun_binding_response(&buf[..len], peer) {
+                    let _ = socket.send_to(&raw, peer).await;
+                }
+            }
+        });
+        (addr, handle)
+    }
+
+    /// Regression for live777#499: a full-ICE answerer with an IPv6 host
+    /// address and credentials on a `stun:` entry must still complete
+    /// gathering quickly and include both `host` and `srflx` candidates in the
+    /// answer SDP.
+    #[tokio::test]
+    async fn peer_complete_gathers_srflx_with_ipv6_socket_and_credentials()
+    -> crate::result::Result<()> {
+        let (stun_addr, stun_task) = spawn_mock_stun_server().await;
+        let (offer_peer, offer) = new_offer_peer("ice-499-srflx").await?;
+
+        let mut udp_addrs: Vec<std::net::SocketAddr> = vec!["127.0.0.1:0".parse().unwrap()];
+        if std::net::UdpSocket::bind("[::1]:0").is_ok() {
+            udp_addrs.push("[::1]:0".parse().unwrap());
+        }
+
+        let config = RTCConfigurationBuilder::new()
+            .with_ice_servers(vec![RTCIceServer {
+                urls: vec![format!("stun:{stun_addr}")],
+                username: "u".to_owned(),
+                credential: "p".to_owned(),
+            }])
+            .build();
+
+        let setting_engine = SettingEngineBuilder::new()
+            .with_multicast_dns_mode(MulticastDnsMode::Disabled)
+            .with_lite(false)
+            .build();
+
+        let gather_complete = std::sync::Arc::new(tokio::sync::Notify::new());
+        let answer_peer: std::sync::Arc<dyn PeerConnection> = std::sync::Arc::new(
+            PeerConnectionBuilder::<std::net::SocketAddr>::new()
+                .with_media_engine(MediaEngine::default())
+                .with_setting_engine(setting_engine)
+                .with_handler(std::sync::Arc::new(GatherCompleteHandler(
+                    gather_complete.clone(),
+                )))
+                .with_configuration(config)
+                .with_udp_addrs(udp_addrs)
+                .build()
+                .await?,
+        );
+
+        let started = std::time::Instant::now();
+        let answer = super::peer_complete(offer, answer_peer.clone(), gather_complete).await?;
+
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "gathering should complete before the 3s fallback deadline, took {:?}:\n{}",
+            started.elapsed(),
+            answer.sdp
+        );
+        assert!(
+            answer.sdp.contains("typ host") && answer.sdp.contains("typ srflx"),
+            "expected answer SDP to include both host and srflx candidates:\n{}",
+            answer.sdp
+        );
+
+        answer_peer.close().await?;
+        offer_peer.close().await?;
+        stun_task.abort();
+        Ok(())
+    }
+
+    /// Regression for live777#499: a silent/black-holed TURN server must not
+    /// suppress `srflx` candidates gathered from a reachable STUN server.
+    #[tokio::test]
+    async fn peer_complete_preserves_srflx_when_another_server_is_silent()
+    -> crate::result::Result<()> {
+        let (stun_addr, stun_task) = spawn_mock_stun_server().await;
+        let silent_socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent_addr = silent_socket.local_addr().unwrap();
+        let silent_task = tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            while silent_socket.recv_from(&mut buf).await.is_ok() {}
+        });
+
+        let (offer_peer, offer) = new_offer_peer("ice-499-silent-turn").await?;
+
+        let config = RTCConfigurationBuilder::new()
+            .with_ice_servers(vec![
+                RTCIceServer {
+                    urls: vec![format!("stun:{stun_addr}")],
+                    username: String::new(),
+                    credential: String::new(),
+                },
+                RTCIceServer {
+                    urls: vec![format!("turn:{silent_addr}?transport=udp")],
+                    username: "u".to_owned(),
+                    credential: "p".to_owned(),
+                },
+            ])
+            .build();
+
+        let setting_engine = SettingEngineBuilder::new()
+            .with_multicast_dns_mode(MulticastDnsMode::Disabled)
+            .with_lite(false)
+            .build();
+
+        let gather_complete = std::sync::Arc::new(tokio::sync::Notify::new());
+        let answer_peer: std::sync::Arc<dyn PeerConnection> = std::sync::Arc::new(
+            PeerConnectionBuilder::<std::net::SocketAddr>::new()
+                .with_media_engine(MediaEngine::default())
+                .with_setting_engine(setting_engine)
+                .with_handler(std::sync::Arc::new(GatherCompleteHandler(
+                    gather_complete.clone(),
+                )))
+                .with_configuration(config)
+                .with_udp_addrs(vec!["127.0.0.1:0".parse().unwrap()])
+                .build()
+                .await?,
+        );
+
+        let started = std::time::Instant::now();
+        let answer = super::peer_complete(offer, answer_peer.clone(), gather_complete).await?;
+
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "peer_complete should be bounded by the 3s fallback deadline, took {:?}:\n{}",
+            started.elapsed(),
+            answer.sdp
+        );
+        assert!(
+            answer.sdp.contains("typ host") && answer.sdp.contains("typ srflx"),
+            "expected answer SDP to preserve host and srflx candidates despite silent TURN:\n{}",
+            answer.sdp
+        );
+
+        answer_peer.close().await?;
+        offer_peer.close().await?;
+        stun_task.abort();
+        silent_task.abort();
         Ok(())
     }
 }

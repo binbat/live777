@@ -254,6 +254,7 @@ fn spawn_disconnected_watchdog(
     internal: &std::sync::Weak<PeerForwardInternal>,
 ) {
     let mut state_rx = connection_state_tx.subscribe();
+    let connection_state_tx = connection_state_tx.clone();
     let peer = Arc::downgrade(peer);
     let internal = internal.clone();
     tokio::spawn(async move {
@@ -277,6 +278,7 @@ fn spawn_disconnected_watchdog(
             );
             if let Some(peer) = peer.upgrade() {
                 let _ = peer.close().await;
+                let _ = connection_state_tx.send(RTCPeerConnectionState::Closed);
                 if let Some(internal) = internal.upgrade() {
                     let result = match role {
                         "publish" => internal.remove_publish(peer).await,
@@ -312,10 +314,12 @@ fn spawn_disconnected_watchdog(
 fn spawn_establish_watchdog(
     stream: String,
     role: &'static str,
-    mut connection_state_rx: watch::Receiver<RTCPeerConnectionState>,
+    connection_state_tx: &watch::Sender<RTCPeerConnectionState>,
     peer: &Arc<dyn PeerConnection>,
     internal: &std::sync::Weak<PeerForwardInternal>,
 ) {
+    let mut connection_state_rx = connection_state_tx.subscribe();
+    let connection_state_tx = connection_state_tx.clone();
     let peer = Arc::downgrade(peer);
     let internal = internal.clone();
     tokio::spawn(async move {
@@ -341,6 +345,7 @@ fn spawn_establish_watchdog(
             );
             if let Some(peer) = peer.upgrade() {
                 let _ = peer.close().await;
+                let _ = connection_state_tx.send(RTCPeerConnectionState::Closed);
                 if let Some(internal) = internal.upgrade() {
                     // Idempotent no-op when another path already removed (or,
                     // for publish, replaced) the session.
@@ -1961,6 +1966,14 @@ impl PeerForwardInternal {
                     "A connection has already been established",
                 ));
             }
+            if matches!(
+                *connection_state_rx.borrow(),
+                RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed
+            ) {
+                return Err(AppError::throw(
+                    "publish peer connection already failed or closed before registration",
+                ));
+            }
 
             let publish_peer = PublishRTCPeerConnection::new(
                 self.stream.clone(),
@@ -2248,7 +2261,7 @@ impl PeerForwardInternal {
         spawn_establish_watchdog(
             self.stream.clone(),
             "publish",
-            connection_state_rx.clone(),
+            &handler.connection_state_tx,
             &peer,
             &handler.internal,
         );
@@ -2580,7 +2593,7 @@ impl PeerForwardInternal {
         spawn_establish_watchdog(
             self.stream.clone(),
             "subscribe",
-            connection_state_rx.clone(),
+            &handler.connection_state_tx,
             &peer,
             &handler.internal,
         );
@@ -2787,6 +2800,16 @@ impl PeerForwardInternal {
         connection_state_rx: watch::Receiver<RTCPeerConnectionState>,
         session_id: String,
     ) -> Result<String> {
+        if matches!(
+            *connection_state_rx.borrow(),
+            RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed
+        ) {
+            return Err(AppError::throw(
+                "subscribe peer connection already failed or closed before registration",
+            ));
+        }
+        let pre_reg_state_rx = connection_state_rx.clone();
+
         let transceivers = peer.get_transceivers().await;
 
         let mut video_sender = None;
@@ -2830,11 +2853,21 @@ impl PeerForwardInternal {
             )
             .await;
 
+            let mut subscribe_group = self.subscribe_group.write().await;
+            if matches!(
+                *pre_reg_state_rx.borrow(),
+                RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed
+            ) {
+                return Err(AppError::throw(
+                    "subscribe peer connection already failed or closed before registration",
+                ));
+            }
             #[cfg(feature = "usage")]
             if let Some(usage) = self.usage.lock().unwrap().as_ref() {
                 usage.track(&session_id, &self.stream, "whep", &peer, cascade.as_ref());
             }
-            self.subscribe_group.write().await.push(s);
+            subscribe_group.push(s);
+            drop(subscribe_group);
             *self.subscribe_leave_at.write().await = 0;
         }
 
@@ -3851,6 +3884,74 @@ mod dc_tests {
                 "bridge port still held after the hub was dropped"
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    // ── pre-registration terminal state guards (live777#499) ──────────────
+
+    struct NoopPeerHandler;
+
+    #[async_trait::async_trait]
+    impl PeerConnectionEventHandler for NoopPeerHandler {}
+
+    #[tokio::test]
+    async fn pre_registration_failed_or_closed_peer_is_rejected() {
+        for terminal in [
+            RTCPeerConnectionState::Failed,
+            RTCPeerConnectionState::Closed,
+        ] {
+            let (lifecycle_tx, _rx) = broadcast::channel(4);
+            let internal = PeerForwardInternal::new(
+                "test-pre-reg",
+                vec![],
+                vec![],
+                true,
+                Arc::new(crate::stream::cable::CableHub::bare()),
+                api::strategy::Strategy::default(),
+                lifecycle_tx,
+            );
+            let peer: Arc<dyn PeerConnection> = Arc::new(
+                PeerConnectionBuilder::<std::net::SocketAddr>::new()
+                    .with_handler(Arc::new(NoopPeerHandler))
+                    .with_udp_addrs(vec!["127.0.0.1:0".parse().unwrap()])
+                    .build()
+                    .await
+                    .unwrap(),
+            );
+            let (state_tx, state_rx) = watch::channel(RTCPeerConnectionState::New);
+            state_tx.send(terminal).unwrap();
+
+            assert!(
+                internal
+                    .set_publish(peer.clone(), None, state_rx.clone())
+                    .await
+                    .is_err(),
+                "set_publish must reject a peer already in {terminal}"
+            );
+            assert!(!internal.publish_is_some().await);
+
+            let media_info = super::super::media::MediaInfo {
+                _codec: vec![],
+                video_transceiver: (0, 0, false),
+                audio_transceiver: (0, 0),
+                has_data_channel: false,
+            };
+            assert!(
+                internal
+                    .add_subscribe(
+                        peer.clone(),
+                        None,
+                        media_info,
+                        state_rx,
+                        "sess-pre-reg".to_string(),
+                    )
+                    .await
+                    .is_err(),
+                "add_subscribe must reject a peer already in {terminal}"
+            );
+            assert!(!internal.has_subscribers().await);
+
+            let _ = peer.close().await;
         }
     }
 }
