@@ -846,6 +846,7 @@ mod tests {
             "mic-inject",
             vec![],
             vec![],
+            None,
             true,
             std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
             api::strategy::Strategy::default(),

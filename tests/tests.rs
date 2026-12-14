@@ -69,6 +69,172 @@ fn liveion_test_environment_pins_webrtc_ice_to_loopback() {
     );
 }
 
+/// Single-port mux mode (`[webrtc] ice_udp_mux`): one fixed UDP port carries the
+/// publisher AND two subscribers — three server-side sessions on one socket. With
+/// per-connection binds a fixed port fails the second session with EADDRINUSE.
+///
+/// No encoder needed: the publisher is an SDP-file input fed hand-crafted H264
+/// RTP packets; the assertions are on session state and byte counters, which do
+/// not depend on the payloads being decodable.
+#[cfg(feature = "metrics")]
+#[tokio::test]
+async fn test_liveion_ice_udp_mux_single_port() {
+    init_liveion_test_environment();
+    METRICS_REGISTER.call_once(liveion::metrics_register);
+
+    // Reserve fixed ports, then hand them over: the test's point is that one
+    // *pinned* UDP port serves every session, so port 0 (ephemeral) is off.
+    let reserve = || {
+        std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    };
+    let mux_port = reserve();
+    let rtp_port = reserve();
+
+    let mut cfg = liveion::config::Config::default();
+    cfg.webrtc.ice_udp_mux = Some(format!("127.0.0.1:{mux_port}"));
+    let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+    let listener = TcpListener::bind(SocketAddr::new(ip, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(liveion::serve(cfg, listener, shutdown_signal()));
+
+    // SDP-file input: livetwo binds the RTP listen port from the SDP.
+    let sdp_path = std::env::temp_dir().join(format!("live777-mux-test-{rtp_port}.sdp"));
+    std::fs::write(
+        &sdp_path,
+        format!(
+            "v=0\n\
+             o=- 0 0 IN IP4 127.0.0.1\n\
+             s=H264 mux test\n\
+             c=IN IP4 127.0.0.1\n\
+             t=0 0\n\
+             m=video {rtp_port} RTP/AVP 96\n\
+             a=rtpmap:96 H264/90000\n"
+        ),
+    )
+    .unwrap();
+
+    let ct = CancellationToken::new();
+    let handle_whip = tokio::spawn(livetwo::whip::into(
+        ct.clone(),
+        sdp_path.to_string_lossy().to_string(),
+        format!("http://{addr}{}", api::path::whip("-")),
+        None,
+        None,
+        None,
+        "control".to_string(),
+        Vec::new(),
+    ));
+
+    // Feed plausible-looking H264 RTP (SPS then IDRs) into the SDP port.
+    let rtp_ct = ct.clone();
+    tokio::spawn(async move {
+        let socket = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let target = SocketAddr::new(ip, rtp_port);
+        let mut seq = 0u16;
+        let mut timestamp = 0u32;
+        // SPS/PPS bytes then an IDR, good enough for the SFU's packet path.
+        let payloads: [&[u8]; 3] = [
+            &[0x67, 0x42, 0x00, 0x1e],
+            &[0x68, 0xce, 0x06, 0xe2],
+            &[0x65, 0x88, 0x84, 0x21, 0xa0],
+        ];
+        let mut i = 0usize;
+        loop {
+            let mut packet = vec![
+                0x80,
+                96 | 0x80, // V=2, marker
+                (seq >> 8) as u8,
+                seq as u8,
+                (timestamp >> 24) as u8,
+                (timestamp >> 16) as u8,
+                (timestamp >> 8) as u8,
+                timestamp as u8,
+                0x77,
+                0x66,
+                0x55,
+                0x44, // SSRC
+            ];
+            packet.extend_from_slice(payloads[i % payloads.len()]);
+            if socket.send_to(&packet, target).await.is_err() {
+                return;
+            }
+            seq = seq.wrapping_add(1);
+            i += 1;
+            timestamp = timestamp.wrapping_add(3000);
+            tokio::select! {
+                _ = rtp_ct.cancelled() => return,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+            }
+        }
+    });
+
+    let mut handle_wheps = Vec::new();
+    for _ in 0..2 {
+        handle_wheps.push(tokio::spawn(livetwo::whep::from(
+            ct.clone(),
+            format!("rtp://{ip}"),
+            format!("http://{addr}{}", api::path::whep("-")),
+            None,
+            None,
+            None,
+            None,
+            "control".to_string(),
+            Vec::new(),
+        )));
+    }
+
+    // All three server-side sessions connect and move bytes, over the one port.
+    let mut ok = false;
+    for _ in 0..CONNECTION_WAIT_ATTEMPTS {
+        let body = reqwest::get(format!("http://{addr}{}", api::path::streams("")))
+            .await
+            .unwrap()
+            .json::<Vec<api::response::Stream>>()
+            .await
+            .unwrap_or_default();
+
+        if let Some(stream) = body.into_iter().find(|i| i.id == "-") {
+            let publish_connected = stream
+                .publish
+                .sessions
+                .first()
+                .is_some_and(|s| s.state == api::response::RTCPeerConnectionState::Connected);
+            let subscribers_connected = stream.subscribe.sessions.len() == 2
+                && stream
+                    .subscribe
+                    .sessions
+                    .iter()
+                    .all(|s| s.state == api::response::RTCPeerConnectionState::Connected);
+            let stats_ready = stream.stats.publish.bytes > 0 && stream.stats.subscribe.bytes > 0;
+            if publish_connected && subscribers_connected && stats_ready {
+                ok = true;
+                break;
+            }
+        }
+
+        if handle_whip.is_finished() || handle_wheps.iter().any(|h| h.is_finished()) {
+            panic!("WHIP/WHEP task exited before the muxed sessions connected");
+        }
+
+        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+    }
+
+    ct.cancel();
+    assert!(
+        ok,
+        "muxed sessions did not all connect within {}ms",
+        CONNECTION_WAIT_ATTEMPTS * 100
+    );
+}
+
 #[tokio::test]
 async fn test_liveion_simple() {
     let cfg = liveion::config::Config::default();

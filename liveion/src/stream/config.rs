@@ -7,6 +7,10 @@ use webrtc::peer_connection::RTCIceServer;
 pub struct ManagerConfig {
     pub ice_servers: Vec<RTCIceServer>,
     pub ice_udp_addrs: Vec<SocketAddr>,
+    /// Single shared WebRTC UDP listen address (single-port mux mode); when
+    /// set, sessions multiplex over one socket instead of per-connection binds
+    /// of `ice_udp_addrs`.
+    pub ice_udp_mux: Option<SocketAddr>,
     pub ice_lite: bool,
     pub stream: crate::config::StreamConfig,
     /// Global strategy (used directly and merged with per-stream overrides).
@@ -21,6 +25,11 @@ impl ManagerConfig {
             ice_udp_addrs: api::webrtc::resolve_webrtc_ice_udp_addrs(Some(
                 cfg.webrtc.ice_udp_addrs.clone(),
             )),
+            ice_udp_mux: cfg.webrtc.ice_udp_mux.and_then(|addr| {
+                addr.parse()
+                    .inspect_err(|e| tracing::error!("Invalid webrtc.ice_udp_mux {addr:?}: {e}"))
+                    .ok()
+            }),
             ice_lite: cfg.webrtc.ice_lite,
             stream: cfg.stream,
             strategy: cfg.strategy,

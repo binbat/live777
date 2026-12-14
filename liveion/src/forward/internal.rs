@@ -31,6 +31,7 @@ use rtc::rtp_transceiver::rtp_sender::{
 };
 use webrtc::data_channel::DataChannel;
 use webrtc::media_stream::track_remote::TrackRemote;
+use webrtc::peer_connection::transport::udp_mux::UDPMux;
 use webrtc::peer_connection::{
     MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
     RTCConfigurationBuilder, RTCIceCandidateInit, RTCIceGatheringState, RTCIceServer,
@@ -951,6 +952,9 @@ pub(crate) struct PeerForwardInternal {
     pub(crate) cables: Arc<crate::stream::cable::CableHub>,
     ice_server: Vec<RTCIceServer>,
     ice_udp_addrs: Vec<SocketAddr>,
+    /// Single shared UDP socket every server-side session multiplexes over
+    /// (`[webrtc] ice_udp_mux`); overrides `ice_udp_addrs` when set.
+    udp_mux: Option<Arc<dyn UDPMux>>,
     /// Server-side sessions run as an ICE Lite agent (RFC 8445 section 2.7):
     /// answer with `a=ice-lite`, respond to connectivity checks but never
     /// initiate them, so trickled client candidates the server cannot use
@@ -998,10 +1002,12 @@ pub(crate) struct PeerForwardInternal {
 }
 
 impl PeerForwardInternal {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         stream: impl ToString,
         ice_server: Vec<RTCIceServer>,
         ice_udp_addrs: Vec<SocketAddr>,
+        udp_mux: Option<Arc<dyn UDPMux>>,
         ice_lite: bool,
         cables: Arc<crate::stream::cable::CableHub>,
         strategy: api::strategy::Strategy,
@@ -1024,6 +1030,7 @@ impl PeerForwardInternal {
             cables,
             ice_server,
             ice_udp_addrs,
+            udp_mux,
             ice_lite,
             lifecycle_sender,
             publish_peer_ref: Mutex::new(None),
@@ -2244,17 +2251,21 @@ impl PeerForwardInternal {
             gather_complete: gather_complete.clone(),
             connection_state_tx,
         };
-        let peer: Arc<dyn PeerConnection> = Arc::new(
-            PeerConnectionBuilder::<std::net::SocketAddr>::new()
-                .with_media_engine(m)
-                .with_interceptor_registry(registry)
-                .with_setting_engine(s)
-                .with_handler(Arc::new(handler.clone()))
-                .with_udp_addrs(self.ice_udp_addrs.clone())
-                .with_configuration(config)
-                .build()
-                .await?,
-        );
+        let builder = PeerConnectionBuilder::<std::net::SocketAddr>::new()
+            .with_media_engine(m)
+            .with_interceptor_registry(registry)
+            .with_setting_engine(s)
+            .with_handler(Arc::new(handler.clone()))
+            .with_configuration(config);
+        // A configured UDP mux carries every session on one shared socket,
+        // demultiplexed by ICE ufrag. The builder treats `with_udp_addrs` and
+        // `with_udp_mux` as mutually exclusive (the mux owns the socket), so
+        // the per-connection binds of `ice_udp_addrs` only apply without one.
+        let builder = match &self.udp_mux {
+            Some(mux) => builder.with_udp_mux(mux.clone()),
+            None => builder.with_udp_addrs(self.ice_udp_addrs.clone()),
+        };
+        let peer: Arc<dyn PeerConnection> = Arc::new(builder.build().await?);
         handler.set_peer(Arc::downgrade(&peer)).await;
         // Store weak ref so the handler can find the peer during events
         *self.publish_peer_ref.lock().await = Some(Arc::downgrade(&peer));
@@ -2578,17 +2589,21 @@ impl PeerForwardInternal {
             watch::channel(RTCPeerConnectionState::New);
         let handler =
             SubscribePeerHandler::new(internal_weak, gather_complete.clone(), connection_state_tx);
-        let peer: Arc<dyn PeerConnection> = Arc::new(
-            PeerConnectionBuilder::<std::net::SocketAddr>::new()
-                .with_media_engine(m)
-                .with_interceptor_registry(registry)
-                .with_setting_engine(s)
-                .with_handler(Arc::new(handler.clone()))
-                .with_udp_addrs(self.ice_udp_addrs.clone())
-                .with_configuration(config)
-                .build()
-                .await?,
-        );
+        let builder = PeerConnectionBuilder::<std::net::SocketAddr>::new()
+            .with_media_engine(m)
+            .with_interceptor_registry(registry)
+            .with_setting_engine(s)
+            .with_handler(Arc::new(handler.clone()))
+            .with_configuration(config);
+        // A configured UDP mux carries every session on one shared socket,
+        // demultiplexed by ICE ufrag. The builder treats `with_udp_addrs` and
+        // `with_udp_mux` as mutually exclusive (the mux owns the socket), so
+        // the per-connection binds of `ice_udp_addrs` only apply without one.
+        let builder = match &self.udp_mux {
+            Some(mux) => builder.with_udp_mux(mux.clone()),
+            None => builder.with_udp_addrs(self.ice_udp_addrs.clone()),
+        };
+        let peer: Arc<dyn PeerConnection> = Arc::new(builder.build().await?);
         handler.set_peer(Arc::downgrade(&peer)).await;
         spawn_establish_watchdog(
             self.stream.clone(),
@@ -3863,6 +3878,7 @@ mod dc_tests {
             "test",
             vec![],
             vec![],
+            None,
             false,
             hub.clone(),
             api::strategy::Strategy::default(),
@@ -3905,6 +3921,7 @@ mod dc_tests {
                 "test-pre-reg",
                 vec![],
                 vec![],
+                None,
                 true,
                 Arc::new(crate::stream::cable::CableHub::bare()),
                 api::strategy::Strategy::default(),

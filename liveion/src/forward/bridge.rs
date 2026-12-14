@@ -769,6 +769,7 @@ mod integration_tests {
             "av1-repacketizer-test",
             vec![],
             vec![],
+            None,
             true,
             std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
             api::strategy::Strategy::default(),

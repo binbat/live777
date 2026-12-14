@@ -209,6 +209,13 @@ liveman's `extra_ice` are empty unless configured, so an out-of-the-box
 deployment is LAN-only (host candidates only, no STUN/TURN advertised to
 clients via Link headers).
 
+`[webrtc] ice_udp_mux` (e.g. `"0.0.0.0:8189"`) switches server-side
+WHIP/WHEP sessions to a single shared UDP socket, multiplexed by ICE ufrag
+(SRS/mediamtx-style single-port mode; `PeerForward` then passes
+`PeerConnectionBuilder::with_udp_mux` instead of `with_udp_addrs`). Muxed
+sessions gather host candidates only. When it is unset, every session binds
+`ice_udp_addrs` itself, so a fixed port there allows exactly one session.
+
 ## Code Organization
 
 - Rust crate source lives in `src/` or `<crate>/src/`.

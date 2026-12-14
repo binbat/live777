@@ -17,6 +17,7 @@ use std::{
 use tokio::sync::RwLock;
 use tracing::{debug, info, trace};
 use webrtc::peer_connection::RTCSessionDescription;
+use webrtc::peer_connection::transport::udp_mux::{UDPMux, UDPMuxDefault};
 
 #[cfg(feature = "source")]
 use crate::forward::VIRTUAL_SOURCE_SESSION;
@@ -107,6 +108,10 @@ pub struct Manager {
     pub(crate) usage: Option<Arc<crate::usage::Tracker>>,
     stream_map: Arc<RwLock<HashMap<String, PeerForward>>>,
     config: ManagerConfig,
+    /// Single shared UDP socket every server-side session multiplexes over
+    /// (`[webrtc] ice_udp_mux`), created once at startup. `None` = per-connection
+    /// binds of `ice_udp_addrs`.
+    udp_mux: Option<Arc<dyn UDPMux>>,
     event_sender: broadcast::Sender<Event>,
     cancel: CancellationToken,
     /// Streams declared in the config file (`[stream.<name>]`). Provisioned
@@ -255,6 +260,18 @@ impl Manager {
             .await
             .expect("invalid usage configuration");
         let cfg = ManagerConfig::from_config(config.clone());
+        let udp_mux: Option<Arc<dyn UDPMux>> = cfg.ice_udp_mux.map(|addr| {
+            let socket = std::net::UdpSocket::bind(addr)
+                .unwrap_or_else(|e| panic!("Failed to bind webrtc.ice_udp_mux {addr}: {e}"));
+            let runtime = webrtc::runtime::default_runtime()
+                .expect("no async runtime found for the WebRTC UDP mux");
+            let crypto = webrtc::peer_connection::crypto::default_provider()
+                .expect("failed to resolve a default crypto provider for the WebRTC UDP mux");
+            let mux = UDPMuxDefault::new(runtime, socket, crypto)
+                .unwrap_or_else(|e| panic!("Failed to create WebRTC UDP mux on {addr}: {e}"));
+            info!("WebRTC UDP mux: all sessions share {}", addr);
+            mux as Arc<dyn UDPMux>
+        });
         let stream_map: Arc<RwLock<HashMap<String, PeerForward>>> = Default::default();
         let send = new_broadcast_channel!(64);
         let provisioned: Arc<HashSet<String>> =
@@ -299,6 +316,7 @@ impl Manager {
             usage,
             stream_map,
             config: cfg,
+            udp_mux,
             event_sender: send,
             cancel,
             provisioned,
@@ -708,6 +726,7 @@ impl Manager {
             stream.to_string(),
             self.config.ice_servers.clone(),
             self.config.ice_udp_addrs.clone(),
+            self.udp_mux.clone(),
             self.config.ice_lite,
             cables,
             strategy,

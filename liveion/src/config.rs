@@ -114,6 +114,17 @@ pub struct WebRtc {
     /// LIVETWO_WEBRTC_ICE_UDP_ADDR.
     #[serde(default = "default_webrtc_ice_udp_addrs")]
     pub ice_udp_addrs: Vec<String>,
+    /// Single UDP listen address shared by ALL server-side WebRTC sessions
+    /// (SRS/mediamtx-style single-port mode), e.g. "0.0.0.0:8189".
+    ///
+    /// When set, one process-wide socket is bound for WebRTC media and every
+    /// WHIP/WHEP session is multiplexed over it, demultiplexing inbound
+    /// packets by the session's ICE ufrag. This is mutually exclusive with a
+    /// fixed port in `ice_udp_addrs` (per-connection binds): the mux wins.
+    /// Muxed sessions gather host candidates only, so `[[ice_servers]]` do not
+    /// apply to them; the default ICE Lite mode is the intended pairing.
+    #[serde(default)]
+    pub ice_udp_mux: Option<String>,
     /// Run server-side WebRTC sessions as an ICE Lite agent (RFC 8445
     /// section 2.7), as required of WHIP/WHEP endpoints by RFC 9725 and
     /// draft-ietf-wish-whep: answer with `a=ice-lite`, only respond to
@@ -140,6 +151,7 @@ impl Default for WebRtc {
     fn default() -> Self {
         Self {
             ice_udp_addrs: default_webrtc_ice_udp_addrs(),
+            ice_udp_mux: None,
             ice_lite: default_webrtc_ice_lite(),
         }
     }
