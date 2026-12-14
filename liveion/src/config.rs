@@ -125,6 +125,17 @@ pub struct WebRtc {
     /// apply to them; the default ICE Lite mode is the intended pairing.
     #[serde(default)]
     pub ice_udp_mux: Option<String>,
+    /// Single TCP listen address shared by ALL server-side WebRTC sessions
+    /// (single-port ICE-TCP mode), e.g. "0.0.0.0:8189".
+    ///
+    /// When set, one process-wide listener is bound and every WHIP/WHEP
+    /// session accepts ICE-TCP connections on it, dispatching accepted
+    /// streams by the session's ICE ufrag. Can be combined with
+    /// `ice_udp_mux` on the same port number to expose both transports on
+    /// one port. Muxed sessions gather host candidates only, so
+    /// `[[ice_servers]]` do not apply to them.
+    #[serde(default)]
+    pub ice_tcp_mux: Option<String>,
     /// Run server-side WebRTC sessions as an ICE Lite agent (RFC 8445
     /// section 2.7), as required of WHIP/WHEP endpoints by RFC 9725 and
     /// draft-ietf-wish-whep: answer with `a=ice-lite`, only respond to
@@ -152,6 +163,7 @@ impl Default for WebRtc {
         Self {
             ice_udp_addrs: default_webrtc_ice_udp_addrs(),
             ice_udp_mux: None,
+            ice_tcp_mux: None,
             ice_lite: default_webrtc_ice_lite(),
         }
     }

@@ -21,6 +21,7 @@ use crate::forward::rtcp::RtcpMessage;
 use crate::result::Result;
 use crate::{metrics, new_broadcast_channel};
 use rtc::ice::mdns::MulticastDnsMode;
+use rtc::ice::network_type::NetworkType;
 use rtc::peer_connection::configuration::interceptor_registry::{
     configure_nack, configure_rtcp_reports, configure_simulcast_extension_headers,
     configure_twcc_receiver_only, configure_twcc_sender_only,
@@ -31,6 +32,7 @@ use rtc::rtp_transceiver::rtp_sender::{
 };
 use webrtc::data_channel::DataChannel;
 use webrtc::media_stream::track_remote::TrackRemote;
+use webrtc::peer_connection::transport::tcp_mux::TCPMux;
 use webrtc::peer_connection::transport::udp_mux::UDPMux;
 use webrtc::peer_connection::{
     MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
@@ -955,6 +957,9 @@ pub(crate) struct PeerForwardInternal {
     /// Single shared UDP socket every server-side session multiplexes over
     /// (`[webrtc] ice_udp_mux`); overrides `ice_udp_addrs` when set.
     udp_mux: Option<Arc<dyn UDPMux>>,
+    /// Single shared ICE-TCP listener every server-side session accepts on
+    /// (`[webrtc] ice_tcp_mux`); adds passive TCP host candidates when set.
+    tcp_mux: Option<Arc<dyn TCPMux>>,
     /// Server-side sessions run as an ICE Lite agent (RFC 8445 section 2.7):
     /// answer with `a=ice-lite`, respond to connectivity checks but never
     /// initiate them, so trickled client candidates the server cannot use
@@ -1008,6 +1013,7 @@ impl PeerForwardInternal {
         ice_server: Vec<RTCIceServer>,
         ice_udp_addrs: Vec<SocketAddr>,
         udp_mux: Option<Arc<dyn UDPMux>>,
+        tcp_mux: Option<Arc<dyn TCPMux>>,
         ice_lite: bool,
         cables: Arc<crate::stream::cable::CableHub>,
         strategy: api::strategy::Strategy,
@@ -1031,6 +1037,7 @@ impl PeerForwardInternal {
             ice_server,
             ice_udp_addrs,
             udp_mux,
+            tcp_mux,
             ice_lite,
             lifecycle_sender,
             publish_peer_ref: Mutex::new(None),
@@ -2211,10 +2218,23 @@ impl PeerForwardInternal {
         );
         *self.rtcp_egress_counters.lock().unwrap() = Some(egress_counters);
 
-        let s = SettingEngineBuilder::new()
+        let setting_engine = SettingEngineBuilder::new()
             .with_multicast_dns_mode(MulticastDnsMode::Disabled)
-            .with_lite(self.ice_lite)
-            .build();
+            .with_lite(self.ice_lite);
+        // Defaults are UDP-only: with a TCP mux configured, opt into the TCP
+        // network types so the shared listener is gathered as a passive
+        // ICE-TCP host candidate.
+        let setting_engine = if self.tcp_mux.is_some() {
+            setting_engine.with_network_types(vec![
+                NetworkType::Udp4,
+                NetworkType::Udp6,
+                NetworkType::Tcp4,
+                NetworkType::Tcp6,
+            ])
+        } else {
+            setting_engine
+        };
+        let s = setting_engine.build();
 
         // ICE Lite agents gather host candidates only (RFC 8445 section 2.7),
         // so configured ICE servers must not reach the agent: rtc rejects
@@ -2264,6 +2284,10 @@ impl PeerForwardInternal {
         let builder = match &self.udp_mux {
             Some(mux) => builder.with_udp_mux(mux.clone()),
             None => builder.with_udp_addrs(self.ice_udp_addrs.clone()),
+        };
+        let builder = match &self.tcp_mux {
+            Some(mux) => builder.with_tcp_mux(mux.clone()),
+            None => builder,
         };
         let peer: Arc<dyn PeerConnection> = Arc::new(builder.build().await?);
         handler.set_peer(Arc::downgrade(&peer)).await;
@@ -2554,10 +2578,23 @@ impl PeerForwardInternal {
             )
         };
 
-        let s = SettingEngineBuilder::new()
+        let setting_engine = SettingEngineBuilder::new()
             .with_multicast_dns_mode(MulticastDnsMode::Disabled)
-            .with_lite(self.ice_lite)
-            .build();
+            .with_lite(self.ice_lite);
+        // Defaults are UDP-only: with a TCP mux configured, opt into the TCP
+        // network types so the shared listener is gathered as a passive
+        // ICE-TCP host candidate.
+        let setting_engine = if self.tcp_mux.is_some() {
+            setting_engine.with_network_types(vec![
+                NetworkType::Udp4,
+                NetworkType::Udp6,
+                NetworkType::Tcp4,
+                NetworkType::Tcp6,
+            ])
+        } else {
+            setting_engine
+        };
+        let s = setting_engine.build();
 
         // ICE Lite agents gather host candidates only (RFC 8445 section 2.7),
         // so configured ICE servers must not reach the agent: rtc rejects
@@ -2602,6 +2639,10 @@ impl PeerForwardInternal {
         let builder = match &self.udp_mux {
             Some(mux) => builder.with_udp_mux(mux.clone()),
             None => builder.with_udp_addrs(self.ice_udp_addrs.clone()),
+        };
+        let builder = match &self.tcp_mux {
+            Some(mux) => builder.with_tcp_mux(mux.clone()),
+            None => builder,
         };
         let peer: Arc<dyn PeerConnection> = Arc::new(builder.build().await?);
         handler.set_peer(Arc::downgrade(&peer)).await;
@@ -3879,6 +3920,7 @@ mod dc_tests {
             vec![],
             vec![],
             None,
+            None,
             false,
             hub.clone(),
             api::strategy::Strategy::default(),
@@ -3921,6 +3963,7 @@ mod dc_tests {
                 "test-pre-reg",
                 vec![],
                 vec![],
+                None,
                 None,
                 true,
                 Arc::new(crate::stream::cable::CableHub::bare()),

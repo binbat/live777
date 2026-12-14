@@ -17,6 +17,7 @@ use std::{
 use tokio::sync::RwLock;
 use tracing::{debug, info, trace};
 use webrtc::peer_connection::RTCSessionDescription;
+use webrtc::peer_connection::transport::tcp_mux::{TCPMux, TCPMuxDefault};
 use webrtc::peer_connection::transport::udp_mux::{UDPMux, UDPMuxDefault};
 
 #[cfg(feature = "source")]
@@ -112,6 +113,10 @@ pub struct Manager {
     /// (`[webrtc] ice_udp_mux`), created once at startup. `None` = per-connection
     /// binds of `ice_udp_addrs`.
     udp_mux: Option<Arc<dyn UDPMux>>,
+    /// Single shared ICE-TCP listener every server-side session accepts on
+    /// (`[webrtc] ice_tcp_mux`), created once at startup. `None` = no
+    /// server-side ICE-TCP.
+    tcp_mux: Option<Arc<dyn TCPMux>>,
     event_sender: broadcast::Sender<Event>,
     cancel: CancellationToken,
     /// Streams declared in the config file (`[stream.<name>]`). Provisioned
@@ -272,6 +277,16 @@ impl Manager {
             info!("WebRTC UDP mux: all sessions share {}", addr);
             mux as Arc<dyn UDPMux>
         });
+        let tcp_mux: Option<Arc<dyn TCPMux>> = cfg.ice_tcp_mux.map(|addr| {
+            let listener = std::net::TcpListener::bind(addr)
+                .unwrap_or_else(|e| panic!("Failed to bind webrtc.ice_tcp_mux {addr}: {e}"));
+            let runtime = webrtc::runtime::default_runtime()
+                .expect("no async runtime found for the WebRTC TCP mux");
+            let mux = TCPMuxDefault::new(runtime, listener)
+                .unwrap_or_else(|e| panic!("Failed to create WebRTC TCP mux on {addr}: {e}"));
+            info!("WebRTC TCP mux: all sessions share {}", addr);
+            mux as Arc<dyn TCPMux>
+        });
         let stream_map: Arc<RwLock<HashMap<String, PeerForward>>> = Default::default();
         let send = new_broadcast_channel!(64);
         let provisioned: Arc<HashSet<String>> =
@@ -317,6 +332,7 @@ impl Manager {
             stream_map,
             config: cfg,
             udp_mux,
+            tcp_mux,
             event_sender: send,
             cancel,
             provisioned,
@@ -727,6 +743,7 @@ impl Manager {
             self.config.ice_servers.clone(),
             self.config.ice_udp_addrs.clone(),
             self.udp_mux.clone(),
+            self.tcp_mux.clone(),
             self.config.ice_lite,
             cables,
             strategy,

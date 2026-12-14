@@ -31,6 +31,7 @@ use tracing::trace;
     feature = "rtsp"
 ))]
 use tracing::warn;
+use webrtc::peer_connection::transport::tcp_mux::TCPMux;
 use webrtc::peer_connection::transport::udp_mux::UDPMux;
 use webrtc::peer_connection::{
     PeerConnection, RTCIceCandidateInit, RTCIceServer, RTCPeerConnectionState,
@@ -168,6 +169,7 @@ impl PeerForward {
         ice_server: Vec<RTCIceServer>,
         ice_udp_addrs: Vec<SocketAddr>,
         udp_mux: Option<Arc<dyn UDPMux>>,
+        tcp_mux: Option<Arc<dyn TCPMux>>,
         ice_lite: bool,
         cables: Arc<crate::stream::cable::CableHub>,
         strategy: api::strategy::Strategy,
@@ -181,6 +183,7 @@ impl PeerForward {
                 ice_server,
                 ice_udp_addrs,
                 udp_mux,
+                tcp_mux,
                 ice_lite,
                 cables,
                 strategy,
@@ -1446,6 +1449,7 @@ a=end-of-candidates";
             vec![],
             api::webrtc::resolve_webrtc_ice_udp_addrs(Some(vec!["127.0.0.1:0".to_owned()])),
             None,
+            None,
             true,
             std::sync::Arc::new(crate::stream::cable::CableHub::from_configs(&[cable])),
             api::strategy::Strategy::default(),
@@ -1505,6 +1509,7 @@ a=end-of-candidates";
             "cable-dedupe-test",
             vec![],
             api::webrtc::resolve_webrtc_ice_udp_addrs(Some(vec!["127.0.0.1:0".to_owned()])),
+            None,
             None,
             true,
             std::sync::Arc::new(crate::stream::cable::CableHub::from_configs(&[
@@ -1591,6 +1596,7 @@ a=end-of-candidates";
             vec![],
             api::webrtc::resolve_webrtc_ice_udp_addrs(Some(vec!["127.0.0.1:0".to_owned()])),
             None,
+            None,
             true,
             std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
             api::strategy::Strategy::default(),
@@ -1676,6 +1682,7 @@ a=end-of-candidates";
             "lifecycle-test",
             vec![],
             api::webrtc::resolve_webrtc_ice_udp_addrs(Some(vec!["127.0.0.1:0".to_owned()])),
+            None,
             None,
             true,
             std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
@@ -1822,6 +1829,7 @@ a=end-of-candidates";
             vec![],
             vec![],
             None,
+            None,
             true,
             std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
             api::strategy::Strategy::default(),
@@ -1841,6 +1849,7 @@ a=end-of-candidates";
             "orphan-virtual",
             vec![],
             vec![],
+            None,
             None,
             true,
             std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
@@ -1924,6 +1933,7 @@ a=end-of-candidates";
             vec![],
             api::webrtc::resolve_webrtc_ice_udp_addrs(Some(vec!["127.0.0.1:0".to_owned()])),
             None,
+            None,
             true,
             std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
             api::strategy::Strategy::default(),
@@ -2002,6 +2012,7 @@ a=end-of-candidates";
             vec![],
             api::webrtc::resolve_webrtc_ice_udp_addrs(Some(vec!["127.0.0.1:0".to_owned()])),
             None,
+            None,
             true,
             std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
             strategy,
@@ -2039,6 +2050,7 @@ a=end-of-candidates";
             "cascade-incumbent-test",
             vec![],
             api::webrtc::resolve_webrtc_ice_udp_addrs(Some(vec!["127.0.0.1:0".to_owned()])),
+            None,
             None,
             true,
             std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
@@ -2095,6 +2107,7 @@ a=end-of-candidates";
             "cascade-connecting-incumbent-test",
             vec![],
             api::webrtc::resolve_webrtc_ice_udp_addrs(Some(vec!["127.0.0.1:0".to_owned()])),
+            None,
             None,
             true,
             std::sync::Arc::new(crate::stream::cable::CableHub::bare()),

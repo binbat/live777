@@ -11,6 +11,10 @@ pub struct ManagerConfig {
     /// set, sessions multiplex over one socket instead of per-connection binds
     /// of `ice_udp_addrs`.
     pub ice_udp_mux: Option<SocketAddr>,
+    /// Single shared WebRTC ICE-TCP listen address (single-port mux mode):
+    /// every session accepts ICE-TCP streams on one listener, dispatched by
+    /// ICE ufrag. Combinable with `ice_udp_mux` on the same port number.
+    pub ice_tcp_mux: Option<SocketAddr>,
     pub ice_lite: bool,
     pub stream: crate::config::StreamConfig,
     /// Global strategy (used directly and merged with per-stream overrides).
@@ -28,6 +32,11 @@ impl ManagerConfig {
             ice_udp_mux: cfg.webrtc.ice_udp_mux.and_then(|addr| {
                 addr.parse()
                     .inspect_err(|e| tracing::error!("Invalid webrtc.ice_udp_mux {addr:?}: {e}"))
+                    .ok()
+            }),
+            ice_tcp_mux: cfg.webrtc.ice_tcp_mux.and_then(|addr| {
+                addr.parse()
+                    .inspect_err(|e| tracing::error!("Invalid webrtc.ice_tcp_mux {addr:?}: {e}"))
                     .ok()
             }),
             ice_lite: cfg.webrtc.ice_lite,

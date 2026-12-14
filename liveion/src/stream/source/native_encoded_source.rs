@@ -847,6 +847,7 @@ mod tests {
             vec![],
             vec![],
             None,
+            None,
             true,
             std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
             api::strategy::Strategy::default(),

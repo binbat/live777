@@ -32,6 +32,13 @@ ice_udp_addrs = ["auto"]
 # Host candidates only (no STUN/TURN gathering); pairs with ice_lite = true.
 # ice_udp_mux = "0.0.0.0:8189"
 
+# Single TCP listen address shared by ALL server-side WHIP/WHEP sessions
+# (single-port ICE-TCP mode), e.g. "0.0.0.0:8189". One listener is bound at
+# startup and accepted streams are dispatched by ICE ufrag. Can be combined
+# with ice_udp_mux on the same port number to expose both transports on one
+# port. Host candidates only; pairs with ice_lite = true.
+# ice_tcp_mux = "0.0.0.0:8189"
+
 # Run server-side WHIP/WHEP sessions as an ICE Lite agent (RFC 8445 section 2.7),
 # as required of WHIP/WHEP endpoints by RFC 9725 / draft-ietf-wish-whep.
 # The server answers with a=ice-lite, responds to connectivity checks but never
