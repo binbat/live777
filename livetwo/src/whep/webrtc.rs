@@ -1,6 +1,6 @@
 use std::io::Cursor;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use anyhow::{Result, anyhow};
 use libwish::Client;
@@ -108,6 +108,29 @@ impl OwdTracker {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum WhepSessionStage {
+    PeerCreated = 1,
+    SdpExchanged = 2,
+    IceConnected = 3,
+    FirstPacket = 4,
+}
+
+/// Monotonic setup/media progress shared with callers that need diagnostics.
+#[derive(Debug, Clone, Default)]
+pub struct WhepSessionProgress(Arc<AtomicU8>);
+
+impl WhepSessionProgress {
+    pub fn reached(&self, stage: WhepSessionStage) -> bool {
+        self.0.load(Ordering::Relaxed) >= stage as u8
+    }
+
+    fn advance(&self, stage: WhepSessionStage) {
+        self.0.fetch_max(stage as u8, Ordering::Relaxed);
+    }
+}
+
 /// Connection-level options for an outgoing WHEP peer.
 #[derive(Clone)]
 pub struct WhepPeerOptions {
@@ -130,6 +153,8 @@ pub struct WhepPeerOptions {
     /// Bound offer/answer setup so a failed or timed-out POST can be cleaned
     /// up while the peer is still available.
     pub setup_timeout: Option<std::time::Duration>,
+    /// Optional monotonic progress reporter used by load tests and probes.
+    pub progress: Option<WhepSessionProgress>,
 }
 
 impl Default for WhepPeerOptions {
@@ -140,6 +165,7 @@ impl Default for WhepPeerOptions {
             control_channel: true,
             cable_label: DEFAULT_CABLE_LABEL.to_string(),
             setup_timeout: None,
+            progress: None,
         }
     }
 }
@@ -175,6 +201,7 @@ pub async fn setup_whep_peer(
     };
 
     let setup_timeout = options.setup_timeout;
+    let progress = options.progress.clone();
     let peer = create_peer(
         ct.clone(),
         video_send,
@@ -187,6 +214,9 @@ pub async fn setup_whep_peer(
         video_mime_tx,
     )
     .await?;
+    if let Some(progress) = &progress {
+        progress.advance(WhepSessionStage::PeerCreated);
+    }
 
     let answer = tokio::select! {
         answer = async {
@@ -215,6 +245,9 @@ pub async fn setup_whep_peer(
             return Err(error);
         }
     };
+    if let Some(progress) = &progress {
+        progress.advance(WhepSessionStage::SdpExchanged);
+    }
 
     let stats = Arc::new(RtcpStats::new());
 
@@ -295,12 +328,18 @@ struct WhepTrackHandler {
     /// Cable plumbing (present when `control_channel` is on): accepted
     /// server-created cable channels are bridged like the self-created one.
     cable: Option<(mpsc::UnboundedSender<Vec<u8>>, CableRouter)>,
+    progress: Option<WhepSessionProgress>,
 }
 
 #[async_trait::async_trait]
 impl PeerConnectionEventHandler for WhepTrackHandler {
     async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
         info!("WHEP connection state changed: {}", state);
+        if state == RTCPeerConnectionState::Connected
+            && let Some(progress) = &self.progress
+        {
+            progress.advance(WhepSessionStage::IceConnected);
+        }
         if let Some(tx) = &self.state_tx {
             let _ = tx.send(state);
         }
@@ -364,6 +403,7 @@ impl PeerConnectionEventHandler for WhepTrackHandler {
             };
             let on_track_codec = on_track_codec.clone();
             let ct = self.ct.clone();
+            let progress = self.progress.clone();
             tokio::spawn(async move {
                 let mut buf = [0u8; 1500];
                 let mut first_packet = true;
@@ -379,6 +419,9 @@ impl PeerConnectionEventHandler for WhepTrackHandler {
                         event = track_clone.poll() => {
                             match event {
                                 Some(TrackRemoteEvent::OnRtpPacket(rtp_packet)) => {
+                                    if let Some(progress) = &progress {
+                                        progress.advance(WhepSessionStage::FirstPacket);
+                                    }
                                     owd.record(rtp_packet.header.timestamp);
                                     if first_packet {
                                         let first_packet_codec = track_clone
@@ -526,6 +569,7 @@ async fn create_peer(
         video_drop_count: Arc::new(AtomicU64::new(0)),
         audio_drop_count: Arc::new(AtomicU64::new(0)),
         cable: cable.clone(),
+        progress: options.progress.clone(),
     });
 
     let config = RTCConfigurationBuilder::new()
@@ -646,5 +690,19 @@ mod tests {
         let mut tracker = OwdTracker::new(RtpCodecKind::Video, 90000);
         tracker.update_sr(ntp(1_700_000_000.0), 900_000);
         assert_eq!(tracker.owd_ms(899_000, 1_700_000_000.0), None);
+    }
+
+    #[test]
+    fn session_progress_is_monotonic() {
+        let progress = WhepSessionProgress::default();
+        assert!(!progress.reached(WhepSessionStage::PeerCreated));
+
+        progress.advance(WhepSessionStage::IceConnected);
+        progress.advance(WhepSessionStage::SdpExchanged);
+
+        assert!(progress.reached(WhepSessionStage::PeerCreated));
+        assert!(progress.reached(WhepSessionStage::SdpExchanged));
+        assert!(progress.reached(WhepSessionStage::IceConnected));
+        assert!(!progress.reached(WhepSessionStage::FirstPacket));
     }
 }

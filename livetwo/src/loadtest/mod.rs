@@ -49,6 +49,10 @@ pub enum SessionOutcome {
 /// meaningful on the publish (whip) side.
 #[derive(Debug, Default, Clone)]
 pub struct SessionMetrics {
+    pub peer_created: bool,
+    pub sdp_exchanged: bool,
+    pub ice_connected: bool,
+    pub first_packet: bool,
     pub packets: u64,
     pub bytes: u64,
     pub errors: u64,
@@ -61,6 +65,10 @@ pub struct SessionMetrics {
 #[derive(Debug, Default, Clone, serde::Serialize)]
 pub struct LoadtestStats {
     pub sessions_total: usize,
+    pub sessions_peer_created: u64,
+    pub sessions_sdp_exchanged: u64,
+    pub sessions_ice_connected: u64,
+    pub sessions_first_packet: u64,
     pub sessions_connected: u64,
     pub sessions_failed: u64,
     /// Sessions cancelled before they established a connection.
@@ -103,6 +111,10 @@ where
     let connected = Arc::new(AtomicU64::new(0));
     let failed = Arc::new(AtomicU64::new(0));
     let cancelled = Arc::new(AtomicU64::new(0));
+    let peer_created = Arc::new(AtomicU64::new(0));
+    let sdp_exchanged = Arc::new(AtomicU64::new(0));
+    let ice_connected = Arc::new(AtomicU64::new(0));
+    let first_packet = Arc::new(AtomicU64::new(0));
     let metrics = Arc::new(tokio::sync::Mutex::new(SessionMetrics::default()));
 
     let mut join_set = JoinSet::new();
@@ -139,11 +151,19 @@ where
         let session_connected = connected.clone();
         let session_failed = failed.clone();
         let session_cancelled = cancelled.clone();
+        let session_peer_created = peer_created.clone();
+        let session_sdp_exchanged = sdp_exchanged.clone();
+        let session_ice_connected = ice_connected.clone();
+        let session_first_packet = first_packet.clone();
         let session_metrics = metrics.clone();
         let future = make_session(i);
 
         join_set.spawn(async move {
             let (m, result) = future.await;
+            session_peer_created.fetch_add(u64::from(m.peer_created), Ordering::Relaxed);
+            session_sdp_exchanged.fetch_add(u64::from(m.sdp_exchanged), Ordering::Relaxed);
+            session_ice_connected.fetch_add(u64::from(m.ice_connected), Ordering::Relaxed);
+            session_first_packet.fetch_add(u64::from(m.first_packet), Ordering::Relaxed);
             let mut stats = session_metrics.lock().await;
             stats.packets += m.packets;
             stats.bytes += m.bytes;
@@ -243,6 +263,10 @@ where
     let m = metrics.lock().await;
     let stats = LoadtestStats {
         sessions_total: spawned,
+        sessions_peer_created: peer_created.load(Ordering::Relaxed),
+        sessions_sdp_exchanged: sdp_exchanged.load(Ordering::Relaxed),
+        sessions_ice_connected: ice_connected.load(Ordering::Relaxed),
+        sessions_first_packet: first_packet.load(Ordering::Relaxed),
         sessions_connected: connected.load(Ordering::Relaxed),
         sessions_failed: failed.load(Ordering::Relaxed),
         sessions_cancelled: cancelled.load(Ordering::Relaxed),
@@ -258,6 +282,10 @@ where
 
     info!(
         sessions_total = stats.sessions_total,
+        sessions_peer_created = stats.sessions_peer_created,
+        sessions_sdp_exchanged = stats.sessions_sdp_exchanged,
+        sessions_ice_connected = stats.sessions_ice_connected,
+        sessions_first_packet = stats.sessions_first_packet,
         sessions_connected = stats.sessions_connected,
         sessions_failed = stats.sessions_failed,
         sessions_cancelled = stats.sessions_cancelled,
@@ -329,6 +357,10 @@ mod tests {
             let metrics = SessionMetrics {
                 packets: 10,
                 bytes: 100,
+                peer_created: true,
+                sdp_exchanged: true,
+                ice_connected: i == 0,
+                first_packet: i == 0,
                 connected_duration: Duration::from_secs(if i == 0 { 1 } else { 5 }),
                 ..Default::default()
             };
@@ -345,6 +377,10 @@ mod tests {
         assert_eq!(stats.sessions_failed, 1);
         assert_eq!(stats.total_packets, 20);
         assert_eq!(stats.total_bytes, 200);
+        assert_eq!(stats.sessions_peer_created, 2);
+        assert_eq!(stats.sessions_sdp_exchanged, 2);
+        assert_eq!(stats.sessions_ice_connected, 1);
+        assert_eq!(stats.sessions_first_packet, 1);
         // Only connected sessions contribute connected_duration.
         assert_eq!(stats.total_connected_duration, Duration::from_secs(1));
     }

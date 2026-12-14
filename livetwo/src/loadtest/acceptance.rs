@@ -3,7 +3,7 @@ use serde::Serialize;
 use super::LoadtestStats;
 use super::whep::VerifyStats;
 
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Warning/failure text for a verification run that ended before a single
 /// decode window completed. Shared with tests so the assertion cannot drift
