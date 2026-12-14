@@ -118,6 +118,7 @@ pub async fn run_rtsp_roundtrip<S: Source>(source: S, transport: RtspTransport, 
     let rtsp_port = reserve_and_release_tcp_port(bind_ip);
 
     let mut cfg = liveion::config::Config::default();
+    cfg.webrtc.ice_addrs = vec!["udp://127.0.0.1:0".to_string()];
     cfg.rtsp.listen = SocketAddr::new(bind_ip, rtsp_port).to_string();
 
     let listener = TcpListener::bind(SocketAddr::new(bind_ip, 0))
@@ -194,6 +195,7 @@ pub async fn run_rtsp_roundtrip_gst<S: Source>(
     let rtsp_port = reserve_and_release_tcp_port(bind_ip);
 
     let mut cfg = liveion::config::Config::default();
+    cfg.webrtc.ice_addrs = vec!["udp://127.0.0.1:0".to_string()];
     cfg.rtsp.listen = SocketAddr::new(bind_ip, rtsp_port).to_string();
 
     let listener = TcpListener::bind(SocketAddr::new(bind_ip, 0))
@@ -315,6 +317,7 @@ pub async fn run_rtsp_cycle<S: Source>(source: S, transport: RtspTransport, bind
     let rtsp_port = reserve_and_release_tcp_port(bind_ip);
 
     let mut cfg = liveion::config::Config::default();
+    cfg.webrtc.ice_addrs = vec!["udp://127.0.0.1:0".to_string()];
     cfg.rtsp.listen = SocketAddr::new(bind_ip, rtsp_port).to_string();
 
     let listener = TcpListener::bind(SocketAddr::new(bind_ip, 0))
@@ -364,6 +367,7 @@ pub async fn run_rtsp_cycle<S: Source>(source: S, transport: RtspTransport, bind
         None,
         "control".to_string(),
         Vec::new(),
+        loopback_ice_addrs(),
     ));
     wait_stream_publish_ready(&rtsp_addr, &api_addr, "cycle-b", Some(&mut handle_whip)).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -380,6 +384,7 @@ pub async fn run_rtsp_cycle<S: Source>(source: S, transport: RtspTransport, bind
         None,
         "control".to_string(),
         Vec::new(),
+        loopback_ice_addrs(),
     ));
     wait_stream_publish_ready(&rtsp_addr, &api_addr, "cycle-c", Some(&mut handle_whep)).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -445,6 +450,7 @@ pub async fn run_rtsp_push_mediamtx(
         None,
         "control".to_string(),
         Vec::new(),
+        loopback_ice_addrs(),
     ));
 
     server
@@ -506,6 +512,7 @@ pub async fn run_rtsp_target_mediamtx(
     // pointing at mediamtx.
     let stream_id = "relay";
     let mut cfg_a = liveion::config::Config::default();
+    cfg_a.webrtc.ice_addrs = vec!["udp://127.0.0.1:0".to_string()];
     cfg_a.http.cors = vec!["*".to_string()].into();
     cfg_a.stream.streams.insert(
         stream_id.to_string(),
@@ -608,6 +615,7 @@ pub async fn run_rtsp_target_live777(
     // liveion B (downstream): RTSP server enabled; the push creates the
     // stream, so nothing is provisioned.
     let mut cfg_b = liveion::config::Config::default();
+    cfg_b.webrtc.ice_addrs = vec!["udp://127.0.0.1:0".to_string()];
     cfg_b.http.cors = vec!["*".to_string()].into();
     let rtsp_port_b = reserve_and_release_tcp_port(bind_ip);
     cfg_b.rtsp.listen = SocketAddr::new(bind_ip, rtsp_port_b).to_string();
@@ -638,6 +646,7 @@ pub async fn run_rtsp_target_live777(
     // liveion A (upstream): provisioned stream with a static rtsp:// target
     // pointing at B.
     let mut cfg_a = liveion::config::Config::default();
+    cfg_a.webrtc.ice_addrs = vec!["udp://127.0.0.1:0".to_string()];
     cfg_a.http.cors = vec!["*".to_string()].into();
     cfg_a.stream.streams.insert(
         stream_id.to_string(),
@@ -750,6 +759,7 @@ pub async fn run_rtp_target(profile: MediaProfile, bind_ip: IpAddr) {
     // Provisioned stream with the static rtp:// target; the stream exists
     // (and the target supervisor runs) from startup.
     let mut cfg = liveion::config::Config::default();
+    cfg.webrtc.ice_addrs = vec!["udp://127.0.0.1:0".to_string()];
     cfg.http.cors = vec!["*".to_string()].into();
     cfg.stream.streams.insert(
         stream_id.to_string(),
@@ -876,16 +886,14 @@ async fn wait_stream_publish_ready(
     }
 }
 
+pub fn loopback_ice_addrs() -> api::webrtc::IceClientAddrs {
+    api::webrtc::IceClientAddrs::loopback_udp()
+}
+
 static TRACING_INIT: Once = Once::new();
 
 pub fn init_liveion_test_environment() {
     TRACING_INIT.call_once(|| {
-        // These tests run both WebRTC peers locally. Pin ICE candidates to
-        // loopback so CI runners cannot choose an unroutable host interface.
-        unsafe {
-            std::env::set_var("LIVE777_WEBRTC_ICE_UDP_ADDRS", "127.0.0.1:0");
-        }
-
         let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| {
             "matrix=info,live777=info,liveion=info,livetwo=info,libwish=info".to_string()
         });
@@ -964,6 +972,7 @@ where
         ice_servers: vec![],
         ..Default::default()
     };
+    cfg.webrtc.ice_addrs = vec!["udp://127.0.0.1:0".to_string()];
     cfg.stream.streams.insert(
         stream_id.to_string(),
         liveion::config::StreamEntry {
@@ -1074,6 +1083,7 @@ where
     // liveion B (downstream): default config; the pushed stream is created
     // explicitly so it does not depend on auto-create strategy defaults.
     let mut cfg_b = liveion::config::Config::default();
+    cfg_b.webrtc.ice_addrs = vec!["udp://127.0.0.1:0".to_string()];
     cfg_b.http.cors = vec!["*".to_string()].into();
     let listener_b = TcpListener::bind(SocketAddr::new(bind_ip, 0))
         .await
@@ -1100,6 +1110,7 @@ where
         ice_servers: vec![],
         ..Default::default()
     };
+    cfg_a.webrtc.ice_addrs = vec!["udp://127.0.0.1:0".to_string()];
     cfg_a.http.cors = vec!["*".to_string()].into();
     cfg_a.stream.streams.insert(
         stream_id.to_string(),
@@ -1361,6 +1372,7 @@ where
     init_liveion_test_environment();
 
     let mut cfg = liveion::config::Config::default();
+    cfg.webrtc.ice_addrs = vec!["udp://127.0.0.1:0".to_string()];
     cfg.http.cors = vec!["*".to_string()].into();
 
     // RTSP sources need the RTSP listen port configured before liveion starts.
@@ -1487,6 +1499,7 @@ where
             None,
             "control".to_string(),
             Vec::new(),
+            loopback_ice_addrs(),
         )
         .await
     });

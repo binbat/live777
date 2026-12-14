@@ -41,6 +41,7 @@ pub fn publisher_from_input(
     whip_url: String,
     token: Option<String>,
     default_ice_servers: Vec<webrtc::peer_connection::RTCIceServer>,
+    ice_addrs: api::webrtc::IceClientAddrs,
 ) -> Result<Option<Publisher>> {
     let prefix = format!("{}://", crate::SCHEME_SYNTH);
     if !input.starts_with(&prefix) {
@@ -67,6 +68,7 @@ pub fn publisher_from_input(
         fps: 30,
         duration: None,
         ice_servers: default_ice_servers,
+        ice_addrs,
     };
 
     let mut ice_specs: Option<Vec<iceserver::IceServer>> = None;
@@ -140,7 +142,8 @@ mod tests {
                 "sdp://0.0.0.0:5004/test.sdp",
                 "http://x/whip/1".into(),
                 None,
-                no_ice_servers()
+                no_ice_servers(),
+                api::webrtc::IceClientAddrs::default(),
             )
             .unwrap()
             .is_none()
@@ -150,7 +153,8 @@ mod tests {
                 "rtsp://127.0.0.1:8554/cam",
                 "http://x/whip/1".into(),
                 None,
-                no_ice_servers()
+                no_ice_servers(),
+                api::webrtc::IceClientAddrs::default(),
             )
             .unwrap()
             .is_none()
@@ -164,6 +168,7 @@ mod tests {
             "http://x/whip/1".into(),
             Some("tok".into()),
             no_ice_servers(),
+            api::webrtc::IceClientAddrs::default(),
         )
         .unwrap()
         .expect("synth input should produce a publisher")
@@ -189,6 +194,7 @@ mod tests {
             "http://x/whip/1".into(),
             None,
             sample_ice_servers(),
+            api::webrtc::IceClientAddrs::default(),
         )
         .unwrap()
         .expect("synth input should produce a publisher")
@@ -210,6 +216,7 @@ mod tests {
             "http://x/whip/1".into(),
             None,
             sample_ice_servers(),
+            api::webrtc::IceClientAddrs::default(),
         )
         .unwrap()
         .expect("synth input should produce a publisher")
@@ -233,7 +240,8 @@ mod tests {
                 "synth://mjpeg",
                 "http://x/whip/1".into(),
                 None,
-                no_ice_servers()
+                no_ice_servers(),
+                api::webrtc::IceClientAddrs::default(),
             )
             .is_err(),
             "non-synthetic codec must be rejected"
@@ -243,7 +251,8 @@ mod tests {
                 "synth://vp8?bogus=1",
                 "http://x/whip/1".into(),
                 None,
-                no_ice_servers()
+                no_ice_servers(),
+                api::webrtc::IceClientAddrs::default(),
             )
             .is_err(),
             "unknown parameter must be rejected"
@@ -253,7 +262,8 @@ mod tests {
                 "synth://vp8?ice=turn:turn.example.com:3478",
                 "http://x/whip/1".into(),
                 None,
-                no_ice_servers()
+                no_ice_servers(),
+                api::webrtc::IceClientAddrs::default(),
             )
             .is_err(),
             "TURN server without credentials must be rejected"

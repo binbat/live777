@@ -19,11 +19,17 @@ cors = ["*"]
 # ]
 
 [webrtc]
-# UDP bind addresses used by WebRTC ICE host candidates.
-# Env override priority: LIVE777_WEBRTC_ICE_UDP_ADDRS > LIVE777_WEBRTC_ICE_UDP_ADDR > LIVETWO_WEBRTC_ICE_UDP_ADDR > config > default.
-# Use "auto" to advertise a non-loopback local address. Use "127.0.0.1:0" only when the browser runs on the same machine.
-# 0.0.0.0 can bind sockets, but it is not a usable advertised ICE candidate address and will be ignored.
-ice_udp_addrs = ["auto"]
+# Local bind addresses used by WebRTC ICE host candidates, formatted as
+# `[udp://|tcp://](<ip>:<port>|auto)` (bare address or "auto" defaults to UDP).
+# - "udp://auto" or port 0 (e.g. ["udp://127.0.0.1:0"]): per-connection ephemeral sockets.
+# - Fixed non-zero port (e.g. ["udp://0.0.0.0:8189"], ["tcp://0.0.0.0:8189"]):
+#   single-port mux mode (one shared socket/listener bound at startup and
+#   dispatched by ICE ufrag; UDP+TCP can share the same port number).
+# - TCP-only (omit udp://, e.g. ["tcp://0.0.0.0:8189"]): passive ICE-TCP only.
+# 0.0.0.0:0 is not a usable advertised ICE candidate address and will be ignored.
+ice_addrs = ["udp://auto"]
+# Single-port UDP + ICE-TCP example:
+# ice_addrs = ["udp://0.0.0.0:8189", "tcp://0.0.0.0:8189"]
 
 # Run server-side WHIP/WHEP sessions as an ICE Lite agent (RFC 8445 section 2.7),
 # as required of WHIP/WHEP endpoints by RFC 9725 / draft-ietf-wish-whep.

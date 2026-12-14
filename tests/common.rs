@@ -32,16 +32,20 @@ macro_rules! bin_path {
     };
 }
 
-/// Pin ICE to loopback and install the test tracing subscriber once per
-/// process. Both WebRTC peers and the spawned tool children inherit the
-/// variable, so CI runners cannot pick an unroutable interface.
+pub const LOOPBACK_ICE_ADDR: &str = "udp://127.0.0.1:0";
+
+pub fn loopback_ice_addrs() -> api::webrtc::IceClientAddrs {
+    api::webrtc::IceClientAddrs::loopback_udp()
+}
+
+pub fn loopback_ice_udp_addrs() -> Vec<SocketAddr> {
+    vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)]
+}
+
+/// Install the test tracing subscriber once per process.
 pub fn init_test_environment() {
     static TRACING_INIT: Once = Once::new();
     TRACING_INIT.call_once(|| {
-        unsafe {
-            std::env::set_var("LIVE777_WEBRTC_ICE_UDP_ADDRS", "127.0.0.1:0");
-        }
-
         let filter = std::env::var("RUST_LOG")
             .unwrap_or_else(|_| "live777=info,liveion=info,livetwo=info,libwish=info".to_string());
         let _ = tracing_subscriber::fmt()
@@ -69,6 +73,7 @@ where
     let addr = listener.local_addr().unwrap();
     let mut config = liveion::config::Config::default();
     config.http.cors = vec!["*".to_string()].into();
+    config.webrtc.ice_addrs = vec![LOOPBACK_ICE_ADDR.to_string()];
     if let Some(token) = token {
         config.auth.tokens = vec![token.to_string()];
     }

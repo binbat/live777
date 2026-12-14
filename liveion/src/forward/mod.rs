@@ -31,6 +31,9 @@ use tracing::trace;
     feature = "rtsp"
 ))]
 use tracing::warn;
+use webrtc::peer_connection::crypto::RTCCryptoProvider;
+use webrtc::peer_connection::transport::tcp_mux::TCPMux;
+use webrtc::peer_connection::transport::udp_mux::UDPMux;
 use webrtc::peer_connection::{
     PeerConnection, RTCIceCandidateInit, RTCIceServer, RTCPeerConnectionState,
     RTCSessionDescription,
@@ -160,12 +163,62 @@ pub struct VideoTrackInfo {
     pub ssrc: Option<u32>,
 }
 
+/// ICE and transport configuration for server-side peers and outgoing cascade peers.
+#[derive(Clone)]
+pub(crate) struct IceConfig {
+    pub ice_servers: Vec<RTCIceServer>,
+    pub ice_udp_addrs: Vec<SocketAddr>,
+    /// Per-connection binds for outgoing cascade peers. These never reuse a
+    /// server mux port, so multiple hops between the same two nodes remain
+    /// independent.
+    pub outgoing_ice: api::webrtc::IceClientAddrs,
+    /// Single shared UDP socket every server-side session multiplexes over
+    /// (fixed `udp://` port in `[webrtc] ice_addrs`); overrides `ice_udp_addrs`
+    /// when set.
+    pub udp_mux: Option<Arc<dyn UDPMux>>,
+    /// Per-connection ICE-TCP bind addresses (ephemeral `tcp://` port in
+    /// `[webrtc] ice_addrs`).
+    pub ice_tcp_addrs: Vec<SocketAddr>,
+    /// Single shared ICE-TCP listener every server-side session accepts on
+    /// (fixed `tcp://` port in `[webrtc] ice_addrs`); adds passive TCP host
+    /// candidates when set.
+    pub tcp_mux: Option<Arc<dyn TCPMux>>,
+    /// Shared crypto provider (reused with `UDPMuxDefault` when UDP muxed).
+    pub crypto_provider: Option<Arc<dyn RTCCryptoProvider>>,
+    /// Server-side sessions run as an ICE Lite agent (RFC 8445 section 2.7):
+    /// answer with `a=ice-lite`, respond to connectivity checks but never
+    /// initiate them, so trickled client candidates the server cannot use
+    /// (browser mDNS `*.local`) no longer break session setup.
+    pub ice_lite: bool,
+}
+
+impl IceConfig {
+    #[cfg(test)]
+    pub(crate) fn unmuxed(
+        ice_servers: Vec<RTCIceServer>,
+        ice_udp_addrs: Vec<SocketAddr>,
+        ice_lite: bool,
+    ) -> Self {
+        Self {
+            ice_servers,
+            outgoing_ice: api::webrtc::IceClientAddrs {
+                udp: ice_udp_addrs.clone(),
+                tcp: Vec::new(),
+            },
+            ice_udp_addrs,
+            udp_mux: None,
+            ice_tcp_addrs: Vec::new(),
+            tcp_mux: None,
+            crypto_provider: None,
+            ice_lite,
+        }
+    }
+}
+
 impl PeerForward {
     pub(crate) fn new(
         stream: impl ToString,
-        ice_server: Vec<RTCIceServer>,
-        ice_udp_addrs: Vec<SocketAddr>,
-        ice_lite: bool,
+        ice: IceConfig,
         cables: Arc<crate::stream::cable::CableHub>,
         strategy: api::strategy::Strategy,
         lifecycle_sender: broadcast::Sender<Event>,
@@ -175,9 +228,7 @@ impl PeerForward {
             publish_lock: Arc::new(Mutex::new(())),
             internal: Arc::new(PeerForwardInternal::new(
                 stream,
-                ice_server,
-                ice_udp_addrs,
-                ice_lite,
+                ice,
                 cables,
                 strategy,
                 lifecycle_sender,
@@ -467,8 +518,14 @@ impl PeerForward {
             .decide_publish_generation(&media_profile)
             .await;
 
-        let (peer, gather_complete, connection_state_rx) =
-            self.new_publish_peer(media_info).await?;
+        let (peer, gather_complete, connection_state_rx) = self
+            .internal
+            .new_publish_peer(
+                media_info,
+                Arc::downgrade(&self.internal),
+                internal::IceDirection::Outgoing,
+            )
+            .await?;
 
         // From here on the peer is not yet registered as a session, so any
         // failure must close it explicitly — nothing else will clean it up.
@@ -525,7 +582,11 @@ impl PeerForward {
         watch::Receiver<RTCPeerConnectionState>,
     )> {
         self.internal
-            .new_publish_peer(media_info, Arc::downgrade(&self.internal))
+            .new_publish_peer(
+                media_info,
+                Arc::downgrade(&self.internal),
+                internal::IceDirection::Server,
+            )
             .await
     }
 
@@ -825,8 +886,14 @@ impl PeerForward {
             has_data_channel: false,
         };
 
-        let (peer, gather_complete, connection_state_rx, session_id) =
-            self.new_subscription_peer(media_info.clone()).await?;
+        let (peer, gather_complete, connection_state_rx, session_id) = self
+            .internal
+            .new_subscription_peer(
+                media_info.clone(),
+                Arc::downgrade(&self.internal),
+                internal::IceDirection::Outgoing,
+            )
+            .await?;
 
         // From here on the peer is not yet registered as a session, so any
         // failure must close it explicitly — nothing else will clean it up.
@@ -892,7 +959,11 @@ impl PeerForward {
         String,
     )> {
         self.internal
-            .new_subscription_peer(media_info, Arc::downgrade(&self.internal))
+            .new_subscription_peer(
+                media_info,
+                Arc::downgrade(&self.internal),
+                internal::IceDirection::Server,
+            )
             .await
     }
 
@@ -1439,9 +1510,7 @@ a=end-of-candidates";
         };
         let forward = PeerForward::new(
             "server-cable-test",
-            vec![],
-            api::webrtc::resolve_webrtc_ice_udp_addrs(Some(vec!["127.0.0.1:0".to_owned()])),
-            true,
+            super::IceConfig::unmuxed(vec![], vec!["127.0.0.1:0".parse().unwrap()], true),
             std::sync::Arc::new(crate::stream::cable::CableHub::from_configs(&[cable])),
             api::strategy::Strategy::default(),
             tokio::sync::broadcast::channel(4).0,
@@ -1498,9 +1567,7 @@ a=end-of-candidates";
 
         let forward = PeerForward::new(
             "cable-dedupe-test",
-            vec![],
-            api::webrtc::resolve_webrtc_ice_udp_addrs(Some(vec!["127.0.0.1:0".to_owned()])),
-            true,
+            super::IceConfig::unmuxed(vec![], vec!["127.0.0.1:0".parse().unwrap()], true),
             std::sync::Arc::new(crate::stream::cable::CableHub::from_configs(&[
                 crate::config::CableConfig::new("control"),
             ])),
@@ -1582,9 +1649,7 @@ a=end-of-candidates";
         let offer = offer_peer.create_offer(None).await?;
         let forward = PeerForward::new(
             "bwe-contract-test",
-            vec![],
-            api::webrtc::resolve_webrtc_ice_udp_addrs(Some(vec!["127.0.0.1:0".to_owned()])),
-            true,
+            super::IceConfig::unmuxed(vec![], vec!["127.0.0.1:0".parse().unwrap()], true),
             std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
             api::strategy::Strategy::default(),
             tokio::sync::broadcast::channel(4).0,
@@ -1667,9 +1732,7 @@ a=end-of-candidates";
         let (event_tx, mut event_rx) = tokio::sync::broadcast::channel(16);
         let forward = PeerForward::new(
             "lifecycle-test",
-            vec![],
-            api::webrtc::resolve_webrtc_ice_udp_addrs(Some(vec!["127.0.0.1:0".to_owned()])),
-            true,
+            super::IceConfig::unmuxed(vec![], vec!["127.0.0.1:0".parse().unwrap()], true),
             std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
             api::strategy::Strategy::default(),
             event_tx,
@@ -1811,9 +1874,7 @@ a=end-of-candidates";
     async fn confirm_orphan_teardown_empty_forward_is_orphan() {
         let forward = PeerForward::new(
             "orphan-empty",
-            vec![],
-            vec![],
-            true,
+            super::IceConfig::unmuxed(vec![], vec![], true),
             std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
             api::strategy::Strategy::default(),
             tokio::sync::broadcast::channel(4).0,
@@ -1830,9 +1891,7 @@ a=end-of-candidates";
     async fn confirm_orphan_teardown_virtual_publisher_keeps_stream() {
         let forward = PeerForward::new(
             "orphan-virtual",
-            vec![],
-            vec![],
-            true,
+            super::IceConfig::unmuxed(vec![], vec![], true),
             std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
             api::strategy::Strategy::default(),
             tokio::sync::broadcast::channel(4).0,
@@ -1911,9 +1970,7 @@ a=end-of-candidates";
         let (event_tx, mut event_rx) = tokio::sync::broadcast::channel(16);
         let forward = PeerForward::new(
             "replace-test",
-            vec![],
-            api::webrtc::resolve_webrtc_ice_udp_addrs(Some(vec!["127.0.0.1:0".to_owned()])),
-            true,
+            super::IceConfig::unmuxed(vec![], vec!["127.0.0.1:0".parse().unwrap()], true),
             std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
             api::strategy::Strategy::default(),
             event_tx,
@@ -1988,9 +2045,7 @@ a=end-of-candidates";
         };
         let forward = PeerForward::new(
             "no-override-test",
-            vec![],
-            api::webrtc::resolve_webrtc_ice_udp_addrs(Some(vec!["127.0.0.1:0".to_owned()])),
-            true,
+            super::IceConfig::unmuxed(vec![], vec!["127.0.0.1:0".parse().unwrap()], true),
             std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
             strategy,
             tokio::sync::broadcast::channel(4).0,
@@ -2025,9 +2080,7 @@ a=end-of-candidates";
     async fn cascade_pull_incumbent_is_not_displaced() -> crate::result::Result<()> {
         let forward = PeerForward::new(
             "cascade-incumbent-test",
-            vec![],
-            api::webrtc::resolve_webrtc_ice_udp_addrs(Some(vec!["127.0.0.1:0".to_owned()])),
-            true,
+            super::IceConfig::unmuxed(vec![], vec!["127.0.0.1:0".parse().unwrap()], true),
             std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
             api::strategy::Strategy::default(),
             tokio::sync::broadcast::channel(4).0,
@@ -2080,9 +2133,7 @@ a=end-of-candidates";
     async fn connecting_incumbents_are_not_replaced() -> crate::result::Result<()> {
         let forward = PeerForward::new(
             "cascade-connecting-incumbent-test",
-            vec![],
-            api::webrtc::resolve_webrtc_ice_udp_addrs(Some(vec!["127.0.0.1:0".to_owned()])),
-            true,
+            super::IceConfig::unmuxed(vec![], vec!["127.0.0.1:0".parse().unwrap()], true),
             std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
             api::strategy::Strategy::default(),
             tokio::sync::broadcast::channel(4).0,

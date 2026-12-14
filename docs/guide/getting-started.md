@@ -67,7 +67,7 @@ server log first (`docker logs live777`).
   server, so it validates the server itself. Clients on **other machines**
   additionally need working ICE: the default configuration has no ICE
   servers (host candidates only, LAN-only). Configure `[[ice_servers]]` /
-  `[webrtc] ice_udp_addrs` in `live777.toml` for remote or NAT-crossing
+  `[webrtc] ice_addrs` in `live777.toml` for remote or NAT-crossing
   clients — see the [live777 configuration guide](/guide/live777).
 
 ## Stop and clean up

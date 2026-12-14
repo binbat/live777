@@ -51,11 +51,6 @@ mod cascade_cluster {
 
     fn init_test_environment() {
         TRACING_INIT.call_once(|| {
-            // All WebRTC peers run in this process; pin ICE candidates to
-            // loopback so CI runners cannot choose an unroutable interface.
-            unsafe {
-                std::env::set_var("LIVE777_WEBRTC_ICE_UDP_ADDRS", "127.0.0.1:0");
-            }
             let filter = std::env::var("RUST_LOG")
                 .unwrap_or_else(|_| "liveman=info,liveion=info".to_string());
             let _ = tracing_subscriber::fmt()
@@ -76,6 +71,7 @@ mod cascade_cluster {
 
     async fn boot_liveion(strategy_edit: impl FnOnce(&mut liveion::config::Config)) -> SocketAddr {
         let mut cfg = liveion::config::Config::default();
+        cfg.webrtc.ice_addrs = vec!["udp://127.0.0.1:0".to_string()];
         strategy_edit(&mut cfg);
         let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
             .await
@@ -208,7 +204,7 @@ mod cascade_cluster {
             PeerConnectionBuilder::<SocketAddr>::new()
                 .with_media_engine(media_engine)
                 .with_handler(handler)
-                .with_udp_addrs(livetwo::utils::webrtc::ice_udp_addrs())
+                .with_udp_addrs(crate::common::loopback_ice_udp_addrs())
                 .with_configuration(RTCConfigurationBuilder::new().build())
                 .build()
                 .await

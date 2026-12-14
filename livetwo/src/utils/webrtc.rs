@@ -1,37 +1,82 @@
 use anyhow::{Result, anyhow};
 use libwish::Client;
 use rtc::ice::mdns::MulticastDnsMode;
+use rtc::ice::network_type::NetworkType;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use webrtc::peer_connection::{
-    PeerConnection, PeerConnectionEventHandler, RTCConfigurationBuilder, RTCIceGatheringState,
-    RTCPeerConnectionState, RTCSessionDescription, SettingEngine, SettingEngineBuilder,
+    PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder,
+    RTCIceGatheringState, RTCPeerConnectionState, RTCSessionDescription, SettingEngine,
+    SettingEngineBuilder,
 };
 
 const OFFER_ICE_CANDIDATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 const DISABLE_MDNS_ENV: &str = "LIVE777_WEBRTC_DISABLE_MDNS";
 
-pub fn ice_udp_addrs() -> Vec<SocketAddr> {
-    api::webrtc::resolve_webrtc_ice_udp_addrs(None)
+pub fn default_ice_addrs() -> api::webrtc::IceClientAddrs {
+    api::webrtc::resolve_webrtc_ice_client_addrs(&[]).expect("default ICE addrs are valid")
 }
 
 pub fn setting_engine() -> SettingEngine {
-    setting_engine_with_mdns_disabled(
+    setting_engine_for_ice(&default_ice_addrs())
+}
+
+pub fn setting_engine_for_ice(addrs: &api::webrtc::IceClientAddrs) -> SettingEngine {
+    setting_engine_with_options(
         std::env::var(DISABLE_MDNS_ENV).is_ok_and(|value| value == "1"),
+        addrs,
     )
 }
 
-fn setting_engine_with_mdns_disabled(disable_mdns: bool) -> SettingEngine {
+fn network_types_for_ice(addrs: &api::webrtc::IceClientAddrs) -> Vec<NetworkType> {
+    let mut network_types = Vec::new();
+    if !addrs.udp.is_empty() {
+        network_types.push(NetworkType::Udp4);
+        network_types.push(NetworkType::Udp6);
+    }
+    if !addrs.tcp.is_empty() {
+        network_types.push(NetworkType::Tcp4);
+        network_types.push(NetworkType::Tcp6);
+    }
+    network_types
+}
+
+fn setting_engine_with_options(
+    disable_mdns: bool,
+    addrs: &api::webrtc::IceClientAddrs,
+) -> SettingEngine {
     let builder = SettingEngineBuilder::new();
     let builder = if disable_mdns {
         builder.with_multicast_dns_mode(MulticastDnsMode::Disabled)
     } else {
         builder
     };
+    let network_types = network_types_for_ice(addrs);
+    let builder = if !network_types.is_empty() {
+        builder.with_network_types(network_types)
+    } else {
+        builder
+    };
     builder.build()
+}
+
+pub fn apply_ice_addrs(
+    builder: PeerConnectionBuilder<SocketAddr>,
+    addrs: &api::webrtc::IceClientAddrs,
+) -> PeerConnectionBuilder<SocketAddr> {
+    let builder = if !addrs.udp.is_empty() {
+        builder.with_udp_addrs(addrs.udp.clone())
+    } else {
+        builder
+    };
+    if !addrs.tcp.is_empty() {
+        builder.with_tcp_addrs(addrs.tcp.clone())
+    } else {
+        builder
+    }
 }
 
 pub async fn setup_connection(
@@ -194,16 +239,36 @@ mod tests {
 
     #[test]
     fn mdns_is_disabled_only_by_explicit_opt_in() {
+        let udp_only = api::webrtc::IceClientAddrs::loopback_udp();
         assert_eq!(
-            setting_engine_with_mdns_disabled(false)
+            setting_engine_with_options(false, &udp_only)
                 .multicast_dns()
                 .mode,
             MulticastDnsMode::QueryOnly
         );
         assert_eq!(
-            setting_engine_with_mdns_disabled(true).multicast_dns().mode,
+            setting_engine_with_options(true, &udp_only)
+                .multicast_dns()
+                .mode,
             MulticastDnsMode::Disabled
         );
+    }
+
+    #[test]
+    fn setting_engine_configures_network_types_from_ice_addrs() {
+        let tcp_only = api::webrtc::IceClientAddrs::loopback_tcp();
+        let tcp_types = network_types_for_ice(&tcp_only);
+        assert!(!tcp_types.contains(&NetworkType::Udp4));
+        assert!(tcp_types.contains(&NetworkType::Tcp4));
+        assert!(tcp_types.contains(&NetworkType::Tcp6));
+
+        let both = api::webrtc::IceClientAddrs {
+            udp: vec!["127.0.0.1:0".parse().unwrap()],
+            tcp: vec!["127.0.0.1:0".parse().unwrap()],
+        };
+        let both_types = network_types_for_ice(&both);
+        assert!(both_types.contains(&NetworkType::Udp4));
+        assert!(both_types.contains(&NetworkType::Tcp4));
     }
 
     #[tokio::test]
@@ -220,9 +285,11 @@ mod tests {
                 CancellationToken::new(),
                 gather_complete.clone(),
             ))
-            .with_udp_addrs(api::webrtc::resolve_webrtc_ice_udp_addrs(Some(vec![
-                "0.0.0.0:0".to_string(),
-            ])))
+            .with_udp_addrs(
+                api::webrtc::resolve_webrtc_ice_client_addrs(&["0.0.0.0:0".to_string()])
+                    .unwrap()
+                    .udp,
+            )
             .build()
             .await
             .unwrap();

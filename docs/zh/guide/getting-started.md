@@ -58,7 +58,7 @@ WHEP 订阅、解码）以及原因。请先看服务器日志（`docker logs li
 - 自检完全在容器内针对本机服务器运行，因此只验证服务器本身。**其他机
   器上**的客户端还需要 ICE 可用：默认配置没有任何 ICE 服务器（仅
   host candidate，仅限局域网）。面向远程或需要穿越 NAT 的客户端，请
-  在 `live777.toml` 中配置 `[[ice_servers]]` / `[webrtc] ice_udp_addrs`
+  在 `live777.toml` 中配置 `[[ice_servers]]` / `[webrtc] ice_addrs`
   ——见 [live777 配置指南](/zh/guide/live777)。
 
 ## 停止与清理

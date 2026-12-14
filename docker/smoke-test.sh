@@ -19,7 +19,7 @@
 #
 # Exit 0: success — stdout carries only the final whepprobe JSON.
 # Exit 1: failure — the last probe JSON and tool logs go to stderr.
-# Disable pathname expansion: TOKEN_OPT must undergo word splitting only.
+# Disable pathname expansion: ICE_ADDR_OPT and TOKEN_OPT must undergo word splitting only.
 set -uf
 
 usage() {
@@ -66,6 +66,7 @@ TOKEN_OPT=""
 if [ -n "${SMOKE_TOKEN:-}" ]; then
     TOKEN_OPT="-t ${SMOKE_TOKEN}"
 fi
+ICE_ADDR_OPT=""
 
 LIVE777_PID=""
 SYNTH_PID=""
@@ -125,10 +126,9 @@ listen = "127.0.0.1:$PORT"
 listen = "127.0.0.1:0"
 
 [webrtc]
-ice_udp_addrs = ["127.0.0.1:0"]
+ice_addrs = ["udp://127.0.0.1:0"]
 EOF
-    LIVE777_WEBRTC_ICE_UDP_ADDRS="127.0.0.1:0"
-    export LIVE777_WEBRTC_ICE_UDP_ADDRS
+    ICE_ADDR_OPT="--ice-addr udp://127.0.0.1:0"
     live777 -v -c "$LOG_DIR/live777.toml" >"$LOG_DIR/live777.log" 2>&1 &
     LIVE777_PID=$!
     echo "smoke-test: started live777 (pid $LIVE777_PID), waiting for $SERVER_URL" >&2
@@ -158,9 +158,9 @@ fi
 
 # Publish in the background. --ice-server "" is explicit but redundant: the
 # tools default to no ICE servers (host candidates only), so the check stays
-# off the internet. $TOKEN_OPT intentionally expands to two words.
+# off the internet. $ICE_ADDR_OPT and $TOKEN_OPT intentionally expand to words.
 # shellcheck disable=SC2086
-whipsynth -v --whip "$SERVER_URL/whip/$STREAM" --acodec opus --ice-server "" $TOKEN_OPT \
+whipsynth -v --whip "$SERVER_URL/whip/$STREAM" --acodec opus --ice-server "" $ICE_ADDR_OPT $TOKEN_OPT \
     >"$LOG_DIR/whipsynth.log" 2>&1 &
 SYNTH_PID=$!
 echo "smoke-test: publishing stream '$STREAM' with whipsynth (pid $SYNTH_PID)" >&2
@@ -202,7 +202,7 @@ LAST_JSON=""
 while [ "$attempt" -le "$ATTEMPTS" ]; do
     # shellcheck disable=SC2086
     if LAST_JSON=$(whepprobe --whep "$SERVER_URL/whep/$STREAM" --output json \
-        --decode-duration 1 --timeout 10 --ice-server "" $TOKEN_OPT); then
+        --decode-duration 1 --timeout 10 --ice-server "" $ICE_ADDR_OPT $TOKEN_OPT); then
         if probe_audio_valid "$LAST_JSON"; then
             echo "$LAST_JSON"
             exit 0

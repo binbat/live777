@@ -2213,6 +2213,7 @@ name = "iceserver"
 version = "0.10.2"
 dependencies = [
  "anyhow",
+ "api",
  "base64 0.22.1",
  "clap",
  "hmac",

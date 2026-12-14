@@ -32,6 +32,9 @@ pub struct ProbeConfig {
     /// ICE servers used for gathering the offer; an empty list means host
     /// candidates only (loopback setups).
     pub ice_servers: Vec<RTCIceServer>,
+    /// Local UDP/TCP bind addresses ICE binds to; empty means auto-discovered
+    /// interface UDP addresses.
+    pub ice_addrs: api::webrtc::IceClientAddrs,
 }
 
 impl Default for ProbeConfig {
@@ -43,6 +46,7 @@ impl Default for ProbeConfig {
             sprop_params: None,
             token: None,
             ice_servers: Vec::new(),
+            ice_addrs: api::webrtc::IceClientAddrs::default(),
         }
     }
 }

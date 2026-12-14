@@ -165,10 +165,9 @@ listen = "127.0.0.1:$SERVER_PORT"
 listen = "127.0.0.1:0"
 
 [webrtc]
-ice_udp_addrs = ["127.0.0.1:0"]
+ice_addrs = ["udp://127.0.0.1:0"]
 EOF
 
-export LIVE777_WEBRTC_ICE_UDP_ADDRS="127.0.0.1:0"
 SERVER_URL="http://127.0.0.1:$SERVER_PORT"
 TOKEN_ARGS=()
 if [[ -n "${SMOKE_TOKEN:-}" ]]; then
@@ -201,12 +200,12 @@ if ((ready == 0)); then
     exit 1
 fi
 
-"$WHIPINTO_BIN" -v --ice-server "" "${TOKEN_ARGS[@]}" \
+"$WHIPINTO_BIN" -v --ice-server "" --ice-addr udp://127.0.0.1:0 "${TOKEN_ARGS[@]}" \
     -i 'synth://h264?width=320&height=240&fps=15' \
     -w "$SERVER_URL/whip/$STREAM" >"$TMP_DIR/whipinto.log" 2>&1 &
 PUBLISHER_PID=$!
 
-"$WHEPFROM_BIN" -v --ice-server "" "${TOKEN_ARGS[@]}" \
+"$WHEPFROM_BIN" -v --ice-server "" --ice-addr udp://127.0.0.1:0 "${TOKEN_ARGS[@]}" \
     -w "$SERVER_URL/whep/$STREAM" \
     -o "rtp://127.0.0.1:$RTP_PORT" --sdp-file "$SDP_FILE" \
     >"$TMP_DIR/whepfrom.log" 2>&1 &

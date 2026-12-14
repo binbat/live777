@@ -68,6 +68,8 @@ async fn start_publisher_with_codec(
             "15",
             "--ice-server",
             "",
+            "--ice-addr",
+            common::LOOPBACK_ICE_ADDR,
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())

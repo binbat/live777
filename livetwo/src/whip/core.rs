@@ -37,6 +37,9 @@ pub struct PublishPeerOptions {
     /// server's own ice-servers from the WHIP response Link headers replace
     /// this list via `set_configuration` once the answer arrives.
     pub ice_servers: Vec<RTCIceServer>,
+    /// Local UDP/TCP bind addresses ICE binds to. Empty falls back to
+    /// auto-discovered interface UDP addresses (or `127.0.0.1:0`).
+    pub ice_addrs: api::webrtc::IceClientAddrs,
     /// Extra video codec registrations applied *before* the default codecs so
     /// the SDP offer prefers them (e.g. H265 with sprop parameters or AV1 with
     /// a resolution-derived level-idx).
@@ -96,14 +99,21 @@ pub async fn create_publish_peer(
         .with_ice_servers(options.ice_servers)
         .build();
 
+    let ice_addrs = if options.ice_addrs.is_empty() {
+        utils::webrtc::default_ice_addrs()
+    } else {
+        options.ice_addrs
+    };
+
+    let builder = PeerConnectionBuilder::<std::net::SocketAddr>::new()
+        .with_media_engine(m)
+        .with_interceptor_registry(registry)
+        .with_setting_engine(utils::webrtc::setting_engine_for_ice(&ice_addrs))
+        .with_handler(handler)
+        .with_configuration(config);
+
     let peer: Arc<dyn PeerConnection> = Arc::new(
-        PeerConnectionBuilder::new()
-            .with_media_engine(m)
-            .with_interceptor_registry(registry)
-            .with_setting_engine(utils::webrtc::setting_engine())
-            .with_handler(handler)
-            .with_udp_addrs(utils::webrtc::ice_udp_addrs())
-            .with_configuration(config)
+        utils::webrtc::apply_ice_addrs(builder, &ice_addrs)
             .build()
             .await
             .map_err(|error| anyhow!(format!("{:?}: {}", error, error)))?,
@@ -529,6 +539,7 @@ mod tests {
             Arc::new(Notify::new()),
             PublishPeerOptions {
                 ice_servers: Vec::new(),
+                ice_addrs: api::webrtc::IceClientAddrs::loopback_udp(),
                 extra_video_codecs: Vec::new(),
                 cable: None,
             },

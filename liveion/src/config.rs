@@ -107,20 +107,28 @@ pub struct Sdp {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WebRtc {
-    /// UDP bind addresses used by WebRTC ICE host candidates.
+    /// Local bind addresses used by WebRTC ICE host candidates, formatted as
+    /// `[udp://|tcp://](<ip>:<port>|auto)` (bare address or `"auto"` defaults
+    /// to UDP).
     ///
-    /// Environment variables are still supported and take priority:
-    /// LIVE777_WEBRTC_ICE_UDP_ADDRS, LIVE777_WEBRTC_ICE_UDP_ADDR,
-    /// LIVETWO_WEBRTC_ICE_UDP_ADDR.
-    #[serde(default = "default_webrtc_ice_udp_addrs")]
-    pub ice_udp_addrs: Vec<String>,
+    /// - `"udp://auto"` or port `0` (e.g. `["udp://127.0.0.1:0"]`): each session
+    ///   binds its own ephemeral socket/listener.
+    /// - Fixed non-zero port (e.g. `["udp://0.0.0.0:8189"]`,
+    ///   `["tcp://0.0.0.0:8189"]`): binds one shared `UDPMuxDefault` /
+    ///   `TCPMuxDefault` at startup and multiplexes every server-side WHIP/WHEP
+    ///   session over it by ICE ufrag (single-port mode). UDP and TCP can
+    ///   share the same port number. UDP-muxed sessions gather host candidates
+    ///   only, so `[[ice_servers]]` do not apply to them.
+    /// - TCP-only (no `udp://` entries, e.g. `["tcp://0.0.0.0:8189"]`): disables
+    ///   UDP and serves passive ICE-TCP host candidates only.
+    #[serde(default = "default_webrtc_ice_addrs", alias = "ice_udp_addrs")]
+    pub ice_addrs: Vec<String>,
     /// Run server-side WebRTC sessions as an ICE Lite agent (RFC 8445
     /// section 2.7), as required of WHIP/WHEP endpoints by RFC 9725 and
     /// draft-ietf-wish-whep: answer with `a=ice-lite`, only respond to
-    /// connectivity checks, never initiate them. This lets trickle-ICE
-    /// clients connect even when their candidates are unusable by the
-    /// server (e.g. browser mDNS `*.local` candidates, which liveion does
-    /// not resolve). Lite agents gather host candidates only, so
+    /// connectivity checks, never initiate them, so trickled client candidates
+    /// the server cannot use (browser mDNS `*.local`) no longer break
+    /// session setup. Lite agents gather host candidates only, so
     /// `[[ice_servers]]` are not used by server-side sessions in this mode;
     /// set this to false if the server itself is behind NAT and needs
     /// srflx/relay candidates, or if a peer requires a full-ICE server.
@@ -128,8 +136,8 @@ pub struct WebRtc {
     pub ice_lite: bool,
 }
 
-fn default_webrtc_ice_udp_addrs() -> Vec<String> {
-    vec![api::webrtc::DEFAULT_WEBRTC_ICE_UDP_ADDR.to_string()]
+fn default_webrtc_ice_addrs() -> Vec<String> {
+    vec![api::webrtc::DEFAULT_WEBRTC_ICE_ADDR.to_string()]
 }
 
 fn default_webrtc_ice_lite() -> bool {
@@ -139,7 +147,7 @@ fn default_webrtc_ice_lite() -> bool {
 impl Default for WebRtc {
     fn default() -> Self {
         Self {
-            ice_udp_addrs: default_webrtc_ice_udp_addrs(),
+            ice_addrs: default_webrtc_ice_addrs(),
             ice_lite: default_webrtc_ice_lite(),
         }
     }
@@ -364,6 +372,68 @@ mod tests {
         assert!(cfg.ice_servers.is_empty());
         let cfg: Config = toml::from_str("ice_servers = []").unwrap();
         assert!(cfg.ice_servers.is_empty());
+    }
+
+    #[test]
+    fn webrtc_addrs_accept_fixed_port_and_ephemeral_configs() {
+        let cfg: Config = toml::from_str(
+            r#"
+[webrtc]
+ice_addrs = ["udp://0.0.0.0:8189", "tcp://0.0.0.0:8189"]
+"#,
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(
+            cfg.webrtc.ice_addrs,
+            vec!["udp://0.0.0.0:8189", "tcp://0.0.0.0:8189"]
+        );
+
+        let cfg: Config = toml::from_str(
+            r#"
+[webrtc]
+ice_addrs = ["tcp://0.0.0.0:8189"]
+"#,
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+
+        let cfg: Config = toml::from_str(
+            r#"
+[webrtc]
+ice_addrs = ["auto", "tcp://127.0.0.1:0"]
+"#,
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn webrtc_addrs_validate_rejects_invalid_multiple_and_mixed_mux_addrs() {
+        for raw in [
+            r#"[webrtc]
+ice_addrs = ["http://127.0.0.1:8189"]"#,
+            r#"[webrtc]
+ice_addrs = [":8189"]"#,
+            r#"[webrtc]
+ice_addrs = ["8189"]"#,
+            r#"[webrtc]
+ice_addrs = ["not-an-addr"]"#,
+            r#"[webrtc]
+ice_addrs = ["udp://0.0.0.0:8189", "udp://0.0.0.0:8190"]"#,
+            r#"[webrtc]
+ice_addrs = ["udp://0.0.0.0:8189", "auto"]"#,
+            r#"[webrtc]
+ice_addrs = ["tcp://bad"]"#,
+            r#"[webrtc]
+ice_addrs = ["tcp://0.0.0.0:8189", "tcp://127.0.0.1:0"]"#,
+        ] {
+            let cfg: Config = toml::from_str(raw).unwrap();
+            assert!(
+                cfg.validate().is_err(),
+                "expected Config::validate() to reject invalid ICE addrs:\n{raw}"
+            );
+        }
     }
 
     #[test]
@@ -652,8 +722,19 @@ mod webrtc_tests {
     use super::*;
 
     #[test]
-    fn deserializes_webrtc_ice_udp_addrs_config() {
+    fn deserializes_webrtc_ice_addrs_config() {
         let cfg: Config = toml::from_str(
+            r#"
+            [webrtc]
+            ice_addrs = ["udp://127.0.0.1:0"]
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(cfg.webrtc.ice_addrs, vec!["udp://127.0.0.1:0"]);
+
+        // Legacy `ice_udp_addrs` key still deserializes into `ice_addrs`.
+        let legacy: Config = toml::from_str(
             r#"
             [webrtc]
             ice_udp_addrs = ["127.0.0.1:0"]
@@ -661,7 +742,7 @@ mod webrtc_tests {
         )
         .unwrap();
 
-        assert_eq!(cfg.webrtc.ice_udp_addrs, vec!["127.0.0.1:0"]);
+        assert_eq!(legacy.webrtc.ice_addrs, vec!["127.0.0.1:0"]);
     }
 
     #[test]
@@ -738,6 +819,9 @@ impl Config {
             .cors
             .validate()
             .map_err(|e| anyhow::anyhow!("http.cors error: {e}"))?;
+
+        api::webrtc::validate_webrtc_ice_addrs(&self.webrtc.ice_addrs)
+            .map_err(|e| anyhow::anyhow!("webrtc.ice_addrs error: {e}"))?;
 
         for ice_server in self.ice_servers.iter() {
             ice_server

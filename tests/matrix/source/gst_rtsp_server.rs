@@ -184,6 +184,7 @@ impl Source for GstRtspServerSource {
                 None,
                 "control".to_string(),
                 Vec::new(),
+                crate::runner::loopback_ice_addrs(),
             )
             .await
         });
