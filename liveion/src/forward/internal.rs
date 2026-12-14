@@ -993,6 +993,13 @@ pub(crate) struct PeerForwardInternal {
     pub(crate) strategy: api::strategy::Strategy,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IceDirection {
+    Server,
+    #[cfg_attr(not(feature = "cascade"), allow(dead_code))]
+    Outgoing,
+}
+
 impl PeerForwardInternal {
     pub(crate) fn new(
         stream: impl ToString,
@@ -1035,15 +1042,23 @@ impl PeerForwardInternal {
         }
     }
 
-    fn build_setting_engine(&self) -> SettingEngine {
+    fn build_setting_engine(&self, direction: IceDirection) -> SettingEngine {
         let mut builder = SettingEngineBuilder::new()
             .with_multicast_dns_mode(MulticastDnsMode::Disabled)
             .with_lite(self.ice.ice_lite);
         if let Some(provider) = &self.ice.crypto_provider {
             builder = builder.with_crypto_provider(provider.clone());
         }
-        let udp_enabled = self.ice.udp_mux.is_some() || !self.ice.ice_udp_addrs.is_empty();
-        let tcp_enabled = self.ice.tcp_mux.is_some() || !self.ice.ice_tcp_addrs.is_empty();
+        let (udp_enabled, tcp_enabled) = match direction {
+            IceDirection::Server => (
+                self.ice.udp_mux.is_some() || !self.ice.ice_udp_addrs.is_empty(),
+                self.ice.tcp_mux.is_some() || !self.ice.ice_tcp_addrs.is_empty(),
+            ),
+            IceDirection::Outgoing => (
+                !self.ice.outgoing_ice.udp.is_empty(),
+                !self.ice.outgoing_ice.tcp.is_empty(),
+            ),
+        };
         let mut network_types = Vec::new();
         if udp_enabled {
             network_types.push(NetworkType::Udp4);
@@ -1059,11 +1074,11 @@ impl PeerForwardInternal {
         builder.build()
     }
 
-    fn effective_ice_servers(&self) -> Vec<RTCIceServer> {
-        // ICE Lite and UDP-muxed sessions gather host candidates only
-        // (RFC 8445 section 2.7; webrtc ignores STUN/TURN on a UDP mux),
-        // so configured ICE servers must not reach the agent or logs.
-        if self.ice.ice_lite || self.ice.udp_mux.is_some() {
+    fn effective_ice_servers(&self, direction: IceDirection) -> Vec<RTCIceServer> {
+        // ICE Lite and server-side UDP-muxed sessions gather host candidates
+        // only. An outgoing cascade has its own sockets and can still gather
+        // srflx/relay candidates when full ICE is enabled.
+        if self.ice.ice_lite || (direction == IceDirection::Server && self.ice.udp_mux.is_some()) {
             Vec::new()
         } else {
             self.ice.ice_servers.clone()
@@ -1073,24 +1088,37 @@ impl PeerForwardInternal {
     fn apply_ice_transports(
         &self,
         builder: PeerConnectionBuilder<SocketAddr>,
+        direction: IceDirection,
     ) -> PeerConnectionBuilder<SocketAddr> {
-        // A configured UDP mux carries every session on one shared socket,
-        // demultiplexed by ICE ufrag. The builder treats `with_udp_addrs` and
-        // `with_udp_mux` as mutually exclusive (the mux owns the socket), so
-        // the per-connection binds of `ice_udp_addrs` only apply without one.
-        let builder = match &self.ice.udp_mux {
-            Some(mux) => builder.with_udp_mux(mux.clone()),
-            None if !self.ice.ice_udp_addrs.is_empty() => {
-                builder.with_udp_addrs(self.ice.ice_udp_addrs.clone())
+        match direction {
+            IceDirection::Server => {
+                let builder = match &self.ice.udp_mux {
+                    Some(mux) => builder.with_udp_mux(mux.clone()),
+                    None if !self.ice.ice_udp_addrs.is_empty() => {
+                        builder.with_udp_addrs(self.ice.ice_udp_addrs.clone())
+                    }
+                    None => builder,
+                };
+                match &self.ice.tcp_mux {
+                    Some(mux) => builder.with_tcp_mux(mux.clone()),
+                    None if !self.ice.ice_tcp_addrs.is_empty() => {
+                        builder.with_tcp_addrs(self.ice.ice_tcp_addrs.clone())
+                    }
+                    None => builder,
+                }
             }
-            None => builder,
-        };
-        match &self.ice.tcp_mux {
-            Some(mux) => builder.with_tcp_mux(mux.clone()),
-            None if !self.ice.ice_tcp_addrs.is_empty() => {
-                builder.with_tcp_addrs(self.ice.ice_tcp_addrs.clone())
+            IceDirection::Outgoing => {
+                let builder = if self.ice.outgoing_ice.udp.is_empty() {
+                    builder
+                } else {
+                    builder.with_udp_addrs(self.ice.outgoing_ice.udp.clone())
+                };
+                if self.ice.outgoing_ice.tcp.is_empty() {
+                    builder
+                } else {
+                    builder.with_tcp_addrs(self.ice.outgoing_ice.tcp.clone())
+                }
             }
-            None => builder,
         }
     }
 
@@ -2218,6 +2246,7 @@ impl PeerForwardInternal {
         &self,
         media_info: MediaInfo,
         internal_weak: std::sync::Weak<PeerForwardInternal>,
+        direction: IceDirection,
     ) -> Result<(
         Arc<dyn PeerConnection>,
         Arc<Notify>,
@@ -2255,8 +2284,8 @@ impl PeerForwardInternal {
         );
         *self.rtcp_egress_counters.lock().unwrap() = Some(egress_counters);
 
-        let s = self.build_setting_engine();
-        let ice_servers = self.effective_ice_servers();
+        let s = self.build_setting_engine(direction);
+        let ice_servers = self.effective_ice_servers(direction);
         info!(
             "ICE servers for publish: count={}, urls=[{}], has_username={}, has_credential={}",
             ice_servers.len(),
@@ -2290,8 +2319,11 @@ impl PeerForwardInternal {
             .with_setting_engine(s)
             .with_handler(Arc::new(handler.clone()))
             .with_configuration(config);
-        let peer: Arc<dyn PeerConnection> =
-            Arc::new(self.apply_ice_transports(builder).build().await?);
+        let peer: Arc<dyn PeerConnection> = Arc::new(
+            self.apply_ice_transports(builder, direction)
+                .build()
+                .await?,
+        );
         handler.set_peer(Arc::downgrade(&peer)).await;
         // Store weak ref so the handler can find the peer during events
         *self.publish_peer_ref.lock().await = Some(Arc::downgrade(&peer));
@@ -2541,6 +2573,7 @@ impl PeerForwardInternal {
         &self,
         media_info: MediaInfo,
         internal_weak: std::sync::Weak<PeerForwardInternal>,
+        direction: IceDirection,
     ) -> Result<(
         Arc<dyn PeerConnection>,
         Arc<Notify>,
@@ -2580,8 +2613,8 @@ impl PeerForwardInternal {
             )
         };
 
-        let s = self.build_setting_engine();
-        let ice_servers = self.effective_ice_servers();
+        let s = self.build_setting_engine(direction);
+        let ice_servers = self.effective_ice_servers(direction);
         info!(
             "ICE servers for subscribe: count={}, urls=[{}], has_username={}, has_credential={}",
             ice_servers.len(),
@@ -2610,8 +2643,11 @@ impl PeerForwardInternal {
             .with_setting_engine(s)
             .with_handler(Arc::new(handler.clone()))
             .with_configuration(config);
-        let peer: Arc<dyn PeerConnection> =
-            Arc::new(self.apply_ice_transports(builder).build().await?);
+        let peer: Arc<dyn PeerConnection> = Arc::new(
+            self.apply_ice_transports(builder, direction)
+                .build()
+                .await?,
+        );
         handler.set_peer(Arc::downgrade(&peer)).await;
         spawn_establish_watchdog(
             self.stream.clone(),

@@ -440,15 +440,25 @@ async fn test_liveion_ice_tcp_mux_single_port() {
 async fn test_liveion_ice_udp_and_tcp_mux_same_port() {
     init_tracing();
 
-    let shared_port = (0..16)
-        .find_map(|_| {
-            let tcp = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).ok()?;
-            let port = tcp.local_addr().ok()?.port();
-            let udp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).ok()?;
-            drop((tcp, udp));
-            Some(port)
-        })
-        .expect("failed to reserve a port free on both TCP and UDP");
+    let mut shared_port = None;
+    let mut last_error = None;
+    for _ in 0..16 {
+        let Ok(udp) = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)) else {
+            continue;
+        };
+        let port = udp.local_addr().unwrap().port();
+        match std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+            Ok(tcp) => {
+                drop((udp, tcp));
+                shared_port = Some(port);
+                break;
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    let shared_port = shared_port.unwrap_or_else(|| {
+        panic!("failed to reserve a port free on both UDP and TCP: {last_error:?}")
+    });
 
     let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
     let mut cfg = liveion::config::Config::default();
@@ -673,4 +683,134 @@ async fn test_liveion_tcp_only_with_livetwo_tcp_client() {
     let whep_res = handle_whep.await.unwrap();
     assert!(whep_res.is_ok(), "livetwo whep failed: {whep_res:?}");
     let _ = pub_peer.close().await;
+}
+
+#[cfg(feature = "cascade")]
+async fn start_muxed_cascade_pair() -> (
+    SocketAddr,
+    SocketAddr,
+    CancellationToken,
+    Arc<dyn PeerConnection>,
+) {
+    init_tracing();
+
+    let socket_a = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port_a = socket_a.local_addr().unwrap().port();
+    let socket_b = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port_b = socket_b.local_addr().unwrap().port();
+    drop((socket_a, socket_b));
+
+    let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let mut cfg_a = liveion::config::Config::default();
+    cfg_a.webrtc.ice_addrs = vec![format!("udp://127.0.0.1:{port_a}")];
+    let listener_a = TcpListener::bind(SocketAddr::new(ip, 0)).await.unwrap();
+    let addr_a = listener_a.local_addr().unwrap();
+    tokio::spawn(liveion::serve(cfg_a, listener_a, shutdown_signal()));
+
+    let mut cfg_b = liveion::config::Config::default();
+    cfg_b.webrtc.ice_addrs = vec![format!("udp://127.0.0.1:{port_b}")];
+    let listener_b = TcpListener::bind(SocketAddr::new(ip, 0)).await.unwrap();
+    let addr_b = listener_b.local_addr().unwrap();
+    tokio::spawn(liveion::serve(cfg_b, listener_b, shutdown_signal()));
+
+    let ct = CancellationToken::new();
+    let publisher = whip_publish_over_udp(ct.clone(), addr_a, Some(port_a), None).await;
+    (addr_a, addr_b, ct, publisher)
+}
+
+#[cfg(feature = "cascade")]
+async fn wait_for_cascade_media(addr: SocketAddr, expected: &[&str], label: &str) {
+    let mut ok = false;
+    let mut last = Vec::new();
+    for _ in 0..CONNECTION_WAIT_ATTEMPTS {
+        let streams = reqwest::get(format!("http://{addr}{}", api::path::streams("")))
+            .await
+            .unwrap()
+            .json::<Vec<api::response::Stream>>()
+            .await
+            .unwrap_or_default();
+        ok = expected.iter().all(|id| {
+            streams.iter().any(|stream| {
+                stream.id == *id
+                    && stream.stats.publish.bytes > 0
+                    && stream.publish.sessions.iter().any(|session| {
+                        session.state == api::response::RTCPeerConnectionState::Connected
+                    })
+            })
+        });
+        last = streams;
+        if ok {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    assert!(
+        ok,
+        "{label} did not deliver media on every cascade: {last:#?}"
+    );
+}
+
+#[cfg(feature = "cascade")]
+#[tokio::test]
+async fn test_liveion_cascade_pulls_between_udp_mux_nodes() {
+    let (addr_a, addr_b, ct, publisher) = start_muxed_cascade_pair().await;
+    let client = reqwest::Client::new();
+    for stream in ["cascade-pull-1", "cascade-pull-2"] {
+        let response = client
+            .post(format!("http://{addr_b}{}", api::path::cascade(stream)))
+            .json(&serde_json::json!({
+                "sourceUrl": format!("http://{addr_a}{}", api::path::whep("-")),
+                "targetUrl": null,
+                "token": null,
+            }))
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = response.text().await.unwrap();
+        assert_eq!(http::StatusCode::OK, status, "cascade pull setup: {body}");
+    }
+
+    wait_for_cascade_media(
+        addr_b,
+        &["cascade-pull-1", "cascade-pull-2"],
+        "cascade pull",
+    )
+    .await;
+
+    ct.cancel();
+    let _ = publisher.close().await;
+}
+
+#[cfg(feature = "cascade")]
+#[tokio::test]
+async fn test_liveion_cascade_pushes_between_udp_mux_nodes() {
+    let (addr_a, addr_b, ct, publisher) = start_muxed_cascade_pair().await;
+    let client = reqwest::Client::new();
+    for stream in ["cascade-push-1", "cascade-push-2"] {
+        let response = client
+            .post(format!("http://{addr_a}{}", api::path::cascade("-")))
+            .json(&serde_json::json!({
+                "sourceUrl": null,
+                "targetUrl": format!("http://{addr_b}{}", api::path::whip(stream)),
+                "token": null,
+            }))
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = response.text().await.unwrap();
+        assert_eq!(http::StatusCode::OK, status, "cascade push setup: {body}");
+    }
+
+    wait_for_cascade_media(
+        addr_b,
+        &["cascade-push-1", "cascade-push-2"],
+        "cascade push",
+    )
+    .await;
+
+    ct.cancel();
+    let _ = publisher.close().await;
 }

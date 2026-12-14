@@ -47,6 +47,12 @@ fn init_tracing() {
     });
 }
 
+fn test_liveion_config() -> liveion::config::Config {
+    let mut cfg = liveion::config::Config::default();
+    cfg.webrtc.ice_addrs = vec![common::LOOPBACK_ICE_ADDR.to_string()];
+    cfg
+}
+
 async fn wait_for_session_connected(addr: &SocketAddr, stream_id: &str) -> bool {
     for _ in 0..200 {
         let body = reqwest::get(format!("http://{addr}{}", api::path::streams("")))
@@ -126,7 +132,7 @@ async fn test_whepfrom_datachannel_udp_forwarding() {
     let liveion_ch_target: u16 = 8703;
 
     // ── 2. Start liveion with UDP channel config ────────────────────────────────
-    let mut cfg = liveion::config::Config::default();
+    let mut cfg = test_liveion_config();
     cfg.stream.streams.insert(
         stream_id.to_string(),
         liveion::config::StreamEntry {
@@ -156,7 +162,7 @@ async fn test_whepfrom_datachannel_udp_forwarding() {
         Some(whep_channel_url),
         "control".to_string(),
         Vec::new(),
-        api::webrtc::IceClientAddrs::default(),
+        common::loopback_ice_addrs(),
     ));
 
     assert!(
@@ -345,7 +351,7 @@ async fn test_udp_channel_survives_stream_reset() {
     let liveion_ch_target: u16 = 8723;
 
     // ── 1. liveion with a provisioned stream + UDP channel ────────────────
-    let mut cfg = liveion::config::Config::default();
+    let mut cfg = test_liveion_config();
     cfg.stream.streams.insert(
         stream_id.to_string(),
         liveion::config::StreamEntry {
@@ -383,7 +389,7 @@ async fn test_udp_channel_survives_stream_reset() {
         None,
         "control".to_string(),
         Vec::new(),
-        api::webrtc::IceClientAddrs::default(),
+        common::loopback_ice_addrs(),
     ));
 
     // Wait for the publish session and learn its id.
@@ -421,7 +427,7 @@ async fn test_udp_channel_survives_stream_reset() {
         Some(whep_channel_url.clone()),
         "control".to_string(),
         Vec::new(),
-        api::webrtc::IceClientAddrs::default(),
+        common::loopback_ice_addrs(),
     ));
     assert!(
         wait_for_session_connected(&addr, stream_id).await,
@@ -483,7 +489,7 @@ async fn test_udp_channel_survives_stream_reset() {
         Some(whep_channel_url),
         "control".to_string(),
         Vec::new(),
-        api::webrtc::IceClientAddrs::default(),
+        common::loopback_ice_addrs(),
     ));
     assert!(
         wait_for_session_connected(&addr, stream_id).await,
@@ -541,7 +547,7 @@ async fn test_whipinto_datachannel_udp_forwarding() {
 
     // ── 1. liveion with a provisioned stream (no server-side UDP channel
     // needed: publisher and subscriber channels talk through the stream buses)
-    let mut cfg = liveion::config::Config::default();
+    let mut cfg = test_liveion_config();
     cfg.stream.streams.insert(
         stream_id.to_string(),
         liveion::config::StreamEntry::default(),
@@ -576,7 +582,7 @@ async fn test_whipinto_datachannel_udp_forwarding() {
         Some(whipinto_channel_url),
         "control".to_string(),
         Vec::new(),
-        api::webrtc::IceClientAddrs::default(),
+        common::loopback_ice_addrs(),
     ));
 
     // Wait for the publish session to reach Connected.
@@ -616,7 +622,7 @@ async fn test_whipinto_datachannel_udp_forwarding() {
         Some(whep_channel_url),
         "control".to_string(),
         Vec::new(),
-        api::webrtc::IceClientAddrs::default(),
+        common::loopback_ice_addrs(),
     ));
     assert!(
         wait_for_session_connected(&addr, stream_id).await,
@@ -754,7 +760,7 @@ async fn test_cable_label_isolation() {
     let whepfrom_ch_listen: u16 = 8744;
     let whepfrom_ch_target: u16 = 8745;
 
-    let mut cfg = liveion::config::Config::default();
+    let mut cfg = test_liveion_config();
     cfg.stream.streams.insert(
         stream_id.to_string(),
         liveion::config::StreamEntry {
@@ -793,7 +799,7 @@ async fn test_cable_label_isolation() {
         Some(whep_channel_url),
         "control".to_string(),
         Vec::new(),
-        api::webrtc::IceClientAddrs::default(),
+        common::loopback_ice_addrs(),
     ));
     assert!(
         wait_for_session_connected(&addr, stream_id).await,
@@ -888,7 +894,7 @@ async fn test_cable_target_reaches_the_publisher() {
     let whepfrom_ch_listen: u16 = 8754;
     let whepfrom_ch_target: u16 = 8755;
 
-    let mut cfg = liveion::config::Config::default();
+    let mut cfg = test_liveion_config();
     cfg.stream.streams.insert(
         stream_id.to_string(),
         liveion::config::StreamEntry {
@@ -927,7 +933,7 @@ async fn test_cable_target_reaches_the_publisher() {
         Some(whipinto_channel_url),
         "control".to_string(),
         Vec::new(),
-        api::webrtc::IceClientAddrs::default(),
+        common::loopback_ice_addrs(),
     ));
     assert!(
         wait_for_publish_connected(&addr, stream_id).await,
@@ -947,7 +953,7 @@ async fn test_cable_target_reaches_the_publisher() {
         Some(whep_channel_url),
         "control".to_string(),
         Vec::new(),
-        api::webrtc::IceClientAddrs::default(),
+        common::loopback_ice_addrs(),
     ));
     assert!(
         wait_for_session_connected(&addr, stream_id).await,
