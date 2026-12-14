@@ -134,7 +134,16 @@ runs:
         # required here.  The libav* brew packages are intentionally NOT
         # installed: the source build below provides them.
         brew untap aws/tap 2>/dev/null || true
-        brew install pkg-config nasm yasm libvpx x264 x265 svt-av1 dav1d opus openssl
+        # The Intel macOS image pre-installs Python 3.15 as a framework. The
+        # python@3.15 formula (pulled in via dav1d -> meson) builds fine but its
+        # final `brew link` then collides with the framework's /usr/local/bin
+        # symlinks (idle3.15, pip3.15, ...) and fails the whole install step.
+        # Overwrite those links and retry; the retry is fast because every
+        # package is already built.
+        brew install pkg-config nasm yasm libvpx x264 x265 svt-av1 dav1d opus openssl || {
+          brew link --overwrite python@3.15 || true
+          brew install pkg-config nasm yasm libvpx x264 x265 svt-av1 dav1d opus openssl
+        }
 
     - name: Build FFmpeg 8.1.2 from source (macOS)
       if: runner.os == 'macOS' && steps.cache-ffmpeg-macos.outputs.cache-hit != 'true'
@@ -173,7 +182,12 @@ runs:
       shell: bash
       run: |
         brew untap aws/tap 2>/dev/null || true
-        brew install pkg-config libvpx x264 x265 svt-av1 dav1d opus openssl
+        # Same python@3.15 link-conflict retry as the build-dependencies step
+        # (this step also runs alone on FFmpeg cache hits).
+        brew install pkg-config libvpx x264 x265 svt-av1 dav1d opus openssl || {
+          brew link --overwrite python@3.15 || true
+          brew install pkg-config libvpx x264 x265 svt-av1 dav1d opus openssl
+        }
 
     - name: Expose source-built FFmpeg to rsmpeg (macOS)
       if: runner.os == 'macOS'
