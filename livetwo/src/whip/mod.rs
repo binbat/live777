@@ -42,7 +42,7 @@ pub async fn into(
     cable_url: Option<String>,
     cable_label: String,
     ice_servers: Vec<RTCIceServer>,
-    ice_udp_addrs: Vec<std::net::SocketAddr>,
+    ice_addrs: api::webrtc::IceClientAddrs,
 ) -> Result<()> {
     info!("Starting WHIP session: {}", target_url);
 
@@ -54,7 +54,7 @@ pub async fn into(
         whip_url.clone(),
         token.clone(),
         ice_servers.clone(),
-        ice_udp_addrs.clone(),
+        ice_addrs.clone(),
     )? {
         if command.is_some() {
             anyhow::bail!("--command is not supported with a synthetic input");
@@ -102,7 +102,7 @@ pub async fn into(
             cable_url.is_some(),
             cable_label,
             ice_servers,
-            ice_udp_addrs,
+            ice_addrs,
         )
         .await?;
     info!("WHIP peer setup completed; waiting for WebRTC connection");

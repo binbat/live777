@@ -209,18 +209,21 @@ liveman's `extra_ice` are empty unless configured, so an out-of-the-box
 deployment is LAN-only (host candidates only, no STUN/TURN advertised to
 clients via Link headers).
 
-`[webrtc] ice_udp_addrs` and `[webrtc] ice_tcp_addrs` unify per-connection
-binds and single-port muxing:
-- `"auto"` or port `0` (e.g. `["auto"]`, `["127.0.0.1:0"]`): each session
-  binds its own ephemeral socket/listener (`with_udp_addrs` / `with_tcp_addrs`).
-- A fixed non-zero port (e.g. `["0.0.0.0:8189"]`): `Manager::new` binds one
-  process-wide `UDPMuxDefault` / `TCPMuxDefault` at startup and passes
-  `PeerConnectionBuilder::with_udp_mux` / `with_tcp_mux` instead (SRS/mediamtx
-  single-port mode). UDP-muxed sessions gather host candidates only.
-- `ice_tcp_addrs` is empty by default (UDP only); when non-empty, sessions opt
-  into the TCP network types on their setting engines. Both transports can use
-  the same port number (e.g. `0.0.0.0:8189`), and outgoing WHEP pull sources
-  still derive ephemeral `:0` UDP binds so they never collide with a UDP mux.
+`[webrtc] ice_addrs` uses `[udp://|tcp://](<ip>:<port>|auto)` (bare entries or
+`"auto"` default to UDP) to unify per-connection binds and single-port muxing:
+- `"udp://auto"` or port `0` (e.g. `["udp://auto"]`, `["udp://127.0.0.1:0"]`):
+  each session binds its own ephemeral socket/listener (`with_udp_addrs` /
+  `with_tcp_addrs`).
+- A fixed non-zero port (e.g. `["udp://0.0.0.0:8189"]`, `["tcp://0.0.0.0:8189"]`):
+  `Manager::new` binds one process-wide `UDPMuxDefault` / `TCPMuxDefault` at
+  startup and passes `PeerConnectionBuilder::with_udp_mux` / `with_tcp_mux`
+  instead (SRS/mediamtx single-port mode). UDP-muxed sessions gather host
+  candidates only.
+- `udp://` is enabled by default and `tcp://` is opt-in; omit `udp://` (e.g.
+  `["tcp://0.0.0.0:8189"]`) for TCP-only mode, or include both on the same port
+  number (`["udp://0.0.0.0:8189", "tcp://0.0.0.0:8189"]`). Outgoing WHEP pull
+  sources derive ephemeral `:0` binds per protocol so they never collide with a
+  server mux.
 
 ## Code Organization
 
@@ -318,9 +321,9 @@ Integration test binaries in `tests/`:
 
 Notes:
 
-- Tests that create local WebRTC peers pin `[webrtc] ice_udp_addrs = ["127.0.0.1:0"]`
-  on `liveion` configs and pass `127.0.0.1:0` to `livetwo` peer options
-  (or `--ice-udp-addr 127.0.0.1:0` on client tools) to force loopback ICE
+- Tests that create local WebRTC peers pin `[webrtc] ice_addrs = ["udp://127.0.0.1:0"]`
+  on `liveion` configs and pass loopback addresses to `livetwo` peer options
+  (or `--ice-addr udp://127.0.0.1:0` on client tools) to force loopback ICE
   candidates.
 - Playwright browser tests: `pnpm exec playwright install --with-deps
   chromium` and `export PLAYWRIGHT_BROWSERS_PATH=$PWD/.playwright`.

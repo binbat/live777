@@ -156,7 +156,7 @@ async fn test_whepfrom_datachannel_udp_forwarding() {
         Some(whep_channel_url),
         "control".to_string(),
         Vec::new(),
-        Vec::new(),
+        api::webrtc::IceClientAddrs::default(),
     ));
 
     assert!(
@@ -383,7 +383,7 @@ async fn test_udp_channel_survives_stream_reset() {
         None,
         "control".to_string(),
         Vec::new(),
-        Vec::new(),
+        api::webrtc::IceClientAddrs::default(),
     ));
 
     // Wait for the publish session and learn its id.
@@ -421,7 +421,7 @@ async fn test_udp_channel_survives_stream_reset() {
         Some(whep_channel_url.clone()),
         "control".to_string(),
         Vec::new(),
-        Vec::new(),
+        api::webrtc::IceClientAddrs::default(),
     ));
     assert!(
         wait_for_session_connected(&addr, stream_id).await,
@@ -483,7 +483,7 @@ async fn test_udp_channel_survives_stream_reset() {
         Some(whep_channel_url),
         "control".to_string(),
         Vec::new(),
-        Vec::new(),
+        api::webrtc::IceClientAddrs::default(),
     ));
     assert!(
         wait_for_session_connected(&addr, stream_id).await,
@@ -576,7 +576,7 @@ async fn test_whipinto_datachannel_udp_forwarding() {
         Some(whipinto_channel_url),
         "control".to_string(),
         Vec::new(),
-        Vec::new(),
+        api::webrtc::IceClientAddrs::default(),
     ));
 
     // Wait for the publish session to reach Connected.
@@ -616,7 +616,7 @@ async fn test_whipinto_datachannel_udp_forwarding() {
         Some(whep_channel_url),
         "control".to_string(),
         Vec::new(),
-        Vec::new(),
+        api::webrtc::IceClientAddrs::default(),
     ));
     assert!(
         wait_for_session_connected(&addr, stream_id).await,
@@ -793,7 +793,7 @@ async fn test_cable_label_isolation() {
         Some(whep_channel_url),
         "control".to_string(),
         Vec::new(),
-        Vec::new(),
+        api::webrtc::IceClientAddrs::default(),
     ));
     assert!(
         wait_for_session_connected(&addr, stream_id).await,
@@ -927,7 +927,7 @@ async fn test_cable_target_reaches_the_publisher() {
         Some(whipinto_channel_url),
         "control".to_string(),
         Vec::new(),
-        Vec::new(),
+        api::webrtc::IceClientAddrs::default(),
     ));
     assert!(
         wait_for_publish_connected(&addr, stream_id).await,
@@ -947,7 +947,7 @@ async fn test_cable_target_reaches_the_publisher() {
         Some(whep_channel_url),
         "control".to_string(),
         Vec::new(),
-        Vec::new(),
+        api::webrtc::IceClientAddrs::default(),
     ));
     assert!(
         wait_for_session_connected(&addr, stream_id).await,

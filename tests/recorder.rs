@@ -26,7 +26,7 @@ async fn publish_video(addr: &SocketAddr, codec_mime: &str) -> Arc<dyn PeerConne
         gather_complete.clone(),
         livetwo::whip::core::PublishPeerOptions {
             ice_servers: Vec::new(),
-            ice_udp_addrs: common::loopback_ice_udp_addrs(),
+            ice_addrs: common::loopback_ice_addrs(),
             extra_video_codecs: Vec::new(),
             cable: None,
         },

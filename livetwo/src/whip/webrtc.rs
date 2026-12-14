@@ -29,7 +29,7 @@ pub async fn setup_whip_peer(
     control_channel: bool,
     cable_label: String,
     ice_servers: Vec<RTCIceServer>,
-    ice_udp_addrs: Vec<std::net::SocketAddr>,
+    ice_addrs: api::webrtc::IceClientAddrs,
 ) -> Result<(
     Arc<dyn PeerConnection>,
     Option<UnboundedSender<Vec<u8>>>,
@@ -63,7 +63,7 @@ pub async fn setup_whip_peer(
         gather_complete.clone(),
         PublishPeerOptions {
             ice_servers,
-            ice_udp_addrs,
+            ice_addrs,
             extra_video_codecs: Vec::new(),
             cable: cable
                 .as_ref()

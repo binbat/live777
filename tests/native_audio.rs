@@ -153,7 +153,7 @@ async fn native_audio_source_sine_whep_opus() {
         .expect("source config validates");
 
     let mut cfg = liveion::config::Config::default();
-    cfg.webrtc.ice_udp_addrs = vec!["127.0.0.1:0".to_string()];
+    cfg.webrtc.ice_addrs = vec!["udp://127.0.0.1:0".to_string()];
     cfg.stream.streams.insert("mic".to_string(), entry);
 
     let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -337,7 +337,7 @@ async fn unavailable_alsa_does_not_block_http_or_other_sources() {
     )
     .unwrap();
     let mut cfg = liveion::config::Config::default();
-    cfg.webrtc.ice_udp_addrs = vec!["127.0.0.1:0".to_string()];
+    cfg.webrtc.ice_addrs = vec!["udp://127.0.0.1:0".to_string()];
     cfg.stream.streams.insert("busy".into(), busy);
     cfg.stream.streams.insert("healthy".into(), healthy);
     let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))

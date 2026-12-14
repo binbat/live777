@@ -176,7 +176,7 @@ fn build_config(args: &Args) -> Result<ProbeConfig> {
         sprop_params: args.sprop_params.clone(),
         token: args.token.clone(),
         ice_servers: args.ice.to_rtc_ice_servers(),
-        ice_udp_addrs: args.ice.resolve_ice_udp_addrs(),
+        ice_addrs: args.ice.resolve_ice_addrs(),
     })
 }
 

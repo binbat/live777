@@ -8,7 +8,6 @@ use async_trait::async_trait;
 use bytes::Bytes;
 #[cfg(any(feature = "native-source", feature = "source-wayland"))]
 use rtc::rtp::packet::Packet;
-use std::net::SocketAddr;
 #[cfg(any(feature = "native-source", feature = "source-wayland"))]
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -357,8 +356,8 @@ pub trait StreamSource: Send + Sync {
 pub struct SourceNetConfig {
     /// ICE servers for the outgoing peer's ICE gathering.
     pub ice_servers: Vec<RTCIceServer>,
-    /// UDP sockets ICE binds to (already resolved from config/env).
-    pub ice_udp_addrs: Vec<SocketAddr>,
+    /// Local UDP/TCP bind addresses ICE binds to.
+    pub ice_addrs: api::webrtc::IceClientAddrs,
 }
 
 pub async fn create_source_from_url(

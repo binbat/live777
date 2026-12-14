@@ -115,7 +115,7 @@ async fn run() -> Result<()> {
         fps: args.fps,
         duration: args.duration.map(Duration::from_secs),
         ice_servers: args.ice.to_rtc_ice_servers(),
-        ice_udp_addrs: args.ice.resolve_ice_udp_addrs(),
+        ice_addrs: args.ice.resolve_ice_addrs(),
     };
 
     info!(

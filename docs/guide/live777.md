@@ -114,8 +114,8 @@ pulls that may spend the WHEP HTTP request timeout before delivering media.
 
 The outgoing WHEP peer gathers ICE candidates using the server's own
 `[[ice_servers]]` configuration (empty by default — host candidates only,
-no hardcoded STUN server) and binds the UDP sockets from
-`[webrtc] ice_udp_addrs`.
+no hardcoded STUN server) and binds the sockets configured in
+`[webrtc] ice_addrs`.
 
 Chained on-demand pulls work one hop deep by default: this source's WHEP
 HTTP request waits up to `40000ms` for the answer, covering an upstream

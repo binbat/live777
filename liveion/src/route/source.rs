@@ -159,7 +159,7 @@ async fn create_source(
         &config,
         crate::stream::source::SourceNetConfig {
             ice_servers: iceserver::to_rtc_ice_servers(state.config.ice_servers.clone()),
-            ice_udp_addrs: state.stream_manager.outgoing_ice_udp_addrs(),
+            ice_addrs: state.stream_manager.outgoing_ice_addrs(),
         },
     )
     .await?;

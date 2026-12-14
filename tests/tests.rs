@@ -461,7 +461,7 @@ async fn test_livetwo_whipinto_synth_input() {
     common::init_test_environment();
 
     let mut cfg = liveion::config::Config::default();
-    cfg.webrtc.ice_udp_addrs = vec!["127.0.0.1:0".to_string()];
+    cfg.webrtc.ice_addrs = vec!["udp://127.0.0.1:0".to_string()];
     let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
     let listener = TcpListener::bind(SocketAddr::new(ip, 0)).await.unwrap();
@@ -491,7 +491,7 @@ async fn test_livetwo_whipinto_synth_input() {
         None,
         "control".to_string(),
         Vec::new(),
-        common::loopback_ice_udp_addrs(),
+        common::loopback_ice_addrs(),
     ));
 
     let mut result = None;
@@ -561,7 +561,7 @@ async fn test_liveion_stream_stats() {
     METRICS_REGISTER.call_once(liveion::metrics_register);
 
     let mut cfg = liveion::config::Config::default();
-    cfg.webrtc.ice_udp_addrs = vec!["127.0.0.1:0".to_string()];
+    cfg.webrtc.ice_addrs = vec!["udp://127.0.0.1:0".to_string()];
     let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
     let listener = TcpListener::bind(SocketAddr::new(ip, 0)).await.unwrap();
@@ -587,7 +587,7 @@ async fn test_liveion_stream_stats() {
         None,
         "control".to_string(),
         Vec::new(),
-        common::loopback_ice_udp_addrs(),
+        common::loopback_ice_addrs(),
     ));
 
     // WHEP subscriber; the RTP output goes nowhere in particular, only the
@@ -603,7 +603,7 @@ async fn test_liveion_stream_stats() {
         None,
         "control".to_string(),
         Vec::new(),
-        common::loopback_ice_udp_addrs(),
+        common::loopback_ice_addrs(),
     ));
 
     // Wait until publisher and subscriber are both connected and the stats
@@ -785,7 +785,7 @@ impl RawPublisher {
             gather_complete.clone(),
             livetwo::whip::core::PublishPeerOptions {
                 ice_servers: Vec::new(),
-                ice_udp_addrs: common::loopback_ice_udp_addrs(),
+                ice_addrs: common::loopback_ice_addrs(),
                 extra_video_codecs: Vec::new(),
                 cable: None,
             },
@@ -929,7 +929,7 @@ async fn test_liveion_stream_stats_churn() {
     METRICS_REGISTER.call_once(liveion::metrics_register);
 
     let mut cfg = liveion::config::Config::default();
-    cfg.webrtc.ice_udp_addrs = vec!["127.0.0.1:0".to_string()];
+    cfg.webrtc.ice_addrs = vec!["udp://127.0.0.1:0".to_string()];
     let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
     let listener = TcpListener::bind(SocketAddr::new(ip, 0)).await.unwrap();
@@ -961,7 +961,7 @@ async fn test_liveion_stream_stats_churn() {
             None,
             "control".to_string(),
             Vec::new(),
-            common::loopback_ice_udp_addrs(),
+            common::loopback_ice_addrs(),
         ))
     };
 
@@ -1277,7 +1277,7 @@ async fn session_usage_survives_close_and_is_operator_only() {
     common::init_test_environment();
     let tmp = tempfile::tempdir().unwrap();
     let mut cfg = liveion::config::Config::default();
-    cfg.webrtc.ice_udp_addrs = vec!["127.0.0.1:0".to_string()];
+    cfg.webrtc.ice_addrs = vec!["udp://127.0.0.1:0".to_string()];
     cfg.usage.database = Some(tmp.path().join("usage.db").display().to_string());
     cfg.usage.node_id = "usage-node".into();
     cfg.auth.tokens = vec!["usage-test-token".into()];
@@ -1369,7 +1369,7 @@ async fn liveman_collects_attributed_node_usage() {
     let tmp = tempfile::tempdir().unwrap();
     let token = "usage-cluster-test-token";
     let mut node = liveion::config::Config::default();
-    node.webrtc.ice_udp_addrs = vec!["127.0.0.1:0".to_string()];
+    node.webrtc.ice_addrs = vec!["udp://127.0.0.1:0".to_string()];
     node.usage.database = Some(tmp.path().join("node.wal").display().to_string());
     node.usage.node_id = "usage-edge".into();
     node.auth.tokens = vec![token.into()];

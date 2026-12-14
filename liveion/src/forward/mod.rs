@@ -169,12 +169,15 @@ pub(crate) struct IceConfig {
     pub ice_servers: Vec<RTCIceServer>,
     pub ice_udp_addrs: Vec<SocketAddr>,
     /// Single shared UDP socket every server-side session multiplexes over
-    /// (fixed port in `[webrtc] ice_udp_addrs`); overrides `ice_udp_addrs` when set.
+    /// (fixed `udp://` port in `[webrtc] ice_addrs`); overrides `ice_udp_addrs`
+    /// when set.
     pub udp_mux: Option<Arc<dyn UDPMux>>,
-    /// Per-connection ICE-TCP bind addresses (ephemeral port in `[webrtc] ice_tcp_addrs`).
+    /// Per-connection ICE-TCP bind addresses (ephemeral `tcp://` port in
+    /// `[webrtc] ice_addrs`).
     pub ice_tcp_addrs: Vec<SocketAddr>,
     /// Single shared ICE-TCP listener every server-side session accepts on
-    /// (fixed port in `[webrtc] ice_tcp_addrs`); adds passive TCP host candidates when set.
+    /// (fixed `tcp://` port in `[webrtc] ice_addrs`); adds passive TCP host
+    /// candidates when set.
     pub tcp_mux: Option<Arc<dyn TCPMux>>,
     /// Shared crypto provider (reused with `UDPMuxDefault` when UDP muxed).
     pub crypto_provider: Option<Arc<dyn RTCCryptoProvider>>,
@@ -1479,11 +1482,7 @@ a=end-of-candidates";
         };
         let forward = PeerForward::new(
             "server-cable-test",
-            super::IceConfig::unmuxed(
-                vec![],
-                api::webrtc::resolve_webrtc_ice_udp_addrs(Some(vec!["127.0.0.1:0".to_owned()])),
-                true,
-            ),
+            super::IceConfig::unmuxed(vec![], vec!["127.0.0.1:0".parse().unwrap()], true),
             std::sync::Arc::new(crate::stream::cable::CableHub::from_configs(&[cable])),
             api::strategy::Strategy::default(),
             tokio::sync::broadcast::channel(4).0,
@@ -1540,11 +1539,7 @@ a=end-of-candidates";
 
         let forward = PeerForward::new(
             "cable-dedupe-test",
-            super::IceConfig::unmuxed(
-                vec![],
-                api::webrtc::resolve_webrtc_ice_udp_addrs(Some(vec!["127.0.0.1:0".to_owned()])),
-                true,
-            ),
+            super::IceConfig::unmuxed(vec![], vec!["127.0.0.1:0".parse().unwrap()], true),
             std::sync::Arc::new(crate::stream::cable::CableHub::from_configs(&[
                 crate::config::CableConfig::new("control"),
             ])),
@@ -1626,11 +1621,7 @@ a=end-of-candidates";
         let offer = offer_peer.create_offer(None).await?;
         let forward = PeerForward::new(
             "bwe-contract-test",
-            super::IceConfig::unmuxed(
-                vec![],
-                api::webrtc::resolve_webrtc_ice_udp_addrs(Some(vec!["127.0.0.1:0".to_owned()])),
-                true,
-            ),
+            super::IceConfig::unmuxed(vec![], vec!["127.0.0.1:0".parse().unwrap()], true),
             std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
             api::strategy::Strategy::default(),
             tokio::sync::broadcast::channel(4).0,
@@ -1713,11 +1704,7 @@ a=end-of-candidates";
         let (event_tx, mut event_rx) = tokio::sync::broadcast::channel(16);
         let forward = PeerForward::new(
             "lifecycle-test",
-            super::IceConfig::unmuxed(
-                vec![],
-                api::webrtc::resolve_webrtc_ice_udp_addrs(Some(vec!["127.0.0.1:0".to_owned()])),
-                true,
-            ),
+            super::IceConfig::unmuxed(vec![], vec!["127.0.0.1:0".parse().unwrap()], true),
             std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
             api::strategy::Strategy::default(),
             event_tx,
@@ -1955,11 +1942,7 @@ a=end-of-candidates";
         let (event_tx, mut event_rx) = tokio::sync::broadcast::channel(16);
         let forward = PeerForward::new(
             "replace-test",
-            super::IceConfig::unmuxed(
-                vec![],
-                api::webrtc::resolve_webrtc_ice_udp_addrs(Some(vec!["127.0.0.1:0".to_owned()])),
-                true,
-            ),
+            super::IceConfig::unmuxed(vec![], vec!["127.0.0.1:0".parse().unwrap()], true),
             std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
             api::strategy::Strategy::default(),
             event_tx,
@@ -2034,11 +2017,7 @@ a=end-of-candidates";
         };
         let forward = PeerForward::new(
             "no-override-test",
-            super::IceConfig::unmuxed(
-                vec![],
-                api::webrtc::resolve_webrtc_ice_udp_addrs(Some(vec!["127.0.0.1:0".to_owned()])),
-                true,
-            ),
+            super::IceConfig::unmuxed(vec![], vec!["127.0.0.1:0".parse().unwrap()], true),
             std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
             strategy,
             tokio::sync::broadcast::channel(4).0,
@@ -2073,11 +2052,7 @@ a=end-of-candidates";
     async fn cascade_pull_incumbent_is_not_displaced() -> crate::result::Result<()> {
         let forward = PeerForward::new(
             "cascade-incumbent-test",
-            super::IceConfig::unmuxed(
-                vec![],
-                api::webrtc::resolve_webrtc_ice_udp_addrs(Some(vec!["127.0.0.1:0".to_owned()])),
-                true,
-            ),
+            super::IceConfig::unmuxed(vec![], vec!["127.0.0.1:0".parse().unwrap()], true),
             std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
             api::strategy::Strategy::default(),
             tokio::sync::broadcast::channel(4).0,
@@ -2130,11 +2105,7 @@ a=end-of-candidates";
     async fn connecting_incumbents_are_not_replaced() -> crate::result::Result<()> {
         let forward = PeerForward::new(
             "cascade-connecting-incumbent-test",
-            super::IceConfig::unmuxed(
-                vec![],
-                api::webrtc::resolve_webrtc_ice_udp_addrs(Some(vec!["127.0.0.1:0".to_owned()])),
-                true,
-            ),
+            super::IceConfig::unmuxed(vec![], vec!["127.0.0.1:0".parse().unwrap()], true),
             std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
             api::strategy::Strategy::default(),
             tokio::sync::broadcast::channel(4).0,

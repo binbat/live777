@@ -19,18 +19,17 @@ cors = ["*"]
 # ]
 
 [webrtc]
-# UDP bind addresses used by WebRTC ICE host candidates.
-# - "auto" or port 0 (e.g. ["127.0.0.1:0"]): per-connection ephemeral UDP sockets.
-# - Fixed non-zero port (e.g. ["0.0.0.0:8189"]): single-port UDP mux mode (one socket bound at
-#   startup and shared by all server-side WHIP/WHEP sessions via ICE ufrag; host candidates only).
+# Local bind addresses used by WebRTC ICE host candidates, formatted as
+# `[udp://|tcp://](<ip>:<port>|auto)` (bare address or "auto" defaults to UDP).
+# - "udp://auto" or port 0 (e.g. ["udp://127.0.0.1:0"]): per-connection ephemeral sockets.
+# - Fixed non-zero port (e.g. ["udp://0.0.0.0:8189"], ["tcp://0.0.0.0:8189"]):
+#   single-port mux mode (one shared socket/listener bound at startup and
+#   dispatched by ICE ufrag; UDP+TCP can share the same port number).
+# - TCP-only (omit udp://, e.g. ["tcp://0.0.0.0:8189"]): passive ICE-TCP only.
 # 0.0.0.0:0 is not a usable advertised ICE candidate address and will be ignored.
-ice_udp_addrs = ["auto"]
-
-# TCP bind addresses used by server-side ICE-TCP host candidates (empty = UDP only).
-# - Port 0 or "auto": per-connection ephemeral ICE-TCP listeners.
-# - Fixed non-zero port (e.g. ["0.0.0.0:8189"]): single-port ICE-TCP mux mode (one shared listener,
-#   dispatched by ICE ufrag). Can use the same port number as ice_udp_addrs for UDP+TCP on one port.
-# ice_tcp_addrs = ["0.0.0.0:8189"]
+ice_addrs = ["udp://auto"]
+# Single-port UDP + ICE-TCP example:
+# ice_addrs = ["udp://0.0.0.0:8189", "tcp://0.0.0.0:8189"]
 
 # Run server-side WHIP/WHEP sessions as an ICE Lite agent (RFC 8445 section 2.7),
 # as required of WHIP/WHEP endpoints by RFC 9725 / draft-ietf-wish-whep.

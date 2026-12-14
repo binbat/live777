@@ -116,9 +116,10 @@ pub struct WhepPeerOptions {
     /// response Link headers replace this list via `set_configuration` once
     /// the answer arrives.
     pub ice_servers: Vec<RTCIceServer>,
-    /// Local UDP sockets ICE binds to. Empty falls back to auto-discovered
-    /// interface addresses (or `127.0.0.1:0` when none are available).
-    pub ice_udp_addrs: Vec<std::net::SocketAddr>,
+    /// Local UDP/TCP bind addresses ICE binds to. Empty falls back to
+    /// auto-discovered interface UDP addresses (or `127.0.0.1:0` when none
+    /// are available).
+    pub ice_addrs: api::webrtc::IceClientAddrs,
     /// Create the DataChannel joining the matching cable for bidirectional
     /// messaging. Pull-only consumers (e.g. the liveion WHEP source) should
     /// disable it.
@@ -135,7 +136,7 @@ impl Default for WhepPeerOptions {
     fn default() -> Self {
         Self {
             ice_servers: Vec::new(),
-            ice_udp_addrs: Vec::new(),
+            ice_addrs: api::webrtc::IceClientAddrs::default(),
             control_channel: true,
             cable_label: DEFAULT_CABLE_LABEL.to_string(),
             setup_timeout: None,
@@ -541,22 +542,23 @@ async fn create_peer(
         rtcp_forward::RtcpForwarder::new(),
     );
 
-    // Caller-provided UDP addrs win; otherwise fall back to auto-discovered
-    // interface addresses (or `127.0.0.1:0` when none are available).
-    let udp_addrs = if options.ice_udp_addrs.is_empty() {
-        utils::webrtc::ice_udp_addrs()
+    // Caller-provided ICE addrs win; otherwise fall back to auto-discovered
+    // interface UDP addresses (or `127.0.0.1:0` when none are available).
+    let ice_addrs = if options.ice_addrs.is_empty() {
+        utils::webrtc::default_ice_addrs()
     } else {
-        options.ice_udp_addrs
+        options.ice_addrs
     };
 
+    let builder = PeerConnectionBuilder::<std::net::SocketAddr>::new()
+        .with_media_engine(media_engine)
+        .with_interceptor_registry(registry)
+        .with_setting_engine(utils::webrtc::setting_engine_for_ice(&ice_addrs))
+        .with_handler(handler)
+        .with_configuration(config);
+
     let peer: Arc<dyn PeerConnection> = Arc::new(
-        PeerConnectionBuilder::<std::net::SocketAddr>::new()
-            .with_media_engine(media_engine)
-            .with_interceptor_registry(registry)
-            .with_setting_engine(utils::webrtc::setting_engine())
-            .with_handler(handler)
-            .with_udp_addrs(udp_addrs)
-            .with_configuration(config)
+        utils::webrtc::apply_ice_addrs(builder, &ice_addrs)
             .build()
             .await
             .map_err(|error| anyhow!(format!("{:?}: {}", error, error)))?,

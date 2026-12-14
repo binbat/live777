@@ -171,7 +171,7 @@ pub fn to_rtc_ice_servers(servers: Vec<IceServer>) -> Vec<RTCIceServer> {
         .collect()
 }
 
-// Shared `--ice-server` and `--ice-udp-addr` CLI flags for the livetwo-based
+// Shared `--ice-server` and `--ice-addr` CLI flags for the livetwo-based
 // tools, meant to be flattened into a clap parser struct so every tool exposes
 // the same flags with the same help text and defaults:
 //
@@ -196,34 +196,17 @@ pub struct IceServerArgs {
     #[arg(long = "ice-server", value_name = "SPEC")]
     pub ice_servers: Vec<IceServer>,
 
-    /// Local UDP bind address(es) for ICE host candidates, repeatable (or
-    /// comma-separated); e.g. `127.0.0.1:0`, `[::1]:0`, or `auto`. Defaults
-    /// to `auto` (non-loopback local interface addresses, falling back to
-    /// `127.0.0.1:0`).
-    #[arg(long = "ice-udp-addr", value_name = "ADDR", value_parser = parse_ice_udp_addr_arg)]
-    pub ice_udp_addrs: Vec<String>,
+    /// Local bind address(es) for ICE host candidates, repeatable (or
+    /// comma-separated); format `[udp://|tcp://](<ip>:<port>|auto)` (bare
+    /// address or `auto` defaults to UDP). Examples: `udp://127.0.0.1:0`,
+    /// `tcp://127.0.0.1:0`, `udp://auto`, `tcp://auto`. Defaults to `udp://auto`.
+    #[arg(long = "ice-addr", value_name = "ADDR", value_parser = parse_ice_addr_arg)]
+    pub ice_addrs: Vec<String>,
 }
 
 #[cfg(feature = "clap")]
-fn parse_ice_udp_addr_arg(raw: &str) -> Result<String, String> {
-    let mut count = 0;
-    for token in raw.split(',').map(str::trim).filter(|t| !t.is_empty()) {
-        count += 1;
-        if !token.eq_ignore_ascii_case("auto") {
-            let addr: std::net::SocketAddr = token
-                .parse()
-                .map_err(|e| format!("invalid ICE UDP address '{token}': {e}"))?;
-            if addr.ip().is_unspecified() {
-                return Err(format!(
-                    "unspecified ICE UDP address '{addr}' is not suitable as an ICE candidate address"
-                ));
-            }
-        }
-    }
-    if count == 0 {
-        return Err("ICE UDP address must not be empty".to_string());
-    }
-    Ok(raw.to_string())
+fn parse_ice_addr_arg(raw: &str) -> Result<String, String> {
+    api::webrtc::validate_webrtc_ice_client_addr_arg(raw).map(|()| raw.to_string())
 }
 
 #[cfg(feature = "clap")]
@@ -235,11 +218,11 @@ impl IceServerArgs {
         to_rtc_ice_servers(self.ice_servers.clone())
     }
 
-    /// Resolve `--ice-udp-addr` entries into local UDP bind addresses.
-    /// Defaults to `"auto"` when no `--ice-udp-addr` flag was passed.
-    pub fn resolve_ice_udp_addrs(&self) -> Vec<std::net::SocketAddr> {
-        let configured = (!self.ice_udp_addrs.is_empty()).then(|| self.ice_udp_addrs.clone());
-        api::webrtc::resolve_webrtc_ice_udp_addrs(configured)
+    /// Resolve `--ice-addr` entries into local UDP/TCP bind addresses.
+    /// Defaults to `"udp://auto"` when no `--ice-addr` flag was passed.
+    pub fn resolve_ice_addrs(&self) -> api::webrtc::IceClientAddrs {
+        api::webrtc::resolve_webrtc_ice_client_addrs(&self.ice_addrs)
+            .expect("ICE addresses validated by clap")
     }
 }
 
@@ -606,18 +589,29 @@ mod tests {
 
     #[cfg(feature = "clap")]
     #[test]
-    fn parse_ice_udp_addr_arg_validates_entries() {
+    fn parse_ice_addr_arg_validates_entries() {
         for valid in [
             "auto",
+            "udp://auto",
+            "tcp://auto",
             "127.0.0.1:0",
-            "[::1]:0",
-            "127.0.0.1:0,192.168.1.10:0",
+            "udp://127.0.0.1:0",
+            "tcp://[::1]:0",
+            "udp://127.0.0.1:0,tcp://127.0.0.1:0",
         ] {
-            assert_eq!(parse_ice_udp_addr_arg(valid), Ok(valid.to_string()));
+            assert_eq!(parse_ice_addr_arg(valid), Ok(valid.to_string()));
         }
-        for invalid in ["", "  ", "not-an-addr", "0.0.0.0:0", "[::]:0"] {
+        for invalid in [
+            "",
+            "  ",
+            "http://127.0.0.1:0",
+            "not-an-addr",
+            "0.0.0.0:0",
+            "udp://0.0.0.0:0",
+            "tcp://[::]:0",
+        ] {
             assert!(
-                parse_ice_udp_addr_arg(invalid).is_err(),
+                parse_ice_addr_arg(invalid).is_err(),
                 "expected error for '{invalid}'"
             );
         }
@@ -625,20 +619,46 @@ mod tests {
 
     #[cfg(feature = "clap")]
     #[test]
-    fn ice_server_args_resolve_ice_udp_addrs() {
+    fn ice_server_args_resolve_ice_addrs() {
         let default_args = IceServerArgs {
             ice_servers: Vec::new(),
-            ice_udp_addrs: Vec::new(),
+            ice_addrs: Vec::new(),
         };
-        assert!(!default_args.resolve_ice_udp_addrs().is_empty());
+        let resolved_default = default_args.resolve_ice_addrs();
+        assert!(!resolved_default.udp.is_empty());
+        assert!(resolved_default.tcp.is_empty());
 
-        let explicit_args = IceServerArgs {
+        let udp_args = IceServerArgs {
             ice_servers: Vec::new(),
-            ice_udp_addrs: vec!["127.0.0.1:0".to_string()],
+            ice_addrs: vec!["udp://127.0.0.1:0".to_string()],
         };
         assert_eq!(
-            explicit_args.resolve_ice_udp_addrs(),
-            vec!["127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()]
+            udp_args.resolve_ice_addrs(),
+            api::webrtc::IceClientAddrs::loopback_udp()
+        );
+
+        let tcp_args = IceServerArgs {
+            ice_servers: Vec::new(),
+            ice_addrs: vec!["tcp://127.0.0.1:0".to_string()],
+        };
+        assert_eq!(
+            tcp_args.resolve_ice_addrs(),
+            api::webrtc::IceClientAddrs::loopback_tcp()
+        );
+
+        let dual_args = IceServerArgs {
+            ice_servers: Vec::new(),
+            ice_addrs: vec![
+                "udp://127.0.0.1:0".to_string(),
+                "tcp://127.0.0.1:0".to_string(),
+            ],
+        };
+        assert_eq!(
+            dual_args.resolve_ice_addrs(),
+            api::webrtc::IceClientAddrs {
+                udp: vec!["127.0.0.1:0".parse().unwrap()],
+                tcp: vec!["127.0.0.1:0".parse().unwrap()],
+            }
         );
     }
 }

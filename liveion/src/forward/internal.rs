@@ -1042,16 +1042,19 @@ impl PeerForwardInternal {
         if let Some(provider) = &self.ice.crypto_provider {
             builder = builder.with_crypto_provider(provider.clone());
         }
-        // Defaults are UDP-only: when ICE-TCP is enabled (via shared mux or
-        // per-connection listeners), opt into the TCP network types so TCP
-        // host candidates are gathered.
-        if self.ice.tcp_mux.is_some() || !self.ice.ice_tcp_addrs.is_empty() {
-            builder = builder.with_network_types(vec![
-                NetworkType::Udp4,
-                NetworkType::Udp6,
-                NetworkType::Tcp4,
-                NetworkType::Tcp6,
-            ]);
+        let udp_enabled = self.ice.udp_mux.is_some() || !self.ice.ice_udp_addrs.is_empty();
+        let tcp_enabled = self.ice.tcp_mux.is_some() || !self.ice.ice_tcp_addrs.is_empty();
+        let mut network_types = Vec::new();
+        if udp_enabled {
+            network_types.push(NetworkType::Udp4);
+            network_types.push(NetworkType::Udp6);
+        }
+        if tcp_enabled {
+            network_types.push(NetworkType::Tcp4);
+            network_types.push(NetworkType::Tcp6);
+        }
+        if !network_types.is_empty() {
+            builder = builder.with_network_types(network_types);
         }
         builder.build()
     }
@@ -1077,7 +1080,10 @@ impl PeerForwardInternal {
         // the per-connection binds of `ice_udp_addrs` only apply without one.
         let builder = match &self.ice.udp_mux {
             Some(mux) => builder.with_udp_mux(mux.clone()),
-            None => builder.with_udp_addrs(self.ice.ice_udp_addrs.clone()),
+            None if !self.ice.ice_udp_addrs.is_empty() => {
+                builder.with_udp_addrs(self.ice.ice_udp_addrs.clone())
+            }
+            None => builder,
         };
         match &self.ice.tcp_mux {
             Some(mux) => builder.with_tcp_mux(mux.clone()),

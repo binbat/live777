@@ -111,12 +111,12 @@ pub struct Manager {
     stream_map: Arc<RwLock<HashMap<String, PeerForward>>>,
     config: ManagerConfig,
     /// Single shared UDP socket every server-side session multiplexes over
-    /// (fixed port in `[webrtc] ice_udp_addrs`), created once at startup.
-    /// `None` = per-connection binds of `ice_udp_addrs`.
+    /// (fixed `udp://` port in `[webrtc] ice_addrs`), created once at startup.
+    /// `None` = per-connection binds of `ice_udp_addrs` (or UDP disabled).
     udp_mux: Option<Arc<dyn UDPMux>>,
     /// Single shared ICE-TCP listener every server-side session accepts on
-    /// (fixed port in `[webrtc] ice_tcp_addrs`), created once at startup.
-    /// `None` = per-connection binds of `ice_tcp_addrs` (or UDP only when empty).
+    /// (fixed `tcp://` port in `[webrtc] ice_addrs`), created once at startup.
+    /// `None` = per-connection binds of `ice_tcp_addrs` (or TCP disabled).
     tcp_mux: Option<Arc<dyn TCPMux>>,
     /// Shared crypto provider used by `udp_mux` and passed into sessions.
     crypto_provider: Option<Arc<dyn RTCCryptoProvider>>,
@@ -271,7 +271,7 @@ impl Manager {
         let (udp_mux, crypto_provider) = match cfg.ice_udp_mux {
             Some(addr) => {
                 let socket = std::net::UdpSocket::bind(addr).unwrap_or_else(|e| {
-                    panic!("Failed to bind webrtc.ice_udp_addrs mux {addr}: {e}")
+                    panic!("Failed to bind webrtc.ice_addrs UDP mux {addr}: {e}")
                 });
                 let runtime = webrtc::runtime::default_runtime()
                     .expect("no async runtime found for the WebRTC UDP mux");
@@ -287,7 +287,7 @@ impl Manager {
         };
         let tcp_mux: Option<Arc<dyn TCPMux>> = cfg.ice_tcp_mux.map(|addr| {
             let listener = std::net::TcpListener::bind(addr)
-                .unwrap_or_else(|e| panic!("Failed to bind webrtc.ice_tcp_addrs mux {addr}: {e}"));
+                .unwrap_or_else(|e| panic!("Failed to bind webrtc.ice_addrs TCP mux {addr}: {e}"));
             let runtime = webrtc::runtime::default_runtime()
                 .expect("no async runtime found for the WebRTC TCP mux");
             let mux = TCPMuxDefault::new(runtime, listener)
@@ -756,8 +756,8 @@ impl Manager {
     }
 
     #[cfg(feature = "source")]
-    pub(crate) fn outgoing_ice_udp_addrs(&self) -> Vec<std::net::SocketAddr> {
-        self.config.ice_udp_addrs.clone()
+    pub(crate) fn outgoing_ice_addrs(&self) -> api::webrtc::IceClientAddrs {
+        self.config.outgoing_ice_addrs.clone()
     }
 
     fn build_forward(&self, stream: &str) -> PeerForward {
@@ -1959,7 +1959,7 @@ impl Manager {
                     source_cfg,
                     crate::stream::source::SourceNetConfig {
                         ice_servers: self.config.ice_servers.clone(),
-                        ice_udp_addrs: self.config.ice_udp_addrs.clone(),
+                        ice_addrs: self.config.outgoing_ice_addrs.clone(),
                     },
                 )
                 .await

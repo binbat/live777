@@ -71,7 +71,7 @@ mod cascade_cluster {
 
     async fn boot_liveion(strategy_edit: impl FnOnce(&mut liveion::config::Config)) -> SocketAddr {
         let mut cfg = liveion::config::Config::default();
-        cfg.webrtc.ice_udp_addrs = vec!["127.0.0.1:0".to_string()];
+        cfg.webrtc.ice_addrs = vec!["udp://127.0.0.1:0".to_string()];
         strategy_edit(&mut cfg);
         let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
             .await

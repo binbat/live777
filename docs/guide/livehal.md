@@ -975,7 +975,7 @@ clock_rate = 90000
   (`[V4l2M2mEncoder] stats: injected=…`): it advances at the actual capture
   fps.
 - Keep players on the same LAN (host-candidate ICE,
-  `ice_udp_addrs = ["auto"]`) to avoid relay detours.
+  `ice_addrs = ["udp://auto"]`) to avoid relay detours.
 - Browser WHEP clients should gather ICE candidates before POSTing
   (full-SDP offer); trickle-only clients currently fail to connect — see
   issue [#417](https://github.com/binbat/live777/issues/417).

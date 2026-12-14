@@ -113,7 +113,7 @@ async fn boot_liveion_with_wayland_stream(stream: &str, url: &str) -> SocketAddr
     let cfg: liveion::config::Config = toml::from_str(&format!(
         r#"
         [webrtc]
-        ice_udp_addrs = ["127.0.0.1:0"]
+        ice_addrs = ["udp://127.0.0.1:0"]
 
         [stream.{stream}]
         [[stream.{stream}.sources]]

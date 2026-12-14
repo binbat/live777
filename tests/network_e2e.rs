@@ -413,7 +413,7 @@ impl Stack {
         fs::write(
             &config,
             format!(
-                "[http]\nlisten = \"{SERVER}:{HTTP_PORT}\"\n\n[webrtc]\nice_udp_addrs = [\"{SERVER}:0\"]\nice_lite = true\n\n[log]\nlevel = \"info\"\n"
+                "[http]\nlisten = \"{SERVER}:{HTTP_PORT}\"\n\n[webrtc]\nice_addrs = [\"udp://{SERVER}:0\"]\nice_lite = true\n\n[log]\nlevel = \"info\"\n"
             ),
         )
         .unwrap();
@@ -460,7 +460,7 @@ impl Stack {
         let mut command = self
             .topology
             .command(Namespace::Client, &bin_path!("whipsynth"));
-        let ice_udp_addr = format!("{ice_addr}:0");
+        let ice_addr_arg = format!("udp://{ice_addr}:0");
         command.args([
             "-v",
             "--whip",
@@ -471,8 +471,8 @@ impl Stack {
             "--fps=15",
             "--ice-server",
             ice_server,
-            "--ice-udp-addr",
-            &ice_udp_addr,
+            "--ice-addr",
+            &ice_addr_arg,
             "--timeout=30",
         ]);
         ChildGuard::spawn("whipsynth", &mut command)
@@ -489,7 +489,7 @@ impl Stack {
         let mut command = self
             .topology
             .command(Namespace::Client, &bin_path!("whepprobe"));
-        let ice_udp_addr = format!("{ice_addr}:0");
+        let ice_addr_arg = format!("udp://{ice_addr}:0");
         command.args([
             if debug_logs { "-vv" } else { "-v" },
             "--whep",
@@ -500,8 +500,8 @@ impl Stack {
             "--timeout=120",
             "--ice-server",
             ice_server,
-            "--ice-udp-addr",
-            &ice_udp_addr,
+            "--ice-addr",
+            &ice_addr_arg,
         ]);
         ChildGuard::spawn("whepprobe", &mut command)
     }

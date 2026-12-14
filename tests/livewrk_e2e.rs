@@ -250,8 +250,8 @@ async fn whip_whep_publish_and_subscribe_with_verification() {
         "45",
         "--ice-server",
         "",
-        "--ice-udp-addr",
-        common::LOOPBACK_ICE_UDP_ADDR,
+        "--ice-addr",
+        common::LOOPBACK_ICE_ADDR,
     ]);
     let mut whip_multi = spawn_livewrk(&[
         "whip",
@@ -263,8 +263,8 @@ async fn whip_whep_publish_and_subscribe_with_verification() {
         "45",
         "--ice-server",
         "",
-        "--ice-udp-addr",
-        common::LOOPBACK_ICE_UDP_ADDR,
+        "--ice-addr",
+        common::LOOPBACK_ICE_ADDR,
     ]);
 
     // Subscribe only after every stream is publishing.
@@ -297,8 +297,8 @@ async fn whip_whep_publish_and_subscribe_with_verification() {
         "1",
         "--ice-server",
         "",
-        "--ice-udp-addr",
-        common::LOOPBACK_ICE_UDP_ADDR,
+        "--ice-addr",
+        common::LOOPBACK_ICE_ADDR,
     ]);
     let mut whep_multi = livewrk(&[
         "whep",
@@ -312,8 +312,8 @@ async fn whip_whep_publish_and_subscribe_with_verification() {
         "2",
         "--ice-server",
         "",
-        "--ice-udp-addr",
-        common::LOOPBACK_ICE_UDP_ADDR,
+        "--ice-addr",
+        common::LOOPBACK_ICE_ADDR,
     ]);
     let (whep_single, whep_multi) = tokio::join!(whep_single.output(), whep_multi.output());
     let whep_single = whep_single.unwrap();
@@ -366,8 +366,8 @@ async fn whip_whep_publish_and_subscribe_with_verification() {
         "json",
         "--ice-server",
         "",
-        "--ice-udp-addr",
-        common::LOOPBACK_ICE_UDP_ADDR,
+        "--ice-addr",
+        common::LOOPBACK_ICE_ADDR,
     ]);
     // Deliberately end the run before a 5s verify window can complete, so the
     // verifier reports an unfinished run (windows_total == 0). This exercises
@@ -388,8 +388,8 @@ async fn whip_whep_publish_and_subscribe_with_verification() {
         "json",
         "--ice-server",
         "",
-        "--ice-udp-addr",
-        common::LOOPBACK_ICE_UDP_ADDR,
+        "--ice-addr",
+        common::LOOPBACK_ICE_ADDR,
     ]);
     // `single-0` already has an incumbent and publisher override is disabled;
     // `single-1` is new. The default partial-failure policy must still pass.
@@ -405,8 +405,8 @@ async fn whip_whep_publish_and_subscribe_with_verification() {
         "json",
         "--ice-server",
         "",
-        "--ice-udp-addr",
-        common::LOOPBACK_ICE_UDP_ADDR,
+        "--ice-addr",
+        common::LOOPBACK_ICE_ADDR,
     ]);
     let (threshold_failure, tolerant, partial) = tokio::join!(
         threshold_failure.output(),
