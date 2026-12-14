@@ -133,6 +133,7 @@ async fn play_rtp_output(
                 None,
                 "control".to_string(),
                 Vec::new(),
+                crate::runner::loopback_ice_udp_addrs(),
             )
             .await
         }

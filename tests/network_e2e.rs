@@ -31,7 +31,6 @@ const SERVER_TURN: &str = "10.77.2.1";
 const TURN_SERVER: &str = "10.77.2.2";
 const HTTP_PORT: u16 = 7777;
 const TURN_PORT: u16 = 3478;
-const ICE_ADDRS_ENV: &str = "LIVE777_WEBRTC_ICE_UDP_ADDRS";
 
 static NEXT_TOPOLOGY: AtomicU64 = AtomicU64::new(0);
 
@@ -177,7 +176,7 @@ impl Topology {
         run_checked(&mut command)
     }
 
-    fn command(&self, namespace: Namespace, program: &Path, ice_addr: Option<&str>) -> Command {
+    fn command(&self, namespace: Namespace, program: &Path) -> Command {
         let mut command = Command::new("ip");
         command.args(["netns", "exec", self.name(namespace)]);
         command.arg(program);
@@ -195,11 +194,6 @@ impl Topology {
             "all_proxy",
         ] {
             command.env_remove(variable);
-        }
-        if let Some(address) = ice_addr {
-            command.env(ICE_ADDRS_ENV, format!("{address}:0"));
-        } else {
-            command.env_remove(ICE_ADDRS_ENV);
         }
         command
     }
@@ -423,14 +417,13 @@ impl Stack {
             ),
         )
         .unwrap();
-        let mut server_command =
-            topology.command(Namespace::Server, &bin_path!("live777"), Some(SERVER));
+        let mut server_command = topology.command(Namespace::Server, &bin_path!("live777"));
         server_command.args(["-v", "--config"]).arg(&config);
         let mut server = ChildGuard::spawn("live777", &mut server_command);
         wait_for_log(&mut server, "Server listening on", Duration::from_secs(10));
 
         let pidfile = topology.tempdir.path().join("coturn.pid");
-        let mut turn_command = topology.command(Namespace::Turn, Path::new("turnserver"), None);
+        let mut turn_command = topology.command(Namespace::Turn, Path::new("turnserver"));
         turn_command.args([
             "-n",
             "--no-tls",
@@ -464,9 +457,10 @@ impl Stack {
     }
 
     fn publisher(&self, ice_server: &str, ice_addr: &str, stream: &str) -> ChildGuard {
-        let mut command =
-            self.topology
-                .command(Namespace::Client, &bin_path!("whipsynth"), Some(ice_addr));
+        let mut command = self
+            .topology
+            .command(Namespace::Client, &bin_path!("whipsynth"));
+        let ice_udp_addr = format!("{ice_addr}:0");
         command.args([
             "-v",
             "--whip",
@@ -477,6 +471,8 @@ impl Stack {
             "--fps=15",
             "--ice-server",
             ice_server,
+            "--ice-udp-addr",
+            &ice_udp_addr,
             "--timeout=30",
         ]);
         ChildGuard::spawn("whipsynth", &mut command)
@@ -490,9 +486,10 @@ impl Stack {
         decode_secs: u64,
         debug_logs: bool,
     ) -> ChildGuard {
-        let mut command =
-            self.topology
-                .command(Namespace::Client, &bin_path!("whepprobe"), Some(ice_addr));
+        let mut command = self
+            .topology
+            .command(Namespace::Client, &bin_path!("whepprobe"));
+        let ice_udp_addr = format!("{ice_addr}:0");
         command.args([
             if debug_logs { "-vv" } else { "-v" },
             "--whep",
@@ -503,6 +500,8 @@ impl Stack {
             "--timeout=120",
             "--ice-server",
             ice_server,
+            "--ice-udp-addr",
+            &ice_udp_addr,
         ]);
         ChildGuard::spawn("whepprobe", &mut command)
     }

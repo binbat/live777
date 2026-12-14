@@ -62,6 +62,7 @@ async fn main() -> Result<()> {
         args.cable_url.clone(),
         args.cable_label.clone(),
         args.ice.to_rtc_ice_servers(),
+        args.ice.resolve_ice_udp_addrs(),
     ));
 
     utils::shutdown_signal().await;

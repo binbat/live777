@@ -367,6 +367,7 @@ pub async fn run_rtsp_cycle<S: Source>(source: S, transport: RtspTransport, bind
         None,
         "control".to_string(),
         Vec::new(),
+        loopback_ice_udp_addrs(),
     ));
     wait_stream_publish_ready(&rtsp_addr, &api_addr, "cycle-b", Some(&mut handle_whip)).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -383,6 +384,7 @@ pub async fn run_rtsp_cycle<S: Source>(source: S, transport: RtspTransport, bind
         None,
         "control".to_string(),
         Vec::new(),
+        loopback_ice_udp_addrs(),
     ));
     wait_stream_publish_ready(&rtsp_addr, &api_addr, "cycle-c", Some(&mut handle_whep)).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -448,6 +450,7 @@ pub async fn run_rtsp_push_mediamtx(
         None,
         "control".to_string(),
         Vec::new(),
+        loopback_ice_udp_addrs(),
     ));
 
     server
@@ -883,16 +886,14 @@ async fn wait_stream_publish_ready(
     }
 }
 
+pub fn loopback_ice_udp_addrs() -> Vec<SocketAddr> {
+    vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)]
+}
+
 static TRACING_INIT: Once = Once::new();
 
 pub fn init_liveion_test_environment() {
     TRACING_INIT.call_once(|| {
-        // These tests run both WebRTC peers locally. Pin ICE candidates to
-        // loopback so CI runners cannot choose an unroutable host interface.
-        unsafe {
-            std::env::set_var("LIVE777_WEBRTC_ICE_UDP_ADDRS", "127.0.0.1:0");
-        }
-
         let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| {
             "matrix=info,live777=info,liveion=info,livetwo=info,libwish=info".to_string()
         });
@@ -1498,6 +1499,7 @@ where
             None,
             "control".to_string(),
             Vec::new(),
+            loopback_ice_udp_addrs(),
         )
         .await
     });

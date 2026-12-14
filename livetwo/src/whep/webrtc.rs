@@ -116,9 +116,8 @@ pub struct WhepPeerOptions {
     /// response Link headers replace this list via `set_configuration` once
     /// the answer arrives.
     pub ice_servers: Vec<RTCIceServer>,
-    /// UDP sockets ICE binds to. Empty falls back to the
-    /// `LIVE777_WEBRTC_ICE_UDP_ADDRS` resolution (env override or OS
-    /// default allocation).
+    /// Local UDP sockets ICE binds to. Empty falls back to auto-discovered
+    /// interface addresses (or `127.0.0.1:0` when none are available).
     pub ice_udp_addrs: Vec<std::net::SocketAddr>,
     /// Create the DataChannel joining the matching cable for bidirectional
     /// messaging. Pull-only consumers (e.g. the liveion WHEP source) should
@@ -542,8 +541,8 @@ async fn create_peer(
         rtcp_forward::RtcpForwarder::new(),
     );
 
-    // Caller-provided UDP addrs win; otherwise fall back to the
-    // LIVE777_WEBRTC_ICE_UDP_ADDRS resolution (env override or OS default).
+    // Caller-provided UDP addrs win; otherwise fall back to auto-discovered
+    // interface addresses (or `127.0.0.1:0` when none are available).
     let udp_addrs = if options.ice_udp_addrs.is_empty() {
         utils::webrtc::ice_udp_addrs()
     } else {

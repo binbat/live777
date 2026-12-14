@@ -37,6 +37,9 @@ pub struct PublishPeerOptions {
     /// server's own ice-servers from the WHIP response Link headers replace
     /// this list via `set_configuration` once the answer arrives.
     pub ice_servers: Vec<RTCIceServer>,
+    /// Local UDP sockets ICE binds to. Empty falls back to auto-discovered
+    /// interface addresses (or `127.0.0.1:0` when none are available).
+    pub ice_udp_addrs: Vec<std::net::SocketAddr>,
     /// Extra video codec registrations applied *before* the default codecs so
     /// the SDP offer prefers them (e.g. H265 with sprop parameters or AV1 with
     /// a resolution-derived level-idx).
@@ -96,13 +99,19 @@ pub async fn create_publish_peer(
         .with_ice_servers(options.ice_servers)
         .build();
 
+    let udp_addrs = if options.ice_udp_addrs.is_empty() {
+        utils::webrtc::ice_udp_addrs()
+    } else {
+        options.ice_udp_addrs
+    };
+
     let peer: Arc<dyn PeerConnection> = Arc::new(
         PeerConnectionBuilder::new()
             .with_media_engine(m)
             .with_interceptor_registry(registry)
             .with_setting_engine(utils::webrtc::setting_engine())
             .with_handler(handler)
-            .with_udp_addrs(utils::webrtc::ice_udp_addrs())
+            .with_udp_addrs(udp_addrs)
             .with_configuration(config)
             .build()
             .await
@@ -529,6 +538,7 @@ mod tests {
             Arc::new(Notify::new()),
             PublishPeerOptions {
                 ice_servers: Vec::new(),
+                ice_udp_addrs: vec!["127.0.0.1:0".parse().unwrap()],
                 extra_video_codecs: Vec::new(),
                 cable: None,
             },

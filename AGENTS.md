@@ -318,8 +318,10 @@ Integration test binaries in `tests/`:
 
 Notes:
 
-- Tests that create local WebRTC peers set
-  `LIVE777_WEBRTC_ICE_UDP_ADDRS=127.0.0.1:0` to force loopback ICE candidates.
+- Tests that create local WebRTC peers pin `[webrtc] ice_udp_addrs = ["127.0.0.1:0"]`
+  on `liveion` configs and pass `127.0.0.1:0` to `livetwo` peer options
+  (or `--ice-udp-addr 127.0.0.1:0` on client tools) to force loopback ICE
+  candidates.
 - Playwright browser tests: `pnpm exec playwright install --with-deps
   chromium` and `export PLAYWRIGHT_BROWSERS_PATH=$PWD/.playwright`.
 - mediamtx interop tests (`whep_mediamtx_pull_*`, `rtsp_push_mediamtx_*`,

@@ -28,7 +28,6 @@ use common::shutdown_signal;
 
 #[cfg(any(feature = "rsmpeg", feature = "metrics"))]
 const CONNECTION_WAIT_ATTEMPTS: usize = 300;
-const WEBRTC_ICE_UDP_ADDRS: &str = "127.0.0.1:0";
 
 static TRACING_INIT: Once = Once::new();
 
@@ -40,12 +39,6 @@ static METRICS_REGISTER: Once = Once::new();
 
 fn init_liveion_test_environment() {
     TRACING_INIT.call_once(|| {
-        // These tests run both WebRTC peers locally. Pin ICE candidates to
-        // loopback so CI runners cannot choose an unroutable host interface.
-        unsafe {
-            std::env::set_var("LIVE777_WEBRTC_ICE_UDP_ADDRS", WEBRTC_ICE_UDP_ADDRS);
-        }
-
         let filter = std::env::var("RUST_LOG")
             .unwrap_or_else(|_| "live777=info,liveion=info,livetwo=info,libwish=info".to_string());
         let _ = tracing_subscriber::fmt()
@@ -53,20 +46,6 @@ fn init_liveion_test_environment() {
             .with_test_writer()
             .try_init();
     });
-}
-
-#[test]
-fn liveion_test_environment_pins_webrtc_ice_to_loopback() {
-    init_liveion_test_environment();
-
-    assert_eq!(
-        std::env::var("LIVE777_WEBRTC_ICE_UDP_ADDRS").as_deref(),
-        Ok(WEBRTC_ICE_UDP_ADDRS)
-    );
-    assert_eq!(
-        livetwo::utils::webrtc::ice_udp_addrs(),
-        vec![WEBRTC_ICE_UDP_ADDRS.parse::<SocketAddr>().unwrap()]
-    );
 }
 
 #[tokio::test]
@@ -526,6 +505,7 @@ async fn test_livetwo_whipinto_synth_input() {
         None,
         "control".to_string(),
         Vec::new(),
+        common::loopback_ice_udp_addrs(),
     ));
 
     let mut result = None;
@@ -621,6 +601,7 @@ async fn test_liveion_stream_stats() {
         None,
         "control".to_string(),
         Vec::new(),
+        common::loopback_ice_udp_addrs(),
     ));
 
     // WHEP subscriber; the RTP output goes nowhere in particular, only the
@@ -636,6 +617,7 @@ async fn test_liveion_stream_stats() {
         None,
         "control".to_string(),
         Vec::new(),
+        common::loopback_ice_udp_addrs(),
     ));
 
     // Wait until publisher and subscriber are both connected and the stats
@@ -817,6 +799,7 @@ impl RawPublisher {
             gather_complete.clone(),
             livetwo::whip::core::PublishPeerOptions {
                 ice_servers: Vec::new(),
+                ice_udp_addrs: common::loopback_ice_udp_addrs(),
                 extra_video_codecs: Vec::new(),
                 cable: None,
             },
@@ -992,6 +975,7 @@ async fn test_liveion_stream_stats_churn() {
             None,
             "control".to_string(),
             Vec::new(),
+            common::loopback_ice_udp_addrs(),
         ))
     };
 

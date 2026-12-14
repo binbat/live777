@@ -84,6 +84,7 @@ impl Source for SynthSource {
             },
             // Loopback test: host candidates suffice, no ICE servers needed.
             ice_servers: Vec::new(),
+            ice_udp_addrs: crate::runner::loopback_ice_udp_addrs(),
         };
 
         let handle = tokio::spawn(async move {

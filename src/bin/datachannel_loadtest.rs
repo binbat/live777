@@ -200,6 +200,7 @@ async fn setup_topology(
         // In-process loopback test: host candidates suffice, no ICE servers
         // needed.
         Vec::new(),
+        Vec::new(),
     ));
 
     assert!(

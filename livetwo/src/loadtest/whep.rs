@@ -55,6 +55,9 @@ pub struct WhepLoadParams {
     /// ICE servers used for gathering the offer; an empty list means host
     /// candidates only (loopback setups).
     pub ice_servers: Vec<RTCIceServer>,
+    /// Local UDP sockets ICE binds to; empty means auto-discovered
+    /// interface addresses.
+    pub ice_udp_addrs: Vec<std::net::SocketAddr>,
     /// When set, a single rotating verifier decodes one session at a time and
     /// switches to the next live session every interval. Requires the
     /// `rsmpeg` feature.
@@ -171,6 +174,7 @@ async fn run_session(
         codec_info,
         crate::whep::WhepPeerOptions {
             ice_servers: params.ice_servers.clone(),
+            ice_udp_addrs: params.ice_udp_addrs.clone(),
             ..Default::default()
         },
         Some(state_tx),

@@ -39,12 +39,6 @@ static RUNTIME_DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
 
 fn init_liveion_test_environment() {
     TRACING_INIT.call_once(|| {
-        // These tests run both WebRTC peers locally. Pin ICE candidates to
-        // loopback so CI runners cannot choose an unroutable host interface.
-        unsafe {
-            std::env::set_var("LIVE777_WEBRTC_ICE_UDP_ADDRS", "127.0.0.1:0");
-        }
-
         let dir = tempfile::tempdir().expect("tempdir for XDG_RUNTIME_DIR");
         unsafe {
             std::env::set_var("XDG_RUNTIME_DIR", dir.path());
@@ -160,7 +154,7 @@ async fn start_whep_subscriber(
         PeerConnectionBuilder::<SocketAddr>::new()
             .with_media_engine(media_engine)
             .with_handler(sub_handler)
-            .with_udp_addrs(livetwo::utils::webrtc::ice_udp_addrs())
+            .with_udp_addrs(common::loopback_ice_udp_addrs())
             .with_configuration(RTCConfigurationBuilder::new().build())
             .build()
             .await

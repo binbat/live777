@@ -316,6 +316,7 @@ async fn test_cable_inject_targeted_delivery() {
         Some(whep_channel_url),
         "control".to_string(),
         Vec::new(),
+        common::loopback_ice_udp_addrs(),
     ));
 
     let session_id = wait_for_subscribe_session(&addr, stream_id)
@@ -485,6 +486,7 @@ async fn start_udp_subscriber(
                 Some(whep_channel_url),
                 label,
                 Vec::new(),
+                common::loopback_ice_udp_addrs(),
             )
             .await;
         }

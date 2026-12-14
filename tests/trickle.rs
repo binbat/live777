@@ -28,12 +28,6 @@ static TRACING_INIT: Once = Once::new();
 
 fn init_liveion_test_environment() {
     TRACING_INIT.call_once(|| {
-        // Both WebRTC peers run in this process; pin ICE candidates to
-        // loopback so CI runners cannot choose an unroutable host interface.
-        unsafe {
-            std::env::set_var("LIVE777_WEBRTC_ICE_UDP_ADDRS", "127.0.0.1:0");
-        }
-
         let filter = std::env::var("RUST_LOG")
             .unwrap_or_else(|_| "live777=info,liveion=info,livetwo=info,libwish=info".to_string());
         let _ = tracing_subscriber::fmt()
@@ -173,7 +167,7 @@ async fn whep_trickle_session(
         PeerConnectionBuilder::<SocketAddr>::new()
             .with_media_engine(media_engine)
             .with_handler(handler)
-            .with_udp_addrs(livetwo::utils::webrtc::ice_udp_addrs())
+            .with_udp_addrs(common::loopback_ice_udp_addrs())
             .with_configuration(RTCConfigurationBuilder::new().build())
             .build()
             .await

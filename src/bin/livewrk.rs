@@ -347,6 +347,7 @@ async fn run_whip(args: WhipArgs, acceptance: AcceptanceArgs) -> Result<bool> {
         fps: args.fps,
         duration: None,
         ice_servers: args.ice.to_rtc_ice_servers(),
+        ice_udp_addrs: args.ice.resolve_ice_udp_addrs(),
     };
 
     let config = livetwo::loadtest::LoadtestConfig {
@@ -382,6 +383,7 @@ async fn run_whep(args: WhepArgs, acceptance: AcceptanceArgs) -> Result<bool> {
         whep_url: args.whep,
         token: args.token,
         ice_servers: args.ice.to_rtc_ice_servers(),
+        ice_udp_addrs: args.ice.resolve_ice_udp_addrs(),
         verify_window: args.verify_window.map(Duration::from_secs),
     };
 

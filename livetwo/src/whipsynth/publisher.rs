@@ -36,6 +36,9 @@ pub struct PublisherConfig {
     /// ICE servers used for gathering the offer; an empty list means host
     /// candidates only (loopback setups).
     pub ice_servers: Vec<RTCIceServer>,
+    /// Local UDP sockets ICE binds to; empty means auto-discovered
+    /// interface addresses.
+    pub ice_udp_addrs: Vec<std::net::SocketAddr>,
 }
 
 /// Outcome of a [`Publisher::run`] call.
@@ -89,6 +92,7 @@ impl Publisher {
             gather_complete.clone(),
             PublishPeerOptions {
                 ice_servers: self.config.ice_servers.clone(),
+                ice_udp_addrs: self.config.ice_udp_addrs.clone(),
                 extra_video_codecs,
                 cable: None,
             },

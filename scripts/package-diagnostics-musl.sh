@@ -160,18 +160,19 @@ EOF
         rm -rf "${temporary}"
     }
     trap cleanup_worker EXIT
-    LIVE777_WEBRTC_ICE_UDP_ADDRS=127.0.0.1:0 live777 -v -c "${temporary}/live777.toml" \
+    live777 -v -c "${temporary}/live777.toml" \
         > "${temporary}/live777.log" 2>&1 &
     server_pid=$!
     wait_http_ready "http://127.0.0.1:${port}" || {
         cat "${temporary}/live777.log" >&2
         return 1
     }
-    whipsynth -v --whip "http://127.0.0.1:${port}/whip/${stream}" --acodec opus --ice-server '' \
+    whipsynth -v --whip "http://127.0.0.1:${port}/whip/${stream}" --acodec opus \
+        --ice-server '' --ice-udp-addr 127.0.0.1:0 \
         > "${temporary}/whipsynth.log" 2>&1 &
     synth_pid=$!
     if ! livewrk whep --whep "http://127.0.0.1:${port}/whep/${stream}" \
-        --sessions 1 --duration 12 --verify-window 2 --ice-server '' \
+        --sessions 1 --duration 12 --verify-window 2 --ice-server '' --ice-udp-addr 127.0.0.1:0 \
         --min-connected 1 --fail-on-any-session --output json > "${temporary}/livewrk.json" \
         2> "${temporary}/livewrk.log"; then
         cat "${temporary}/livewrk.log" >&2

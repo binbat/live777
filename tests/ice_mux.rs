@@ -1,8 +1,5 @@
 //! Integration tests for unified `[webrtc] ice_udp_addrs` and `ice_tcp_addrs`
 //! (auto-mux on fixed ports and per-connection ephemeral binds on `:0`).
-//!
-//! Kept in its own test binary without setting `LIVE777_WEBRTC_ICE_UDP_ADDRS`
-//! so `cfg.webrtc.ice_udp_addrs` is exercised directly even under `cargo test`.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Once};
