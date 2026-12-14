@@ -1,9 +1,8 @@
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(any(feature = "metrics", feature = "usage"))]
 use std::sync::Arc;
-use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::Once,
-};
+#[cfg(feature = "metrics")]
+use std::sync::Once;
 
 #[cfg(any(feature = "metrics", feature = "usage"))]
 use rtc::rtp_transceiver::rtp_sender::{
@@ -29,24 +28,11 @@ use common::shutdown_signal;
 #[cfg(any(feature = "rsmpeg", feature = "metrics"))]
 const CONNECTION_WAIT_ATTEMPTS: usize = 300;
 
-static TRACING_INIT: Once = Once::new();
-
 /// Metrics registration is process-global and panics on a second call;
 /// nextest isolates test processes, but plain `cargo test` shares one, so
 /// every test that needs the registry must go through this single `Once`.
 #[cfg(feature = "metrics")]
 static METRICS_REGISTER: Once = Once::new();
-
-fn init_liveion_test_environment() {
-    TRACING_INIT.call_once(|| {
-        let filter = std::env::var("RUST_LOG")
-            .unwrap_or_else(|_| "live777=info,liveion=info,livetwo=info,libwish=info".to_string());
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_test_writer()
-            .try_init();
-    });
-}
 
 #[tokio::test]
 async fn test_liveion_simple() {
@@ -472,7 +458,7 @@ async fn test_liveion_source_bitrate_api() {
 #[cfg(feature = "rsmpeg")]
 #[tokio::test]
 async fn test_livetwo_whipinto_synth_input() {
-    init_liveion_test_environment();
+    common::init_test_environment();
 
     let mut cfg = liveion::config::Config::default();
     cfg.webrtc.ice_udp_addrs = vec!["127.0.0.1:0".to_string()];
@@ -571,7 +557,7 @@ fn metric_value(body: &str, name: &str) -> Option<u64> {
 #[cfg(all(feature = "rsmpeg", feature = "metrics"))]
 #[tokio::test]
 async fn test_liveion_stream_stats() {
-    init_liveion_test_environment();
+    common::init_test_environment();
     METRICS_REGISTER.call_once(liveion::metrics_register);
 
     let mut cfg = liveion::config::Config::default();
@@ -939,7 +925,7 @@ impl RawPublisher {
 #[cfg(feature = "metrics")]
 #[tokio::test]
 async fn test_liveion_stream_stats_churn() {
-    init_liveion_test_environment();
+    common::init_test_environment();
     METRICS_REGISTER.call_once(liveion::metrics_register);
 
     let mut cfg = liveion::config::Config::default();
@@ -1288,7 +1274,7 @@ async fn test_liveion_runtime_targets_api() {
 #[cfg(feature = "usage")]
 #[tokio::test]
 async fn session_usage_survives_close_and_is_operator_only() {
-    init_liveion_test_environment();
+    common::init_test_environment();
     let tmp = tempfile::tempdir().unwrap();
     let mut cfg = liveion::config::Config::default();
     cfg.webrtc.ice_udp_addrs = vec!["127.0.0.1:0".to_string()];
@@ -1379,7 +1365,7 @@ async fn session_usage_survives_close_and_is_operator_only() {
 #[cfg(feature = "usage")]
 #[tokio::test]
 async fn liveman_collects_attributed_node_usage() {
-    init_liveion_test_environment();
+    common::init_test_environment();
     let tmp = tempfile::tempdir().unwrap();
     let token = "usage-cluster-test-token";
     let mut node = liveion::config::Config::default();
