@@ -169,10 +169,12 @@ pub(crate) struct IceConfig {
     pub ice_servers: Vec<RTCIceServer>,
     pub ice_udp_addrs: Vec<SocketAddr>,
     /// Single shared UDP socket every server-side session multiplexes over
-    /// (`[webrtc] ice_udp_mux`); overrides `ice_udp_addrs` when set.
+    /// (fixed port in `[webrtc] ice_udp_addrs`); overrides `ice_udp_addrs` when set.
     pub udp_mux: Option<Arc<dyn UDPMux>>,
+    /// Per-connection ICE-TCP bind addresses (ephemeral port in `[webrtc] ice_tcp_addrs`).
+    pub ice_tcp_addrs: Vec<SocketAddr>,
     /// Single shared ICE-TCP listener every server-side session accepts on
-    /// (`[webrtc] ice_tcp_mux`); adds passive TCP host candidates when set.
+    /// (fixed port in `[webrtc] ice_tcp_addrs`); adds passive TCP host candidates when set.
     pub tcp_mux: Option<Arc<dyn TCPMux>>,
     /// Shared crypto provider (reused with `UDPMuxDefault` when UDP muxed).
     pub crypto_provider: Option<Arc<dyn RTCCryptoProvider>>,
@@ -194,6 +196,7 @@ impl IceConfig {
             ice_servers,
             ice_udp_addrs,
             udp_mux: None,
+            ice_tcp_addrs: Vec::new(),
             tcp_mux: None,
             crypto_provider: None,
             ice_lite,

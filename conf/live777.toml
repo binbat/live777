@@ -21,24 +21,18 @@ cors = ["*"]
 [webrtc]
 # UDP bind addresses used by WebRTC ICE host candidates.
 # Env override priority: LIVE777_WEBRTC_ICE_UDP_ADDRS > LIVE777_WEBRTC_ICE_UDP_ADDR > LIVETWO_WEBRTC_ICE_UDP_ADDR > config > default.
-# Use "auto" to advertise a non-loopback local address. Use "127.0.0.1:0" only when the browser runs on the same machine.
-# 0.0.0.0 can bind sockets, but it is not a usable advertised ICE candidate address and will be ignored.
+# - "auto" or port 0 (e.g. ["127.0.0.1:0"]): per-connection ephemeral UDP sockets.
+# - Fixed non-zero port (e.g. ["0.0.0.0:8189"]): single-port UDP mux mode (one socket bound at
+#   startup and shared by all server-side WHIP/WHEP sessions via ICE ufrag; host candidates only).
+# 0.0.0.0:0 is not a usable advertised ICE candidate address and will be ignored.
 ice_udp_addrs = ["auto"]
 
-# Single UDP listen address shared by ALL server-side WHIP/WHEP sessions
-# (SRS/mediamtx-style single-port mode), e.g. "0.0.0.0:8189". One socket is
-# bound at startup and sessions are multiplexed over it by ICE ufrag — only
-# one UDP port to open/forward. Wins over a fixed port in ice_udp_addrs.
-# Host candidates only (no STUN/TURN gathering); pairs with ice_lite = true.
-# ice_udp_mux = "0.0.0.0:8189"
-
-# Single TCP listen address shared by ALL server-side WHIP/WHEP sessions
-# (single-port ICE-TCP mode), e.g. "0.0.0.0:8189". One listener is bound at
-# startup and accepted streams are dispatched by ICE ufrag. Can be combined
-# with ice_udp_mux on the same port number to expose both transports on one
-# port. Passive TCP host candidates only; pairs with ice_lite = true (or
-# ice_udp_mux for host-only single-port UDP+TCP).
-# ice_tcp_mux = "0.0.0.0:8189"
+# TCP bind addresses used by server-side ICE-TCP host candidates (empty = UDP only).
+# Env override: LIVE777_WEBRTC_ICE_TCP_ADDRS.
+# - Port 0 or "auto": per-connection ephemeral ICE-TCP listeners.
+# - Fixed non-zero port (e.g. ["0.0.0.0:8189"]): single-port ICE-TCP mux mode (one shared listener,
+#   dispatched by ICE ufrag). Can use the same port number as ice_udp_addrs for UDP+TCP on one port.
+# ice_tcp_addrs = ["0.0.0.0:8189"]
 
 # Run server-side WHIP/WHEP sessions as an ICE Lite agent (RFC 8445 section 2.7),
 # as required of WHIP/WHEP endpoints by RFC 9725 / draft-ietf-wish-whep.

@@ -209,17 +209,18 @@ liveman's `extra_ice` are empty unless configured, so an out-of-the-box
 deployment is LAN-only (host candidates only, no STUN/TURN advertised to
 clients via Link headers).
 
-`[webrtc] ice_udp_mux` (e.g. `"0.0.0.0:8189"`) switches server-side
-WHIP/WHEP sessions to a single shared UDP socket, multiplexed by ICE ufrag
-(SRS/mediamtx-style single-port mode; `PeerForward` then passes
-`PeerConnectionBuilder::with_udp_mux` instead of `with_udp_addrs`). Muxed
-sessions gather host candidates only. When it is unset, every session binds
-`ice_udp_addrs` itself, so a fixed port there allows exactly one session.
-`[webrtc] ice_tcp_mux` is the ICE-TCP counterpart (`with_tcp_mux`, upstream
-webrtc-rs/webrtc#919): one shared listener, accepted streams dispatched by
-ICE ufrag, TCP network types opted into on the sessions' setting engines.
-The two muxes combine (same port number works) and sessions without a UDP mux
-still bind `ice_udp_addrs` per connection.
+`[webrtc] ice_udp_addrs` and `[webrtc] ice_tcp_addrs` unify per-connection
+binds and single-port muxing:
+- `"auto"` or port `0` (e.g. `["auto"]`, `["127.0.0.1:0"]`): each session
+  binds its own ephemeral socket/listener (`with_udp_addrs` / `with_tcp_addrs`).
+- A fixed non-zero port (e.g. `["0.0.0.0:8189"]`): `Manager::new` binds one
+  process-wide `UDPMuxDefault` / `TCPMuxDefault` at startup and passes
+  `PeerConnectionBuilder::with_udp_mux` / `with_tcp_mux` instead (SRS/mediamtx
+  single-port mode). UDP-muxed sessions gather host candidates only.
+- `ice_tcp_addrs` is empty by default (UDP only); when non-empty, sessions opt
+  into the TCP network types on their setting engines. Both transports can use
+  the same port number (e.g. `0.0.0.0:8189`), and outgoing WHEP pull sources
+  still derive ephemeral `:0` UDP binds so they never collide with a UDP mux.
 
 ## Code Organization
 

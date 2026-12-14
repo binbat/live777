@@ -1042,10 +1042,10 @@ impl PeerForwardInternal {
         if let Some(provider) = &self.ice.crypto_provider {
             builder = builder.with_crypto_provider(provider.clone());
         }
-        // Defaults are UDP-only: with a TCP mux configured, opt into the TCP
-        // network types so the shared listener is gathered as a passive
-        // ICE-TCP host candidate.
-        if self.ice.tcp_mux.is_some() {
+        // Defaults are UDP-only: when ICE-TCP is enabled (via shared mux or
+        // per-connection listeners), opt into the TCP network types so TCP
+        // host candidates are gathered.
+        if self.ice.tcp_mux.is_some() || !self.ice.ice_tcp_addrs.is_empty() {
             builder = builder.with_network_types(vec![
                 NetworkType::Udp4,
                 NetworkType::Udp6,
@@ -1081,6 +1081,9 @@ impl PeerForwardInternal {
         };
         match &self.ice.tcp_mux {
             Some(mux) => builder.with_tcp_mux(mux.clone()),
+            None if !self.ice.ice_tcp_addrs.is_empty() => {
+                builder.with_tcp_addrs(self.ice.ice_tcp_addrs.clone())
+            }
             None => builder,
         }
     }

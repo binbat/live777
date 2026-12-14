@@ -109,36 +109,34 @@ pub struct Sdp {
 pub struct WebRtc {
     /// UDP bind addresses used by WebRTC ICE host candidates.
     ///
+    /// - `"auto"` or port `0` (e.g. `["auto"]`, `["127.0.0.1:0"]`): each session
+    ///   binds its own ephemeral UDP socket.
+    /// - Fixed non-zero port (e.g. `["0.0.0.0:8189"]`): one shared UDP socket is
+    ///   bound at startup (`UDPMuxDefault`) and every server-side WHIP/WHEP
+    ///   session multiplexes over it by ICE ufrag (single-port mode). Muxed
+    ///   sessions gather host candidates only, so `[[ice_servers]]` do not
+    ///   apply to them.
+    ///
     /// Environment variables are still supported and take priority:
     /// LIVE777_WEBRTC_ICE_UDP_ADDRS, LIVE777_WEBRTC_ICE_UDP_ADDR,
     /// LIVETWO_WEBRTC_ICE_UDP_ADDR.
     #[serde(default = "default_webrtc_ice_udp_addrs")]
     pub ice_udp_addrs: Vec<String>,
-    /// Single UDP listen address shared by ALL server-side WebRTC sessions
-    /// (SRS/mediamtx-style single-port mode), e.g. "0.0.0.0:8189".
+    /// TCP bind addresses used by server-side ICE-TCP host candidates (empty
+    /// by default = UDP only).
     ///
-    /// When set, one process-wide socket is bound for WebRTC media and every
-    /// WHIP/WHEP session is multiplexed over it, demultiplexing inbound
-    /// packets by the session's ICE ufrag. This is mutually exclusive with a
-    /// fixed port in `ice_udp_addrs` (per-connection binds): the mux wins.
-    /// Muxed sessions gather host candidates only, so `[[ice_servers]]` do not
-    /// apply to them; the default ICE Lite mode is the intended pairing.
-    #[serde(default)]
-    pub ice_udp_mux: Option<SocketAddr>,
-    /// Single TCP listen address shared by ALL server-side WebRTC sessions
-    /// (single-port ICE-TCP mode), e.g. "0.0.0.0:8189".
+    /// - Port `0` or `"auto"` (e.g. `["127.0.0.1:0"]`): each session binds its
+    ///   own ephemeral ICE-TCP listener.
+    /// - Fixed non-zero port (e.g. `["0.0.0.0:8189"]`): one shared listener is
+    ///   bound at startup (`TCPMuxDefault`) and accepted streams are dispatched
+    ///   by ICE ufrag (single-port ICE-TCP mode). Can use the same port number
+    ///   as `ice_udp_addrs` to expose both UDP and TCP on one port.
     ///
-    /// When set, one process-wide listener is bound and every WHIP/WHEP
-    /// session accepts ICE-TCP connections on it, dispatching accepted
-    /// streams by the session's ICE ufrag. Can be combined with
-    /// `ice_udp_mux` on the same port number to expose both transports on
-    /// one port. TCP mux candidates are passive host candidates; when
-    /// combined with `ice_udp_mux` or the default `ice_lite = true`,
-    /// `[[ice_servers]]` do not apply (with `ice_tcp_mux` alone and
-    /// `ice_lite = false`, UDP still binds `ice_udp_addrs` and can gather
-    /// from `[[ice_servers]]`).
+    /// TCP candidates are passive host candidates; when combined with a UDP
+    /// mux or the default `ice_lite = true`, `[[ice_servers]]` do not apply.
+    /// Environment override: LIVE777_WEBRTC_ICE_TCP_ADDRS.
     #[serde(default)]
-    pub ice_tcp_mux: Option<SocketAddr>,
+    pub ice_tcp_addrs: Vec<String>,
     /// Run server-side WebRTC sessions as an ICE Lite agent (RFC 8445
     /// section 2.7), as required of WHIP/WHEP endpoints by RFC 9725 and
     /// draft-ietf-wish-whep: answer with `a=ice-lite`, only respond to
@@ -165,8 +163,7 @@ impl Default for WebRtc {
     fn default() -> Self {
         Self {
             ice_udp_addrs: default_webrtc_ice_udp_addrs(),
-            ice_udp_mux: None,
-            ice_tcp_mux: None,
+            ice_tcp_addrs: Vec::new(),
             ice_lite: default_webrtc_ice_lite(),
         }
     }
@@ -394,40 +391,52 @@ mod tests {
     }
 
     #[test]
-    fn webrtc_mux_addrs_parse_valid_socket_addrs() {
+    fn webrtc_addrs_accept_fixed_port_and_ephemeral_configs() {
         let cfg: Config = toml::from_str(
             r#"
 [webrtc]
-ice_udp_mux = "0.0.0.0:8189"
-ice_tcp_mux = "0.0.0.0:8189"
+ice_udp_addrs = ["0.0.0.0:8189"]
+ice_tcp_addrs = ["0.0.0.0:8189"]
 "#,
         )
         .unwrap();
-        assert_eq!(
-            cfg.webrtc.ice_udp_mux,
-            Some("0.0.0.0:8189".parse().unwrap())
-        );
-        assert_eq!(
-            cfg.webrtc.ice_tcp_mux,
-            Some("0.0.0.0:8189".parse().unwrap())
-        );
+        cfg.validate().unwrap();
+        assert_eq!(cfg.webrtc.ice_udp_addrs, vec!["0.0.0.0:8189"]);
+        assert_eq!(cfg.webrtc.ice_tcp_addrs, vec!["0.0.0.0:8189"]);
+
+        let cfg: Config = toml::from_str(
+            r#"
+[webrtc]
+ice_udp_addrs = ["auto"]
+ice_tcp_addrs = ["127.0.0.1:0"]
+"#,
+        )
+        .unwrap();
+        cfg.validate().unwrap();
     }
 
     #[test]
-    fn webrtc_mux_addrs_reject_invalid_socket_addrs() {
+    fn webrtc_addrs_validate_rejects_invalid_multiple_and_mixed_mux_addrs() {
         for raw in [
             r#"[webrtc]
-ice_udp_mux = ":8189""#,
+ice_udp_addrs = [":8189"]"#,
             r#"[webrtc]
-ice_udp_mux = "8189""#,
+ice_udp_addrs = ["8189"]"#,
             r#"[webrtc]
-ice_udp_mux = "not-an-addr""#,
+ice_udp_addrs = ["not-an-addr"]"#,
             r#"[webrtc]
-ice_tcp_mux = "bad""#,
+ice_udp_addrs = ["0.0.0.0:8189", "0.0.0.0:8190"]"#,
+            r#"[webrtc]
+ice_udp_addrs = ["0.0.0.0:8189", "auto"]"#,
+            r#"[webrtc]
+ice_tcp_addrs = ["bad"]"#,
+            r#"[webrtc]
+ice_tcp_addrs = ["0.0.0.0:8189", "127.0.0.1:0"]"#,
         ] {
+            let cfg: Config = toml::from_str(raw).unwrap();
             assert!(
-                toml::from_str::<Config>(raw).is_err(),
-                "expected invalid mux address to fail parsing:\n{raw}"
+                cfg.validate().is_err(),
+                "expected Config::validate() to reject invalid ICE addrs:\n{raw}"
             );
         }
     }
@@ -804,6 +813,11 @@ impl Config {
             .cors
             .validate()
             .map_err(|e| anyhow::anyhow!("http.cors error: {e}"))?;
+
+        api::webrtc::validate_webrtc_ice_udp_addrs(&self.webrtc.ice_udp_addrs)
+            .map_err(|e| anyhow::anyhow!("webrtc.ice_udp_addrs error: {e}"))?;
+        api::webrtc::validate_webrtc_ice_tcp_addrs(&self.webrtc.ice_tcp_addrs)
+            .map_err(|e| anyhow::anyhow!("webrtc.ice_tcp_addrs error: {e}"))?;
 
         for ice_server in self.ice_servers.iter() {
             ice_server

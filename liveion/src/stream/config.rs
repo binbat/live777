@@ -6,14 +6,18 @@ use webrtc::peer_connection::RTCIceServer;
 #[derive(Clone)]
 pub struct ManagerConfig {
     pub ice_servers: Vec<RTCIceServer>,
+    /// Ephemeral per-connection UDP bind addresses (used by server-side
+    /// sessions when `ice_udp_mux` is `None`, and by outgoing WHEP pull
+    /// sources).
     pub ice_udp_addrs: Vec<SocketAddr>,
-    /// Single shared WebRTC UDP listen address (single-port mux mode); when
-    /// set, sessions multiplex over one socket instead of per-connection binds
-    /// of `ice_udp_addrs`.
+    /// Single shared WebRTC UDP listen address (single-port mux mode),
+    /// auto-enabled when `[webrtc] ice_udp_addrs` specifies a fixed port.
     pub ice_udp_mux: Option<SocketAddr>,
-    /// Single shared WebRTC ICE-TCP listen address (single-port mux mode):
-    /// every session accepts ICE-TCP streams on one listener, dispatched by
-    /// ICE ufrag. Combinable with `ice_udp_mux` on the same port number.
+    /// Per-connection ICE-TCP bind addresses (when `[webrtc] ice_tcp_addrs`
+    /// uses `"auto"` or port `0`).
+    pub ice_tcp_addrs: Vec<SocketAddr>,
+    /// Single shared WebRTC ICE-TCP listen address (single-port mux mode),
+    /// auto-enabled when `[webrtc] ice_tcp_addrs` specifies a fixed port.
     pub ice_tcp_mux: Option<SocketAddr>,
     pub ice_lite: bool,
     pub stream: crate::config::StreamConfig,
@@ -24,13 +28,29 @@ pub struct ManagerConfig {
 impl ManagerConfig {
     pub fn from_config(cfg: Config) -> Self {
         let ice_servers = iceserver::to_rtc_ice_servers(cfg.ice_servers);
+        let udp_transport =
+            api::webrtc::resolve_webrtc_ice_udp_transport(Some(&cfg.webrtc.ice_udp_addrs))
+                .unwrap_or_else(|e| panic!("Invalid webrtc.ice_udp_addrs configuration: {e}"));
+        let ice_udp_addrs = api::webrtc::outgoing_ice_udp_addrs(&udp_transport);
+        let ice_udp_mux = match udp_transport {
+            api::webrtc::IceTransportAddrs::Mux(addr) => Some(addr),
+            api::webrtc::IceTransportAddrs::PerConnection(_)
+            | api::webrtc::IceTransportAddrs::Disabled => None,
+        };
+        let tcp_transport =
+            api::webrtc::resolve_webrtc_ice_tcp_transport(Some(&cfg.webrtc.ice_tcp_addrs))
+                .unwrap_or_else(|e| panic!("Invalid webrtc.ice_tcp_addrs configuration: {e}"));
+        let (ice_tcp_addrs, ice_tcp_mux) = match tcp_transport {
+            api::webrtc::IceTransportAddrs::Disabled => (Vec::new(), None),
+            api::webrtc::IceTransportAddrs::PerConnection(addrs) => (addrs, None),
+            api::webrtc::IceTransportAddrs::Mux(addr) => (Vec::new(), Some(addr)),
+        };
         Self {
             ice_servers,
-            ice_udp_addrs: api::webrtc::resolve_webrtc_ice_udp_addrs(Some(
-                cfg.webrtc.ice_udp_addrs.clone(),
-            )),
-            ice_udp_mux: cfg.webrtc.ice_udp_mux,
-            ice_tcp_mux: cfg.webrtc.ice_tcp_mux,
+            ice_udp_addrs,
+            ice_udp_mux,
+            ice_tcp_addrs,
+            ice_tcp_mux,
             ice_lite: cfg.webrtc.ice_lite,
             stream: cfg.stream,
             strategy: cfg.strategy,
