@@ -133,6 +133,11 @@ url = "2.5"
 base64 = "0.22"
 tempfile = "3"
 
+[patch.crates-io]
+rtc-crypto = { git = "https://github.com/linkease/rtc.git", rev = "0a5495f21ebb6a0495bf81d0df985eff7d8b59d0" }
+rtc-dtls = { git = "https://github.com/linkease/rtc.git", rev = "0a5495f21ebb6a0495bf81d0df985eff7d8b59d0" }
+rtc-shared = { git = "https://github.com/linkease/rtc.git", rev = "0a5495f21ebb6a0495bf81d0df985eff7d8b59d0" }
+
 [dev-dependencies]
 http = { workspace = true }
 serde_json = { workspace = true }
