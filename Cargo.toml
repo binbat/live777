@@ -132,6 +132,9 @@ uuid = { version = "1", features = ["v4", "fast-rng"] }
 url = "2.5"
 base64 = "0.22"
 tempfile = "3"
+# 64-bit atomics where riscv32 (max-atomic-width = 32) lacks them natively;
+# portable-atomic re-exports std's atomics on targets that have them.
+portable-atomic = "1"
 
 [dev-dependencies]
 http = { workspace = true }
@@ -142,6 +145,7 @@ portpicker = "0.1.1"
 opus-rs = "=0.1.42"
 
 api = { path = "libs/api" }
+storage = { path = "libs/storage" }
 auth = { path = "libs/auth" }
 reqwest = { workspace = true, features = ["socks", "json"] }
 async-trait = { workspace = true }
@@ -167,7 +171,6 @@ net4mqtt = { path = "libs/net4mqtt" }
 signal = { path = "libs/signal" }
 iceserver = { path = "libs/iceserver", features = ["clap"] }
 
-storage = { path = "libs/storage" }
 api = { path = "libs/api" }
 version = { path = "libs/version" }
 
@@ -183,8 +186,9 @@ axum = { workspace = true }
 axum-extra = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
-opendal = "0.55.0"
 playwright-whep = { path = "libs/playwright-whep", optional = true }
+# riscv32 has no native 64-bit atomics (see [workspace.dependencies] note).
+portable-atomic = { workspace = true }
 
 toml = "1.0"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -227,6 +231,8 @@ capture-libcamera = ["liveion/capture-libcamera", "native-source"]
 capture-v4l2 = ["liveion/capture-v4l2", "native-source"]
 # Synthetic NV12 capture (no camera) for hardware-encoder testing — issue #519
 capture-mock = ["liveion/capture-mock", "native-source"]
+# Allwinner V861 / sun252iw1 (Avaota F2, riscv32): libisp VIN capture backend
+capture-v861 = ["liveion/capture-v861", "native-source"]
 
 # Encoder backends
 encoder-v4l2-m2m = ["liveion/encoder-v4l2-m2m", "native-source"]

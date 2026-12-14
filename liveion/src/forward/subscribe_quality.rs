@@ -17,9 +17,13 @@
 //! that would need extra direct dependencies.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+// riscv32 has no native 64-bit atomics; portable-atomic covers them there
+// and re-exports std's AtomicU64 elsewhere.
+use portable_atomic::AtomicU64;
 
 use crate::metrics;
 use rtc::interceptor::{Interceptor, Packet, StreamInfo, TaggedPacket};

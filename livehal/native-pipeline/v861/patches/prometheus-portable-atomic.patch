@@ -1,0 +1,58 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -121,6 +121,12 @@
+ [dependencies.parking_lot]
+ version = "^0.12"
+ 
++# riscv32 has no native 64-bit atomics (max-atomic-width = 32); the
++# global-lock fallback covers them, and on other targets this re-exports
++# std's atomics.  Used by src/atomic64.rs.
++[dependencies.portable-atomic]
++version = "^1.13"
++
+ [dependencies.protobuf]
+ version = "^3.7.2"
+ optional = true
+--- a/src/atomic64.rs
++++ b/src/atomic64.rs
+@@ -4,7 +4,11 @@
+ use std::cmp::*;
+ use std::f64;
+ use std::ops::*;
+-use std::sync::atomic::{AtomicI64 as StdAtomicI64, AtomicU64 as StdAtomicU64, Ordering};
++// riscv32 has no native 64-bit atomics (max-atomic-width = 32);
++// portable-atomic covers them with a global-lock fallback and re-exports
++// std's atomics on targets that have them.
++use portable_atomic::{AtomicI64 as StdAtomicI64, AtomicU64 as StdAtomicU64};
++use std::sync::atomic::Ordering;
+ 
+ /// An interface for numbers. Used to generically model float metrics and integer metrics, i.e.
+ /// [`Counter`](crate::Counter) and [`IntCounter`](crate::Counter).
+--- a/src/histogram.rs
++++ b/src/histogram.rs
+@@ -5,11 +5,14 @@
+ use std::collections::HashMap;
+ use std::convert::From;
+ use std::sync::{
+-    atomic::{AtomicU64 as StdAtomicU64, Ordering},
++    atomic::Ordering,
+     Arc, Mutex,
+ };
+ use std::time::{Duration, Instant as StdInstant};
+ 
++// riscv32 has no native 64-bit atomics — see atomic64.rs.
++use portable_atomic::AtomicU64 as StdAtomicU64;
++
+ use crate::atomic64::{Atomic, AtomicF64, AtomicU64};
+ use crate::desc::{Desc, Describer};
+ use crate::errors::{Error, Result};
+--- a/src/timer.rs
++++ b/src/timer.rs
+@@ -1,4 +1,6 @@
+-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::sync::atomic::{AtomicBool, Ordering};
++// riscv32 has no native 64-bit atomics — see atomic64.rs.
++use portable_atomic::AtomicU64;
+ use std::thread;
+ use std::time::{Duration, Instant};
+ 

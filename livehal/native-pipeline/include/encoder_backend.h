@@ -7,9 +7,10 @@
 //! Usage:
 //!   1. init(cfg, &err)
 //!   2. setCallback(cb)
-//!   3. submit(frame, &err)   — one call per captured frame
-//!   4. requestKeyframe()     — force a keyframe (an IDR for H.264/H.265)
-//!   5. stop()
+//!   3. start(&err)           — optional post-init start (e.g. online channel)
+//!   4. submit(frame, &err)   — one call per captured frame (offline only)
+//!   5. requestKeyframe()     — force a keyframe (an IDR for H.264/H.265)
+//!   6. stop()
 
 #pragma once
 #include <cstddef>
@@ -48,6 +49,22 @@ struct EncoderConfig {
     // Only the v4l2-m2m backend honours this today.
     uint32_t bitrate_mode = 0;
     bool prefer_dmabuf = false;
+    // Allwinner V861 cedar only: encode straight from the CSI online channel
+    // (the CSIC BK DMA writes frames into a shared buffer the VE reads by
+    // physical address — zero CPU copies, no VencQueueInputBuf).  The
+    // backend drains the bitstream on its own thread; submit() is never
+    // driven.  Requires a v861 capture with ve_online = true on the same
+    // video node.
+    bool online_channel = false;
+    // Which CSI frame source this channel matches, per the CSIC hist
+    // registers: sensor_id is the VI node's ISP id (videoN -> N % 4), bk_id
+    // its write-back DMA unit (videoN -> N / 4).  Rust derives both from
+    // the capture device; explicit values override.
+    uint32_t online_sensor_id = 0;
+    uint32_t online_bk_id = 0;
+    // Shared online frame-buffer count (VencBaseConfig.nOnlineShareBufNum):
+    // 1 or 2, must equal the capture side's dma_buf_num.
+    uint32_t online_share_buf_num = 1;
 };
 
 // ---------------------------------------------------------------------------
@@ -77,8 +94,24 @@ class EncoderBackend {
 public:
     virtual ~EncoderBackend() = default;
 
-    /// One-time initialisation.  Must be called before submit().
+    /// One-time initialisation.  Must be called before start()/submit().
     virtual bool init(const EncoderConfig& cfg, std::string* err) = 0;
+
+    /// Optional post-init start hook (called by SourcePipeline::start() after
+    /// the callback worker thread is running and setCallback() has fired).
+    /// Backends that drive their own output thread (e.g. V861 online channel)
+    /// start encoding here rather than in init() so early IDR packets cannot
+    /// be dropped before the pipeline is ready.
+    virtual bool start(std::string* err) {
+        (void)err;
+        return true;
+    }
+
+    /// True when the encoder consumes frames directly from hardware (e.g.
+    /// V861 CSI->VE online channel) rather than via submit().  SourcePipeline
+    /// stops online encoders BEFORE capture so the VE is halted before
+    /// capture frees the shared physical DMA buffers.
+    virtual bool isOnlineChannel() const { return false; }
 
     /// Submit a raw frame for encoding.
     /// The frame struct and CPU plane pointers must be valid for the

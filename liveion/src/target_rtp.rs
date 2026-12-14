@@ -135,7 +135,7 @@ pub(crate) struct RtpTargetContext {
     /// stale-exit regression test asserts a teardown/restart cycle does not
     /// multiply into a restart storm.
     #[cfg(test)]
-    start_calls: Arc<std::sync::atomic::AtomicU64>,
+    start_calls: Arc<portable_atomic::AtomicU64>,
 }
 
 impl RtpTargetContext {
@@ -162,7 +162,7 @@ impl RtpTargetContext {
             sdp_file: target.sdp_file,
             cancel,
             #[cfg(test)]
-            start_calls: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            start_calls: Arc::new(portable_atomic::AtomicU64::new(0)),
         })
     }
 

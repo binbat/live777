@@ -1,6 +1,10 @@
 use std::io::Cursor;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
+
+// riscv32 has no native 64-bit atomics; portable-atomic covers them there
+// and re-exports std's AtomicU64 elsewhere.
+use portable_atomic::AtomicU64;
 
 use anyhow::{Result, anyhow};
 use libwish::Client;
@@ -210,6 +214,10 @@ pub async fn setup_whep_peer(
     let answer = match answer {
         Ok(answer) => answer,
         Err(error) => {
+            // Log before cancelling: the ct cancellation below makes the
+            // caller's select resolve as a user stop, so without this the
+            // underlying setup failure never surfaces.
+            tracing::error!("WHEP peer setup failed: {error:#}");
             ct.cancel();
             crate::utils::shutdown::graceful_shutdown("WHEP", client, peer).await;
             return Err(error);

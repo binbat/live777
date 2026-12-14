@@ -8,8 +8,12 @@
 //! serves internally below the forwarding loop.
 
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Instant;
+
+// riscv32 has no native 64-bit atomics; portable-atomic covers them there
+// and re-exports std's AtomicU64 elsewhere.
+use portable_atomic::AtomicU64;
 
 /// Time base for sampler timestamps (milliseconds since process start —
 /// only deltas between samples matter).

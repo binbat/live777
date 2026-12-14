@@ -11,8 +11,12 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
+
+// riscv32 has no native 64-bit atomics (max-atomic-width = 32);
+// portable-atomic covers them there and re-exports std's elsewhere.
+use portable_atomic::AtomicU64;
 
 use anyhow::{Result, anyhow};
 use libwish::Client;

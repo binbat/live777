@@ -480,6 +480,7 @@ presets.  All backend features imply `native-source`, which in turn enables
 | `capture-libcamera` | libcamera (Raspberry Pi CSI cameras) |
 | `capture-v4l2` | V4L2 video capture (USB cameras, generic Linux) |
 | `capture-mock` | Synthetic NV12 frames (selectable pattern, `smpte75` default; frame-counter overlays); opens no device — camera-free encoder bring-up/testing |
+| `capture-v861` | Allwinner V861 / sun252iw1 (riscv32) Tina SDK `libisp` VIN capture (supports `ve_online` VI→VE hardware channel) |
 | `capture-alsa` | ALSA audio capture (microphones, Linux only; implies `encoder-opus`) |
 
 ### Encoder backends
@@ -489,7 +490,7 @@ presets.  All backend features imply `native-source`, which in turn enables
 | `encoder-v4l2-m2m` | V4L2 Memory-to-Memory hardware encoder |
 | `encoder-rdk` | Horizon RDK X5 hardware encoder |
 | `encoder-rkmpp` | Rockchip MPP hardware encoder (aarch64 only) |
-| `encoder-cedar` | Allwinner cedar VE hardware encoder (aarch64 only, A733 / sun60iw2) |
+| `encoder-cedar` | Allwinner cedar VE hardware encoder (aarch64 A733/sun60iw2 v1 API; riscv32 V861/sun252iw1 v2 async/online API) |
 | `encoder-opus` | Opus audio encoder (pure-Rust `opus-rs`; pairs with the `sine` test-tone or an ALSA microphone) |
 
 ### Platform presets
@@ -622,7 +623,7 @@ cargo check --features native-rpi,webui
 | `RPI_SYSROOT` | Optional Raspberry Pi sysroot with `libcamera-dev`; overrides the sysroot baked into the RPi cross image. |
 | `RDK_SYSROOT` | Path to the Horizon RDK X5 SDK sysroot. **Required** when building `encoder-rdk` / `native-rdk` for aarch64. |
 | `RKMPP_SYSROOT` | Path to a sysroot containing the Rockchip MPP library and headers. Used when building `encoder-rkmpp` / `native-rkmpp` for aarch64. |
-| `SUNXI_SYSROOT` | Allwinner cedar/ISP SDK sysroot (`include/` + `lib/`, extracted from the device). Provides headers and libraries when building `encoder-cedar` / `native-cedar` for aarch64; can also be baked into the cross image. |
+| `SUNXI_SYSROOT` | Allwinner cedar/ISP SDK sysroot (`include/` + `lib/`). Provides headers and libraries for A733 (`aarch64`) or V861 (`riscv32`, staged with `native-pipeline/v861/build-*-sysroot.sh`). |
 | `LIVEHAL_CXX_STDLIB` | Override the C++ standard library to link (`stdc++`, `c++`, etc.). Useful for cross-compilation toolchains. |
 | `LIVEHAL_RDK_ALLOW_UNDEFINED` | Set to `1` to allow unresolved symbols in RDK shared libraries during cross-compilation with an incomplete sysroot. |
 
@@ -636,6 +637,7 @@ The CMake backend is inferred from the enabled capture/encoder features:
 | `encoder-rdk` on aarch64 | `rdk-x5` | `ENABLE_BACKEND_RDK_X5`, `ENABLE_CAPTURE_V4L2`, `ENABLE_ENCODER_RDK_X5` |
 | `encoder-rkmpp` on aarch64 | `rkmpp` | `ENABLE_CAPTURE_V4L2`, `ENABLE_ENCODER_RKMPP` |
 | `encoder-cedar` on aarch64 | `sunxi` | `ENABLE_BACKEND_SUNXI`, `ENABLE_CAPTURE_V4L2`, `ENABLE_ENCODER_CEDAR` |
+| `capture-v861` / `encoder-cedar` on riscv32 | `sunxi` | `ENABLE_CAPTURE_V861`, `ENABLE_ENCODER_CEDAR` |
 | `capture-v4l2` / `encoder-v4l2-m2m` | `generic-v4l2` | `ENABLE_CAPTURE_V4L2`, `ENABLE_ENCODER_V4L2_M2M` |
 | `capture-mock` (no platform encoder selected) | `generic-v4l2` | `ENABLE_CAPTURE_MOCK` |
 
@@ -754,6 +756,33 @@ gop = 120
 prefer_dmabuf = true      # DMA-BUF zero-copy (encoder side)
 
 [stream.rk-cam.sources.output]
+payload_type = 96
+clock_rate = 90000
+```
+
+### Allwinner V861 (VI→VE Online Channel)
+
+```toml
+[stream.f2-cam]
+[[stream.f2-cam.sources]]
+
+[stream.f2-cam.sources.capture]
+backend = "v861"
+device = "/dev/video0"
+width = 1280
+height = 720
+fps = 60
+pixel_format = "nv12"
+ve_online = true          # VI output feeds the VE online channel
+
+[stream.f2-cam.sources.encoder]
+backend = "cedar"
+codec = "h265"
+bitrate = 2_000_000
+profile = "main"
+online_channel = true     # sensor_id/bk_id derived from /dev/video0
+
+[stream.f2-cam.sources.output]
 payload_type = 96
 clock_rate = 90000
 ```

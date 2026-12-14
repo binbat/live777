@@ -32,6 +32,10 @@ pub struct Client {
     pub default_headers: HeaderMap,
     /// Overall per-request timeout; see [`DEFAULT_REQUEST_TIMEOUT`].
     pub timeout: Duration,
+    /// Deferred error from endpoint URL/token normalization, surfaced on the
+    /// first async call (`wish` / `remove_resource`) so `Client::new`/`build`
+    /// remain infallible while never leaking credentials or dropping auth.
+    endpoint_error: Option<String>,
 }
 
 impl Client {
@@ -68,11 +72,14 @@ impl Client {
     }
 
     pub fn new(url: String, defulat_headers: Option<HeaderMap>) -> Self {
+        let (url, default_headers, endpoint_error) =
+            normalize_endpoint(url, defulat_headers.unwrap_or_default());
         Client {
             url,
             session_url: None,
-            default_headers: defulat_headers.unwrap_or_default(),
+            default_headers,
             timeout: DEFAULT_REQUEST_TIMEOUT,
+            endpoint_error,
         }
     }
 
@@ -81,11 +88,14 @@ impl Client {
         session_url: Option<String>,
         defulat_headers: Option<HeaderMap>,
     ) -> Self {
+        let (url, default_headers, endpoint_error) =
+            normalize_endpoint(url, defulat_headers.unwrap_or_default());
         Client {
             url,
             session_url,
-            default_headers: defulat_headers.unwrap_or_default(),
+            default_headers,
             timeout: DEFAULT_REQUEST_TIMEOUT,
+            endpoint_error,
         }
     }
 
@@ -100,6 +110,9 @@ impl Client {
         &mut self,
         sdp: String,
     ) -> Result<(RTCSessionDescription, Vec<RTCIceServer>)> {
+        if let Some(err) = &self.endpoint_error {
+            anyhow::bail!("{err}");
+        }
         let mut header_map = self.default_headers.clone();
         header_map.insert(
             header::CONTENT_TYPE,
@@ -154,6 +167,9 @@ impl Client {
     }
 
     pub async fn remove_resource(&self) -> Result<()> {
+        if let Some(err) = &self.endpoint_error {
+            anyhow::bail!("{err}");
+        }
         let session_url = self
             .session_url
             .clone()
@@ -174,6 +190,52 @@ async fn get_response_error(response: Response) -> String {
         response.status(),
         response.text().await.unwrap(),
     )
+}
+
+/// Map a `whep(s)://` / `whip(s)://` endpoint URL onto the `http(s)://` URL
+/// reqwest can POST to; any other URL (already `http(s)://`, or an
+/// unsupported scheme that must fail at request time) passes through
+/// unchanged. A Bearer token carried as userinfo (`whep://token@host/…`)
+/// moves into the `Authorization` header unless the caller already supplied
+/// one. Malformed endpoint URLs are redacted immediately and their error is
+/// deferred until the first request, so credentials never leak through `self.url`
+/// or downstream request-error logs.
+fn normalize_endpoint(url: String, mut headers: HeaderMap) -> (String, HeaderMap, Option<String>) {
+    let parse = match url.split_once("://") {
+        Some((scheme, _))
+            if scheme.eq_ignore_ascii_case("whep") || scheme.eq_ignore_ascii_case("wheps") =>
+        {
+            parse_whep_url
+        }
+        Some((scheme, _))
+            if scheme.eq_ignore_ascii_case("whip") || scheme.eq_ignore_ascii_case("whips") =>
+        {
+            parse_whip_url
+        }
+        _ => return (url, headers, None),
+    };
+    match parse(&url) {
+        Ok((http_url, token)) => {
+            if let Some(token) = token
+                && !headers.contains_key(header::AUTHORIZATION)
+            {
+                match HeaderValue::from_str(&format!("Bearer {token}")) {
+                    Ok(value) => {
+                        headers.insert(header::AUTHORIZATION, value);
+                    }
+                    Err(_) => {
+                        return (
+                            http_url,
+                            headers,
+                            Some("invalid Bearer token in endpoint URL".to_string()),
+                        );
+                    }
+                }
+            }
+            (http_url, headers, None)
+        }
+        Err(err) => (redact_url(&url), headers, Some(err.to_string())),
+    }
 }
 
 async fn request<T: Into<Body>>(
@@ -202,7 +264,7 @@ mod tests {
     use http::response::Builder;
     use reqwest::Response;
 
-    use crate::Client;
+    use crate::{Client, normalize_endpoint};
 
     #[test]
     fn test_from_http_response() {
@@ -231,5 +293,99 @@ mod tests {
         );
         assert_eq!(ice_servers.get(2).unwrap().username, "live777_username");
         assert_eq!(ice_servers.get(2).unwrap().credential, "live777_password");
+    }
+
+    #[test]
+    fn normalize_maps_endpoint_schemes() {
+        let (url, _, err) = normalize_endpoint(
+            "whep://example.com:7777/whep/cam1".to_string(),
+            Default::default(),
+        );
+        assert!(err.is_none());
+        assert_eq!(url, "http://example.com:7777/whep/cam1");
+        let (url, _, err) = normalize_endpoint(
+            "whips://example.com/whip/cam1".to_string(),
+            Default::default(),
+        );
+        assert!(err.is_none());
+        assert_eq!(url, "https://example.com/whip/cam1");
+    }
+
+    #[test]
+    fn normalize_passes_through_http_and_unknown_schemes() {
+        let (url, _, err) = normalize_endpoint(
+            "http://example.com:7777/whep/cam1".to_string(),
+            Default::default(),
+        );
+        assert!(err.is_none());
+        assert_eq!(url, "http://example.com:7777/whep/cam1");
+        let (url, _, err) = normalize_endpoint(
+            "https://example.com/whip/cam1".to_string(),
+            Default::default(),
+        );
+        assert!(err.is_none());
+        assert_eq!(url, "https://example.com/whip/cam1");
+    }
+
+    #[test]
+    fn normalize_moves_userinfo_token_into_authorization_header() {
+        let (url, headers, err) = normalize_endpoint(
+            "whep://secret@example.com/whep/cam1".to_string(),
+            Default::default(),
+        );
+        assert!(err.is_none());
+        assert_eq!(url, "http://example.com/whep/cam1");
+        assert_eq!(headers.get(header::AUTHORIZATION).unwrap(), "Bearer secret");
+    }
+
+    #[test]
+    fn normalize_keeps_caller_supplied_authorization() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Bearer caller".parse().unwrap());
+        let (url, headers, err) =
+            normalize_endpoint("whep://secret@example.com/whep/cam1".to_string(), headers);
+        assert!(err.is_none());
+        assert_eq!(url, "http://example.com/whep/cam1");
+        assert_eq!(headers.get(header::AUTHORIZATION).unwrap(), "Bearer caller");
+    }
+
+    fn poll_immediate<F: std::future::Future>(fut: F) -> F::Output {
+        use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+        const VTABLE: RawWakerVTable =
+            RawWakerVTable::new(|p| RawWaker::new(p, &VTABLE), |_| {}, |_| {}, |_| {});
+        let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
+        let mut cx = Context::from_waker(&waker);
+        let fut = std::pin::pin!(fut);
+        match fut.poll(&mut cx) {
+            Poll::Ready(out) => out,
+            Poll::Pending => panic!("expected immediate Poll::Ready"),
+        }
+    }
+
+    #[test]
+    fn normalize_rejects_password_and_redacts_url() {
+        let mut client = Client::new("whep://user:s3cret@example.com/whep/cam1".to_string(), None);
+        assert!(!client.url.contains("s3cret"));
+        assert!(!client.url.contains("user"));
+        let err = poll_immediate(client.wish(String::new())).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("password"), "unexpected error: {msg}");
+        assert!(!msg.contains("s3cret"), "error leaked password: {msg}");
+    }
+
+    #[test]
+    fn normalize_rejects_invalid_header_token() {
+        let mut client = Client::new(
+            "whep://s3cret%0Avalue@example.com/whep/cam1".to_string(),
+            None,
+        );
+        assert!(!client.default_headers.contains_key(header::AUTHORIZATION));
+        let err = poll_immediate(client.wish(String::new())).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("invalid Bearer token"),
+            "unexpected error: {msg}"
+        );
+        assert!(!msg.contains("s3cret"), "error leaked token: {msg}");
     }
 }

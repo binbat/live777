@@ -21,7 +21,7 @@
 // Capture configuration
 // ---------------------------------------------------------------------------
 struct CaptureConfig {
-    std::string backend;   // "libcamera", "v4l2" or "mock"
+    std::string backend;   // "libcamera", "v4l2", "v861" or "mock"
     std::string device;    // "/dev/video0" or camera_id string; unused by "mock"
     uint32_t width;
     uint32_t height;
@@ -34,6 +34,15 @@ struct CaptureConfig {
     // transpose.  Ignored by the V4L2 backends (validation rejects them).
     bool hflip = false;
     bool vflip = false;
+    // Allwinner V861 only: bind the VI output to the cedar VE online channel
+    // (VIDIOC_SET_VE_ONLINE) so the CSIC BK DMA feeds the encoder in
+    // hardware — no CPU frames are delivered to the pipeline (start() emits
+    // no frames).  Requires the cedar encoder's online_channel counterpart.
+    bool ve_online = false;
+    // Online shared frame-buffer count handed to VIDIOC_SET_VE_ONLINE's
+    // dma_buf_num: 1 = BK_ONE_BUFFER (lowest latency, default), 2 =
+    // BK_TWO_BUFFER.  Must match the encoder's online_share_buf_num.
+    uint32_t ve_online_share_buf_num = 1;
     // Background pattern for the "mock" backend: "smpte75" (default),
     // "snow", "black", "white", "checkers", "gradient" or "zone-plate";
     // empty = default.
@@ -101,6 +110,7 @@ std::shared_ptr<CaptureBackend> create_libcamera_capture_backend(const CaptureCo
 std::shared_ptr<CaptureBackend> create_v4l2_capture_backend(const CaptureConfig& cfg);
 std::shared_ptr<CaptureBackend> create_rdk_v4l2_capture_backend(const CaptureConfig& cfg);
 std::shared_ptr<CaptureBackend> create_mock_capture_backend(const CaptureConfig& cfg);
+std::shared_ptr<CaptureBackend> create_v861_capture_backend(const CaptureConfig& cfg);
 
 /// Dispatcher: selects the right backend based on cfg.backend.
 /// Defined exactly once in src/pipeline/backend_factory.cpp.

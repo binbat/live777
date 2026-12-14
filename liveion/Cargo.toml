@@ -63,6 +63,9 @@ scuffle-h265 = { version = "0.2.2", optional = true }
 glob = "0.3"
 url = { workspace = true, optional = true }
 fs2 = "0.4"
+# 64-bit atomics in the stats/RTCP counters; riscv32 has no native 64-bit
+# atomics, portable-atomic's fallback covers them (re-exports std elsewhere).
+portable-atomic = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 openh264 = { version = "0.9", optional = true }
@@ -139,6 +142,8 @@ capture-libcamera = ["native-source", "livehal/capture-libcamera"]
 capture-v4l2 = ["native-source", "livehal/capture-v4l2"]
 # Synthetic NV12 capture (no camera) for hardware-encoder testing — issue #519
 capture-mock = ["native-source", "livehal/capture-mock"]
+# Allwinner V861 / sun252iw1 (Avaota F2, riscv32): libisp VIN capture backend
+capture-v861 = ["native-source", "livehal/capture-v861"]
 
 # Encoder backends
 encoder-v4l2-m2m = ["native-source", "livehal/encoder-v4l2-m2m"]

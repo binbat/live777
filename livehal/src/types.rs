@@ -34,6 +34,22 @@ pub struct NativeSourceParams {
     /// Flip the captured image top-bottom (libcamera only).
     pub capture_vflip: u8,
     pub encoder_prefer_dmabuf: u8,
+    /// V861 capture only: bind the VI output to the cedar VE online channel
+    /// (VIDIOC_SET_VE_ONLINE) instead of delivering CPU frames.  Pairs with
+    /// `encoder_online_channel`.
+    pub capture_ve_online: u8,
+    /// Online shared frame-buffer count handed to the VI: 1 = BK_ONE_BUFFER,
+    /// 2 = BK_TWO_BUFFER.  Must match `encoder_online_share_buf_num`.
+    pub capture_ve_online_share_buf_num: u32,
+    /// cedar V861 encoder only: encode from the CSI online channel (VI feeds
+    /// the VE in hardware, zero CPU copies).
+    pub encoder_online_channel: u8,
+    /// CSI online frame-source sensor id (VI node's ISP id).
+    pub encoder_online_sensor_id: u32,
+    /// CSI online write-back DMA unit id.
+    pub encoder_online_bk_id: u32,
+    /// Online shared frame-buffer count the encoder expects (1 or 2).
+    pub encoder_online_share_buf_num: u32,
     /// Codec name for SDP (e.g. "H264", "H265"). Used by liveion's
     /// `get_video_codec()` when constructing RTCRtpCodecParameters.
     pub codec_name: String,

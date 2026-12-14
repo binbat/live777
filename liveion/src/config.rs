@@ -587,8 +587,57 @@ mod tests {
         )
         .unwrap();
         let source = entry.sources.first().unwrap();
-        assert!(source.validate().is_ok()); // config-level: no device needed
+        assert!(source.validate().is_err());
         assert!(source.to_spec("encoder-test").unwrap().validate().is_err());
+    }
+
+    #[test]
+    #[cfg(feature = "native-source")]
+    fn test_stream_entry_v861_online_validation() {
+        let valid: StreamEntry = toml::from_str(
+            r#"
+            [[sources]]
+            [sources.capture]
+            backend = "v861"
+            device = "/dev/video0"
+            width = 1280
+            height = 720
+            fps = 60
+            pixel_format = "nv12"
+            ve_online = true
+            [sources.encoder]
+            backend = "cedar"
+            codec = "h265"
+            bitrate = 2000000
+            profile = "main"
+            online_channel = true
+            "#,
+        )
+        .unwrap();
+        assert!(valid.sources[0].validate().is_ok());
+
+        // Mismatched online_channel without ve_online must fail SourceConfig::validate()
+        let invalid: StreamEntry = toml::from_str(
+            r#"
+            [[sources]]
+            [sources.capture]
+            backend = "v861"
+            device = "/dev/video0"
+            width = 1280
+            height = 720
+            fps = 60
+            pixel_format = "nv12"
+            ve_online = false
+            [sources.encoder]
+            backend = "cedar"
+            codec = "h265"
+            bitrate = 2000000
+            profile = "main"
+            online_channel = true
+            "#,
+        )
+        .unwrap();
+        assert!(invalid.sources[0].validate().is_err());
     }
 
     fn url_source(url: &str, multicast_interface: Option<&str>) -> SourceConfig {
@@ -1320,78 +1369,24 @@ impl SourceConfig {
             let audio_present = self.audio_capture.is_some() || self.audio_encoder.is_some();
             if video_present || audio_present {
                 if video_present {
-                    let capture = self
-                        .capture
-                        .as_ref()
-                        .ok_or_else(|| anyhow::anyhow!("capture is required for native sources"))?;
-                    let backend = capture.backend.to_lowercase();
-                    if backend != "libcamera" && backend != "v4l2" && backend != "mock" {
-                        anyhow::bail!(
-                            "capture.backend must be 'libcamera', 'v4l2', or 'mock', got '{}'",
-                            backend
-                        );
+                    if self.capture.is_none() {
+                        anyhow::bail!("capture is required for native sources");
                     }
-                    // The mock backend synthesizes frames and opens no
-                    // device, so it needs no device path (issue #519).
-                    if backend != "mock"
-                        && capture.device.as_deref().unwrap_or("").trim().is_empty()
-                    {
-                        anyhow::bail!("capture.device cannot be empty");
-                    }
-                    if capture.width == 0 || capture.height == 0 {
-                        anyhow::bail!("capture width/height must be non-zero");
-                    }
-                    let encoder = self
-                        .encoder
-                        .as_ref()
-                        .ok_or_else(|| anyhow::anyhow!("encoder is required for native sources"))?;
-                    if encoder.bitrate == 0 {
-                        anyhow::bail!("encoder.bitrate must be non-zero");
+                    if self.encoder.is_none() {
+                        anyhow::bail!("encoder is required for native sources");
                     }
                 }
                 if audio_present {
-                    let audio_capture = self.audio_capture.as_ref().ok_or_else(|| {
-                        anyhow::anyhow!("audio_capture is required for native audio sources")
-                    })?;
-                    let audio_encoder = self.audio_encoder.as_ref().ok_or_else(|| {
-                        anyhow::anyhow!("audio_encoder is required for native audio sources")
-                    })?;
-                    #[cfg(not(feature = "encoder-opus"))]
-                    {
-                        let _ = (audio_capture, audio_encoder);
-                        anyhow::bail!(
-                            "audio sources (audio_capture/audio_encoder) require the 'encoder-opus' feature"
-                        );
+                    if self.audio_capture.is_none() {
+                        anyhow::bail!("audio_capture is required for native audio sources");
                     }
-                    #[cfg(feature = "encoder-opus")]
-                    {
-                        let backend = audio_capture.backend.to_lowercase();
-                        if backend != "alsa" && backend != "sine" {
-                            anyhow::bail!(
-                                "audio_capture.backend must be 'alsa' or 'sine', got '{}'",
-                                backend
-                            );
-                        }
-                        if audio_capture.sample_rate != 48_000 {
-                            anyhow::bail!(
-                                "audio_capture.sample_rate must be 48000 (v1 has no resampling), got {}",
-                                audio_capture.sample_rate
-                            );
-                        }
-                        if audio_capture.channels != 1 && audio_capture.channels != 2 {
-                            anyhow::bail!(
-                                "audio_capture.channels must be 1 or 2, got {}",
-                                audio_capture.channels
-                            );
-                        }
-                        if !audio_encoder.codec.eq_ignore_ascii_case("opus") {
-                            anyhow::bail!(
-                                "audio_encoder.codec must be 'opus', got '{}'",
-                                audio_encoder.codec
-                            );
-                        }
+                    if self.audio_encoder.is_none() {
+                        anyhow::bail!("audio_encoder is required for native audio sources");
                     }
                 }
+                self.to_spec("config")
+                    .expect("complete leg checked above")
+                    .validate()?;
                 if self.multicast_interface.is_some() {
                     tracing::warn!(
                         "multicast_interface is only used by SDP file sources; it is ignored for this source"
