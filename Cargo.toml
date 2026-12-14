@@ -134,9 +134,9 @@ base64 = "0.22"
 tempfile = "3"
 
 [patch.crates-io]
-rtc-crypto = { git = "https://github.com/linkease/rtc.git", rev = "b837490b9eee1bf0bec9f78390dec3b9d65b19ea" }
-rtc-dtls = { git = "https://github.com/linkease/rtc.git", rev = "b837490b9eee1bf0bec9f78390dec3b9d65b19ea" }
-rtc-shared = { git = "https://github.com/linkease/rtc.git", rev = "b837490b9eee1bf0bec9f78390dec3b9d65b19ea" }
+rtc-crypto = { git = "https://github.com/linkease/rtc.git", rev = "626796ad300408415726861aa8442906d8876c4d" }
+rtc-dtls = { git = "https://github.com/linkease/rtc.git", rev = "626796ad300408415726861aa8442906d8876c4d" }
+rtc-shared = { git = "https://github.com/linkease/rtc.git", rev = "626796ad300408415726861aa8442906d8876c4d" }
 
 [dev-dependencies]
 http = { workspace = true }

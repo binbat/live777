@@ -4398,7 +4398,7 @@ dependencies = [
 [[package]]
 name = "rtc-crypto"
 version = "0.21.1"
-source = "git+https://github.com/linkease/rtc.git?rev=b837490b9eee1bf0bec9f78390dec3b9d65b19ea#b837490b9eee1bf0bec9f78390dec3b9d65b19ea"
+source = "git+https://github.com/linkease/rtc.git?rev=626796ad300408415726861aa8442906d8876c4d#626796ad300408415726861aa8442906d8876c4d"
 dependencies = [
  "aes",
  "ccm",
@@ -4429,7 +4429,7 @@ dependencies = [
 [[package]]
 name = "rtc-dtls"
 version = "0.21.1"
-source = "git+https://github.com/linkease/rtc.git?rev=b837490b9eee1bf0bec9f78390dec3b9d65b19ea#b837490b9eee1bf0bec9f78390dec3b9d65b19ea"
+source = "git+https://github.com/linkease/rtc.git?rev=626796ad300408415726861aa8442906d8876c4d#626796ad300408415726861aa8442906d8876c4d"
 dependencies = [
  "bytecheck 0.8.2",
  "byteorder",
@@ -4558,7 +4558,7 @@ dependencies = [
 [[package]]
 name = "rtc-shared"
 version = "0.21.1"
-source = "git+https://github.com/linkease/rtc.git?rev=b837490b9eee1bf0bec9f78390dec3b9d65b19ea#b837490b9eee1bf0bec9f78390dec3b9d65b19ea"
+source = "git+https://github.com/linkease/rtc.git?rev=626796ad300408415726861aa8442906d8876c4d#626796ad300408415726861aa8442906d8876c4d"
 dependencies = [
  "bitflags 1.3.2",
  "bytes",
