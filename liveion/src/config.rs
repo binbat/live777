@@ -124,7 +124,7 @@ pub struct WebRtc {
     /// Muxed sessions gather host candidates only, so `[[ice_servers]]` do not
     /// apply to them; the default ICE Lite mode is the intended pairing.
     #[serde(default)]
-    pub ice_udp_mux: Option<String>,
+    pub ice_udp_mux: Option<SocketAddr>,
     /// Single TCP listen address shared by ALL server-side WebRTC sessions
     /// (single-port ICE-TCP mode), e.g. "0.0.0.0:8189".
     ///
@@ -132,10 +132,13 @@ pub struct WebRtc {
     /// session accepts ICE-TCP connections on it, dispatching accepted
     /// streams by the session's ICE ufrag. Can be combined with
     /// `ice_udp_mux` on the same port number to expose both transports on
-    /// one port. Muxed sessions gather host candidates only, so
-    /// `[[ice_servers]]` do not apply to them.
+    /// one port. TCP mux candidates are passive host candidates; when
+    /// combined with `ice_udp_mux` or the default `ice_lite = true`,
+    /// `[[ice_servers]]` do not apply (with `ice_tcp_mux` alone and
+    /// `ice_lite = false`, UDP still binds `ice_udp_addrs` and can gather
+    /// from `[[ice_servers]]`).
     #[serde(default)]
-    pub ice_tcp_mux: Option<String>,
+    pub ice_tcp_mux: Option<SocketAddr>,
     /// Run server-side WebRTC sessions as an ICE Lite agent (RFC 8445
     /// section 2.7), as required of WHIP/WHEP endpoints by RFC 9725 and
     /// draft-ietf-wish-whep: answer with `a=ice-lite`, only respond to
@@ -388,6 +391,45 @@ mod tests {
         assert!(cfg.ice_servers.is_empty());
         let cfg: Config = toml::from_str("ice_servers = []").unwrap();
         assert!(cfg.ice_servers.is_empty());
+    }
+
+    #[test]
+    fn webrtc_mux_addrs_parse_valid_socket_addrs() {
+        let cfg: Config = toml::from_str(
+            r#"
+[webrtc]
+ice_udp_mux = "0.0.0.0:8189"
+ice_tcp_mux = "0.0.0.0:8189"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.webrtc.ice_udp_mux,
+            Some("0.0.0.0:8189".parse().unwrap())
+        );
+        assert_eq!(
+            cfg.webrtc.ice_tcp_mux,
+            Some("0.0.0.0:8189".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn webrtc_mux_addrs_reject_invalid_socket_addrs() {
+        for raw in [
+            r#"[webrtc]
+ice_udp_mux = ":8189""#,
+            r#"[webrtc]
+ice_udp_mux = "8189""#,
+            r#"[webrtc]
+ice_udp_mux = "not-an-addr""#,
+            r#"[webrtc]
+ice_tcp_mux = "bad""#,
+        ] {
+            assert!(
+                toml::from_str::<Config>(raw).is_err(),
+                "expected invalid mux address to fail parsing:\n{raw}"
+            );
+        }
     }
 
     #[test]

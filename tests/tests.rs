@@ -28,7 +28,7 @@ use rtc::ice::network_type::NetworkType;
 #[cfg(feature = "metrics")]
 use webrtc::peer_connection::{
     MediaEngine, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder,
-    SettingEngineBuilder,
+    RTCIceGatheringState, SettingEngineBuilder,
 };
 #[cfg(feature = "metrics")]
 use webrtc::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit};
@@ -79,6 +79,16 @@ fn liveion_test_environment_pins_webrtc_ice_to_loopback() {
     );
 }
 
+#[cfg(feature = "metrics")]
+struct TempFileGuard(std::path::PathBuf);
+
+#[cfg(feature = "metrics")]
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Shared publisher for the mux tests: an SDP-file input fed hand-crafted H264
 /// RTP packets (no encoder needed; the assertions are on session state and byte
 /// counters, which do not depend on the payloads being decodable).
@@ -86,7 +96,7 @@ fn liveion_test_environment_pins_webrtc_ice_to_loopback() {
 fn spawn_sdp_h264_publisher(
     ct: CancellationToken,
     addr: SocketAddr,
-) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+) -> (tokio::task::JoinHandle<anyhow::Result<()>>, TempFileGuard) {
     let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
     let rtp_port = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
         .unwrap()
@@ -109,6 +119,7 @@ fn spawn_sdp_h264_publisher(
         ),
     )
     .unwrap();
+    let guard = TempFileGuard(sdp_path.clone());
 
     let handle_whip = tokio::spawn(livetwo::whip::into(
         ct.clone(),
@@ -165,61 +176,173 @@ fn spawn_sdp_h264_publisher(
         }
     });
 
-    handle_whip
+    (handle_whip, guard)
 }
 
-/// Single-port mux mode (`[webrtc] ice_udp_mux`): one fixed UDP port carries the
-/// publisher AND two subscribers — three server-side sessions on one socket. With
-/// per-connection binds a fixed port fails the second session with EADDRINUSE.
-///
-/// No encoder needed: the publisher is an SDP-file input fed hand-crafted H264
-/// RTP packets; the assertions are on session state and byte counters, which do
-/// not depend on the payloads being decodable.
 #[cfg(feature = "metrics")]
-#[tokio::test]
-async fn test_liveion_ice_udp_mux_single_port() {
-    init_liveion_test_environment();
-    METRICS_REGISTER.call_once(liveion::metrics_register);
+struct GatherCompleteHandler(Arc<Notify>);
 
-    // Reserve fixed ports, then hand them over: the test's point is that one
-    // *pinned* UDP port serves every session, so port 0 (ephemeral) is off.
-    let reserve = || {
-        std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
+#[cfg(feature = "metrics")]
+#[async_trait::async_trait]
+impl PeerConnectionEventHandler for GatherCompleteHandler {
+    async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
+        if state == RTCIceGatheringState::Complete {
+            self.0.notify_one();
+        }
+    }
+}
+
+#[cfg(feature = "metrics")]
+async fn whep_handshake_with_network(
+    addr: SocketAddr,
+    network_type: NetworkType,
+) -> (Arc<dyn PeerConnection>, String) {
+    let mut media_engine = MediaEngine::default();
+    media_engine.register_default_codecs().unwrap();
+    let gather_complete = Arc::new(Notify::new());
+    let builder = PeerConnectionBuilder::<SocketAddr>::new()
+        .with_media_engine(media_engine)
+        .with_handler(Arc::new(GatherCompleteHandler(gather_complete.clone())))
+        .with_setting_engine(
+            SettingEngineBuilder::new()
+                .with_network_types(vec![network_type])
+                .build(),
+        )
+        .with_configuration(RTCConfigurationBuilder::new().build());
+    let builder = match network_type {
+        NetworkType::Tcp4 | NetworkType::Tcp6 => {
+            builder.with_tcp_addrs(vec!["127.0.0.1:0".parse().unwrap()])
+        }
+        _ => builder.with_udp_addrs(vec!["127.0.0.1:0".parse().unwrap()]),
     };
-    let mux_port = reserve();
+    let peer: Arc<dyn PeerConnection> = Arc::new(builder.build().await.unwrap());
+    peer.add_transceiver_from_kind(
+        RtpCodecKind::Video,
+        Some(RTCRtpTransceiverInit {
+            direction: RTCRtpTransceiverDirection::Recvonly,
+            streams: vec![],
+            send_encodings: vec![],
+        }),
+    )
+    .await
+    .unwrap();
+    let offer = peer.create_offer(None).await.unwrap();
+    peer.set_local_description(offer).await.unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        gather_complete.notified(),
+    )
+    .await
+    .expect("client ICE gathering timed out");
+    let offer_sdp = peer.local_description().await.unwrap().sdp;
 
-    let mut cfg = liveion::config::Config::default();
-    cfg.webrtc.ice_udp_mux = Some(format!("127.0.0.1:{mux_port}"));
-    let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let res = reqwest::Client::new()
+        .post(format!("http://{addr}{}", api::path::whep("-")))
+        .header(http::header::CONTENT_TYPE, "application/sdp")
+        .body(offer_sdp)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(http::StatusCode::CREATED, res.status());
+    let answer = res.text().await.unwrap();
+    (peer, answer)
+}
 
-    let listener = TcpListener::bind(SocketAddr::new(ip, 0)).await.unwrap();
-    let addr = listener.local_addr().unwrap();
+#[cfg(feature = "metrics")]
+fn assert_answer_candidates(
+    answer: &str,
+    expected_udp_port: Option<u16>,
+    expected_tcp_port: Option<u16>,
+) {
+    let candidates: Vec<Vec<&str>> = answer
+        .lines()
+        .filter_map(|line| line.strip_prefix("a=candidate:"))
+        .map(|cand| cand.split_whitespace().collect())
+        .collect();
 
-    tokio::spawn(liveion::serve(cfg, listener, shutdown_signal()));
-
-    let ct = CancellationToken::new();
-    let handle_whip = spawn_sdp_h264_publisher(ct.clone(), addr);
-
-    let mut handle_wheps = Vec::new();
-    for _ in 0..2 {
-        handle_wheps.push(tokio::spawn(livetwo::whep::from(
-            ct.clone(),
-            format!("rtp://{ip}"),
-            format!("http://{addr}{}", api::path::whep("-")),
-            None,
-            None,
-            None,
-            None,
-            "control".to_string(),
-            Vec::new(),
-        )));
+    if let Some(udp_port) = expected_udp_port {
+        let udp_candidates: Vec<_> = candidates
+            .iter()
+            .filter(|parts| parts.get(2).is_some_and(|p| p.eq_ignore_ascii_case("udp")))
+            .collect();
+        assert!(
+            !udp_candidates.is_empty(),
+            "answer must advertise at least one UDP host candidate:\n{answer}"
+        );
+        let expected_port_str = udp_port.to_string();
+        assert!(
+            udp_candidates.iter().all(|parts| {
+                parts.get(5) == Some(&expected_port_str.as_str()) && parts.get(7) == Some(&"host")
+            }),
+            "every UDP candidate in answer must use the shared mux port {udp_port}:\n{answer}"
+        );
+        assert!(
+            answer.contains(&format!(" 127.0.0.1 {udp_port} typ host")),
+            "answer must advertise 127.0.0.1:{udp_port} as a UDP host candidate:\n{answer}"
+        );
     }
 
-    // All three server-side sessions connect and move bytes, over the one port.
+    if let Some(tcp_port) = expected_tcp_port {
+        let passive_tcp_candidates: Vec<_> = candidates
+            .iter()
+            .filter(|parts| {
+                parts.get(2).is_some_and(|p| p.eq_ignore_ascii_case("tcp"))
+                    && parts.windows(2).any(|w| w == ["tcptype", "passive"])
+            })
+            .collect();
+        let expected_port_str = tcp_port.to_string();
+        assert!(
+            !passive_tcp_candidates.is_empty()
+                && passive_tcp_candidates
+                    .iter()
+                    .all(|parts| parts.get(5) == Some(&expected_port_str.as_str())),
+            "every passive TCP candidate in answer must use the shared mux port {tcp_port}:\n{answer}"
+        );
+        assert!(
+            answer.contains(&format!(" 127.0.0.1 {tcp_port} typ host tcptype passive")),
+            "answer must advertise the shared TCP listener as a passive host candidate:\n{answer}"
+        );
+    }
+}
+
+/// Raw WHEP client that speaks UDP only, verifying the server's SDP answer
+/// points every UDP host candidate at `udp_port` (and optionally advertises
+/// `tcp_port` as a passive TCP candidate).
+#[cfg(feature = "metrics")]
+async fn whep_subscribe_over_udp(
+    addr: SocketAddr,
+    udp_port: u16,
+    tcp_port: Option<u16>,
+) -> Arc<dyn PeerConnection> {
+    let (peer, answer) = whep_handshake_with_network(addr, NetworkType::Udp4).await;
+    assert_answer_candidates(&answer, Some(udp_port), tcp_port);
+    peer.set_remote_description(RTCSessionDescription::answer(answer).unwrap())
+        .await
+        .unwrap();
+    peer
+}
+
+/// Raw WHEP client that only speaks ICE-TCP (no UDP on the client side):
+/// offer/answer over HTTP, then the server dials nothing — the client dials
+/// the shared listener's passive candidate. Asserts the answer advertises
+/// exactly that shared port. The caller keeps the returned peer alive.
+#[cfg(feature = "metrics")]
+async fn whep_subscribe_over_ice_tcp(addr: SocketAddr, tcp_port: u16) -> Arc<dyn PeerConnection> {
+    let (peer, answer) = whep_handshake_with_network(addr, NetworkType::Tcp4).await;
+    assert_answer_candidates(&answer, None, Some(tcp_port));
+    peer.set_remote_description(RTCSessionDescription::answer(answer).unwrap())
+        .await
+        .unwrap();
+    peer
+}
+
+#[cfg(feature = "metrics")]
+async fn wait_for_mux_sessions_connected(
+    addr: SocketAddr,
+    expected_subscribers: usize,
+    handle_whip: &tokio::task::JoinHandle<anyhow::Result<()>>,
+    label: &str,
+) {
     let mut ok = false;
     for _ in 0..CONNECTION_WAIT_ATTEMPTS {
         let body = reqwest::get(format!("http://{addr}{}", api::path::streams("")))
@@ -235,7 +358,7 @@ async fn test_liveion_ice_udp_mux_single_port() {
                 .sessions
                 .first()
                 .is_some_and(|s| s.state == api::response::RTCPeerConnectionState::Connected);
-            let subscribers_connected = stream.subscribe.sessions.len() == 2
+            let subscribers_connected = stream.subscribe.sessions.len() == expected_subscribers
                 && stream
                     .subscribe
                     .sessions
@@ -248,84 +371,62 @@ async fn test_liveion_ice_udp_mux_single_port() {
             }
         }
 
-        if handle_whip.is_finished() || handle_wheps.iter().any(|h| h.is_finished()) {
-            panic!("WHIP/WHEP task exited before the muxed sessions connected");
+        if handle_whip.is_finished() {
+            panic!("WHIP task exited before {label} sessions connected");
         }
 
         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
     }
 
-    ct.cancel();
     assert!(
         ok,
-        "muxed sessions did not all connect within {}ms",
+        "{label} sessions did not all connect within {}ms",
         CONNECTION_WAIT_ATTEMPTS * 100
     );
 }
 
+/// Single-port mux mode (`[webrtc] ice_udp_mux`): one fixed UDP port carries the
+/// publisher AND two subscribers — three server-side sessions on one socket. With
+/// per-connection binds a fixed port fails the second session with EADDRINUSE.
+///
+/// No encoder needed: the publisher is an SDP-file input fed hand-crafted H264
+/// RTP packets; the assertions are on SDP host candidates, session state, and
+/// byte counters, which do not depend on the payloads being decodable.
 #[cfg(feature = "metrics")]
-struct TcpMuxNoopHandler;
+#[tokio::test]
+async fn test_liveion_ice_udp_mux_single_port() {
+    init_liveion_test_environment();
+    METRICS_REGISTER.call_once(liveion::metrics_register);
 
-#[cfg(feature = "metrics")]
-#[async_trait::async_trait]
-impl PeerConnectionEventHandler for TcpMuxNoopHandler {}
+    // Reserve a fixed UDP port, then hand it over: the test's point is that
+    // one *pinned* UDP port serves every session, so port 0 (ephemeral) is off.
+    let mux_port = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
 
-/// Raw WHEP client that only speaks ICE-TCP (no UDP on the client side):
-/// offer/answer over HTTP, then the server dials nothing — the client dials
-/// the shared listener's passive candidate. Asserts the answer advertises
-/// exactly that shared port. The caller keeps the returned peer alive.
-#[cfg(feature = "metrics")]
-async fn whep_subscribe_over_ice_tcp(addr: SocketAddr, tcp_port: u16) -> Arc<dyn PeerConnection> {
-    let mut media_engine = MediaEngine::default();
-    media_engine.register_default_codecs().unwrap();
-    let peer: Arc<dyn PeerConnection> = Arc::new(
-        PeerConnectionBuilder::<SocketAddr>::new()
-            .with_media_engine(media_engine)
-            .with_handler(Arc::new(TcpMuxNoopHandler))
-            .with_setting_engine(
-                SettingEngineBuilder::new()
-                    .with_network_types(vec![NetworkType::Tcp4])
-                    .build(),
-            )
-            .with_tcp_addrs(vec!["127.0.0.1:0".parse().unwrap()])
-            .with_configuration(RTCConfigurationBuilder::new().build())
-            .build()
-            .await
-            .unwrap(),
-    );
-    peer.add_transceiver_from_kind(
-        RtpCodecKind::Video,
-        Some(RTCRtpTransceiverInit {
-            direction: RTCRtpTransceiverDirection::Recvonly,
-            streams: vec![],
-            send_encodings: vec![],
-        }),
-    )
-    .await
-    .unwrap();
-    let offer = peer.create_offer(None).await.unwrap();
-    peer.set_local_description(offer).await.unwrap();
-    // Gather fully so the offer carries candidates (no trickle needed).
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    let offer_sdp = peer.local_description().await.unwrap().sdp;
+    let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let mut cfg = liveion::config::Config::default();
+    cfg.webrtc.ice_udp_mux = Some(SocketAddr::new(ip, mux_port));
 
-    let res = reqwest::Client::new()
-        .post(format!("http://{addr}{}", api::path::whep("-")))
-        .header(http::header::CONTENT_TYPE, "application/sdp")
-        .body(offer_sdp)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(http::StatusCode::CREATED, res.status());
-    let answer = res.text().await.unwrap();
-    assert!(
-        answer.contains(&format!(" 127.0.0.1 {tcp_port} typ host tcptype passive")),
-        "answer must advertise the shared TCP listener as a passive host candidate:\n{answer}"
-    );
-    peer.set_remote_description(RTCSessionDescription::answer(answer).unwrap())
-        .await
-        .unwrap();
-    peer
+    let listener = TcpListener::bind(SocketAddr::new(ip, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(liveion::serve(cfg, listener, shutdown_signal()));
+
+    let ct = CancellationToken::new();
+    let (handle_whip, _sdp_guard) = spawn_sdp_h264_publisher(ct.clone(), addr);
+
+    let mut clients = Vec::new();
+    for _ in 0..2 {
+        clients.push(whep_subscribe_over_udp(addr, mux_port, None).await);
+    }
+
+    wait_for_mux_sessions_connected(addr, 2, &handle_whip, "UDP mux").await;
+
+    ct.cancel();
+    drop(clients);
 }
 
 /// Single-port ICE-TCP mux mode (`[webrtc] ice_tcp_mux`): two WHEP subscribers
@@ -345,9 +446,9 @@ async fn test_liveion_ice_tcp_mux_single_port() {
         .unwrap()
         .port();
 
-    let mut cfg = liveion::config::Config::default();
-    cfg.webrtc.ice_tcp_mux = Some(format!("127.0.0.1:{tcp_port}"));
     let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let mut cfg = liveion::config::Config::default();
+    cfg.webrtc.ice_tcp_mux = Some(SocketAddr::new(ip, tcp_port));
 
     let listener = TcpListener::bind(SocketAddr::new(ip, 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -355,56 +456,59 @@ async fn test_liveion_ice_tcp_mux_single_port() {
     tokio::spawn(liveion::serve(cfg, listener, shutdown_signal()));
 
     let ct = CancellationToken::new();
-    let handle_whip = spawn_sdp_h264_publisher(ct.clone(), addr);
+    let (handle_whip, _sdp_guard) = spawn_sdp_h264_publisher(ct.clone(), addr);
 
     let mut clients = Vec::new();
     for _ in 0..2 {
         clients.push(whep_subscribe_over_ice_tcp(addr, tcp_port).await);
     }
 
-    // Publisher (UDP) and both subscribers (ICE-TCP) connect and move bytes.
-    let mut ok = false;
-    for _ in 0..CONNECTION_WAIT_ATTEMPTS {
-        let body = reqwest::get(format!("http://{addr}{}", api::path::streams("")))
-            .await
-            .unwrap()
-            .json::<Vec<api::response::Stream>>()
-            .await
-            .unwrap_or_default();
-
-        if let Some(stream) = body.into_iter().find(|i| i.id == "-") {
-            let publish_connected = stream
-                .publish
-                .sessions
-                .first()
-                .is_some_and(|s| s.state == api::response::RTCPeerConnectionState::Connected);
-            let subscribers_connected = stream.subscribe.sessions.len() == 2
-                && stream
-                    .subscribe
-                    .sessions
-                    .iter()
-                    .all(|s| s.state == api::response::RTCPeerConnectionState::Connected);
-            let stats_ready = stream.stats.publish.bytes > 0 && stream.stats.subscribe.bytes > 0;
-            if publish_connected && subscribers_connected && stats_ready {
-                ok = true;
-                break;
-            }
-        }
-
-        if handle_whip.is_finished() {
-            panic!("WHIP task exited before the ICE-TCP sessions connected");
-        }
-
-        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-    }
+    wait_for_mux_sessions_connected(addr, 2, &handle_whip, "ICE-TCP mux").await;
 
     ct.cancel();
     drop(clients);
-    assert!(
-        ok,
-        "ICE-TCP muxed sessions did not all connect within {}ms",
-        CONNECTION_WAIT_ATTEMPTS * 100
-    );
+}
+
+/// Combined single-port mode (`[webrtc] ice_udp_mux` + `ice_tcp_mux` on the same
+/// port number): one UDP publisher, one UDP subscriber, and one ICE-TCP-only
+/// subscriber all connect and move bytes over the same pinned port number.
+#[cfg(feature = "metrics")]
+#[tokio::test]
+async fn test_liveion_ice_udp_and_tcp_mux_same_port() {
+    init_liveion_test_environment();
+    METRICS_REGISTER.call_once(liveion::metrics_register);
+
+    let shared_port = (0..16)
+        .find_map(|_| {
+            let tcp = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).ok()?;
+            let port = tcp.local_addr().ok()?.port();
+            let udp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).ok()?;
+            drop((tcp, udp));
+            Some(port)
+        })
+        .expect("failed to reserve a port free on both TCP and UDP");
+
+    let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let shared_addr = SocketAddr::new(ip, shared_port);
+    let mut cfg = liveion::config::Config::default();
+    cfg.webrtc.ice_udp_mux = Some(shared_addr);
+    cfg.webrtc.ice_tcp_mux = Some(shared_addr);
+
+    let listener = TcpListener::bind(SocketAddr::new(ip, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(liveion::serve(cfg, listener, shutdown_signal()));
+
+    let ct = CancellationToken::new();
+    let (handle_whip, _sdp_guard) = spawn_sdp_h264_publisher(ct.clone(), addr);
+
+    let udp_client = whep_subscribe_over_udp(addr, shared_port, Some(shared_port)).await;
+    let tcp_client = whep_subscribe_over_ice_tcp(addr, shared_port).await;
+
+    wait_for_mux_sessions_connected(addr, 2, &handle_whip, "combined UDP+TCP mux").await;
+
+    ct.cancel();
+    drop((udp_client, tcp_client));
 }
 
 #[tokio::test]

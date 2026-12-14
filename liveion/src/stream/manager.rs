@@ -17,13 +17,14 @@ use std::{
 use tokio::sync::RwLock;
 use tracing::{debug, info, trace};
 use webrtc::peer_connection::RTCSessionDescription;
+use webrtc::peer_connection::crypto::RTCCryptoProvider;
 use webrtc::peer_connection::transport::tcp_mux::{TCPMux, TCPMuxDefault};
 use webrtc::peer_connection::transport::udp_mux::{UDPMux, UDPMuxDefault};
 
 #[cfg(feature = "source")]
 use crate::forward::VIRTUAL_SOURCE_SESSION;
 use crate::forward::message::Layer;
-use crate::forward::{PeerForward, RemovePeerOutcome};
+use crate::forward::{IceConfig, PeerForward, RemovePeerOutcome};
 use crate::stream::cable::CableHub;
 use crate::stream::config::ManagerConfig;
 use crate::{AppError, metrics, new_broadcast_channel};
@@ -117,6 +118,8 @@ pub struct Manager {
     /// (`[webrtc] ice_tcp_mux`), created once at startup. `None` = no
     /// server-side ICE-TCP.
     tcp_mux: Option<Arc<dyn TCPMux>>,
+    /// Shared crypto provider used by `udp_mux` and passed into sessions.
+    crypto_provider: Option<Arc<dyn RTCCryptoProvider>>,
     event_sender: broadcast::Sender<Event>,
     cancel: CancellationToken,
     /// Streams declared in the config file (`[stream.<name>]`). Provisioned
@@ -265,18 +268,22 @@ impl Manager {
             .await
             .expect("invalid usage configuration");
         let cfg = ManagerConfig::from_config(config.clone());
-        let udp_mux: Option<Arc<dyn UDPMux>> = cfg.ice_udp_mux.map(|addr| {
-            let socket = std::net::UdpSocket::bind(addr)
-                .unwrap_or_else(|e| panic!("Failed to bind webrtc.ice_udp_mux {addr}: {e}"));
-            let runtime = webrtc::runtime::default_runtime()
-                .expect("no async runtime found for the WebRTC UDP mux");
-            let crypto = webrtc::peer_connection::crypto::default_provider()
-                .expect("failed to resolve a default crypto provider for the WebRTC UDP mux");
-            let mux = UDPMuxDefault::new(runtime, socket, crypto)
-                .unwrap_or_else(|e| panic!("Failed to create WebRTC UDP mux on {addr}: {e}"));
-            info!("WebRTC UDP mux: all sessions share {}", addr);
-            mux as Arc<dyn UDPMux>
-        });
+        let (udp_mux, crypto_provider) = match cfg.ice_udp_mux {
+            Some(addr) => {
+                let socket = std::net::UdpSocket::bind(addr)
+                    .unwrap_or_else(|e| panic!("Failed to bind webrtc.ice_udp_mux {addr}: {e}"));
+                let runtime = webrtc::runtime::default_runtime()
+                    .expect("no async runtime found for the WebRTC UDP mux");
+                let crypto = webrtc::peer_connection::crypto::default_provider()
+                    .expect("failed to resolve a default crypto provider for the WebRTC UDP mux");
+                let mux = UDPMuxDefault::new(runtime, socket, crypto.clone())
+                    .unwrap_or_else(|e| panic!("Failed to create WebRTC UDP mux on {addr}: {e}"));
+                let bound = mux.local_addr().unwrap_or(addr);
+                info!("WebRTC UDP mux: all sessions share {}", bound);
+                (Some(mux as Arc<dyn UDPMux>), Some(crypto))
+            }
+            None => (None, None),
+        };
         let tcp_mux: Option<Arc<dyn TCPMux>> = cfg.ice_tcp_mux.map(|addr| {
             let listener = std::net::TcpListener::bind(addr)
                 .unwrap_or_else(|e| panic!("Failed to bind webrtc.ice_tcp_mux {addr}: {e}"));
@@ -284,9 +291,24 @@ impl Manager {
                 .expect("no async runtime found for the WebRTC TCP mux");
             let mux = TCPMuxDefault::new(runtime, listener)
                 .unwrap_or_else(|e| panic!("Failed to create WebRTC TCP mux on {addr}: {e}"));
-            info!("WebRTC TCP mux: all sessions share {}", addr);
+            let bound = mux.local_addr().unwrap_or(addr);
+            info!("WebRTC TCP mux: all sessions share {}", bound);
             mux as Arc<dyn TCPMux>
         });
+        if udp_mux.is_some() || tcp_mux.is_some() {
+            let udp_weak = udp_mux.as_ref().map(Arc::downgrade);
+            let tcp_weak = tcp_mux.as_ref().map(Arc::downgrade);
+            let shutdown_cancel = cancel.clone();
+            tokio::spawn(async move {
+                shutdown_cancel.cancelled().await;
+                if let Some(mux) = udp_weak.and_then(|w| w.upgrade()) {
+                    mux.close();
+                }
+                if let Some(mux) = tcp_weak.and_then(|w| w.upgrade()) {
+                    mux.close();
+                }
+            });
+        }
         let stream_map: Arc<RwLock<HashMap<String, PeerForward>>> = Default::default();
         let send = new_broadcast_channel!(64);
         let provisioned: Arc<HashSet<String>> =
@@ -333,6 +355,7 @@ impl Manager {
             config: cfg,
             udp_mux,
             tcp_mux,
+            crypto_provider,
             event_sender: send,
             cancel,
             provisioned,
@@ -740,11 +763,14 @@ impl Manager {
         let cables = self.cable_hub_for(stream);
         let forward = PeerForward::new(
             stream.to_string(),
-            self.config.ice_servers.clone(),
-            self.config.ice_udp_addrs.clone(),
-            self.udp_mux.clone(),
-            self.tcp_mux.clone(),
-            self.config.ice_lite,
+            IceConfig {
+                ice_servers: self.config.ice_servers.clone(),
+                ice_udp_addrs: self.config.ice_udp_addrs.clone(),
+                udp_mux: self.udp_mux.clone(),
+                tcp_mux: self.tcp_mux.clone(),
+                crypto_provider: self.crypto_provider.clone(),
+                ice_lite: self.config.ice_lite,
+            },
             cables,
             strategy,
             self.event_sender.clone(),

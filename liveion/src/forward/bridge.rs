@@ -767,11 +767,7 @@ mod integration_tests {
     async fn bridge_repacketizes_oversized_av1_rtp() {
         let forward = PeerForward::new(
             "av1-repacketizer-test",
-            vec![],
-            vec![],
-            None,
-            None,
-            true,
+            crate::forward::IceConfig::unmuxed(vec![], vec![], true),
             std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
             api::strategy::Strategy::default(),
             tokio::sync::broadcast::channel(4).0,

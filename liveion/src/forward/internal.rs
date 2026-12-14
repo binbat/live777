@@ -32,15 +32,14 @@ use rtc::rtp_transceiver::rtp_sender::{
 };
 use webrtc::data_channel::DataChannel;
 use webrtc::media_stream::track_remote::TrackRemote;
-use webrtc::peer_connection::transport::tcp_mux::TCPMux;
-use webrtc::peer_connection::transport::udp_mux::UDPMux;
 use webrtc::peer_connection::{
     MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
     RTCConfigurationBuilder, RTCIceCandidateInit, RTCIceGatheringState, RTCIceServer,
-    RTCPeerConnectionState, Registry, SettingEngineBuilder,
+    RTCPeerConnectionState, Registry, SettingEngine, SettingEngineBuilder,
 };
 use webrtc::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit, RtpSender};
 
+use super::IceConfig;
 use super::RemovePeerOutcome;
 use super::media::{MediaGenerationDecision, MediaInfo, MediaProfile};
 use super::message::CascadeInfo;
@@ -952,19 +951,7 @@ pub(crate) struct PeerForwardInternal {
     /// plus one per declared cable) and the cable <-> UDP bridges. Owned by
     /// the stream (Manager), so it survives a forward reset untouched.
     pub(crate) cables: Arc<crate::stream::cable::CableHub>,
-    ice_server: Vec<RTCIceServer>,
-    ice_udp_addrs: Vec<SocketAddr>,
-    /// Single shared UDP socket every server-side session multiplexes over
-    /// (`[webrtc] ice_udp_mux`); overrides `ice_udp_addrs` when set.
-    udp_mux: Option<Arc<dyn UDPMux>>,
-    /// Single shared ICE-TCP listener every server-side session accepts on
-    /// (`[webrtc] ice_tcp_mux`); adds passive TCP host candidates when set.
-    tcp_mux: Option<Arc<dyn TCPMux>>,
-    /// Server-side sessions run as an ICE Lite agent (RFC 8445 section 2.7):
-    /// answer with `a=ice-lite`, respond to connectivity checks but never
-    /// initiate them, so trickled client candidates the server cannot use
-    /// (browser mDNS `*.local`) no longer break session setup.
-    ice_lite: bool,
+    ice: IceConfig,
     /// Manager-wide lifecycle event bus; owned by `stream::manager::Manager`
     /// and shared with every forward.
     lifecycle_sender: broadcast::Sender<Event>,
@@ -1007,14 +994,9 @@ pub(crate) struct PeerForwardInternal {
 }
 
 impl PeerForwardInternal {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         stream: impl ToString,
-        ice_server: Vec<RTCIceServer>,
-        ice_udp_addrs: Vec<SocketAddr>,
-        udp_mux: Option<Arc<dyn UDPMux>>,
-        tcp_mux: Option<Arc<dyn TCPMux>>,
-        ice_lite: bool,
+        ice: IceConfig,
         cables: Arc<crate::stream::cable::CableHub>,
         strategy: api::strategy::Strategy,
         lifecycle_sender: broadcast::Sender<Event>,
@@ -1034,11 +1016,7 @@ impl PeerForwardInternal {
             closed_publish_sessions: RwLock::new(Vec::new()),
             closed_subscribe_sessions: RwLock::new(Vec::new()),
             cables,
-            ice_server,
-            ice_udp_addrs,
-            udp_mux,
-            tcp_mux,
-            ice_lite,
+            ice,
             lifecycle_sender,
             publish_peer_ref: Mutex::new(None),
             publish_peer_state_rx: Mutex::new(None),
@@ -1054,6 +1032,56 @@ impl PeerForwardInternal {
             stats_subscribe: MediaStats::new(),
             tap_stats: std::sync::Mutex::new(HashMap::new()),
             strategy,
+        }
+    }
+
+    fn build_setting_engine(&self) -> SettingEngine {
+        let mut builder = SettingEngineBuilder::new()
+            .with_multicast_dns_mode(MulticastDnsMode::Disabled)
+            .with_lite(self.ice.ice_lite);
+        if let Some(provider) = &self.ice.crypto_provider {
+            builder = builder.with_crypto_provider(provider.clone());
+        }
+        // Defaults are UDP-only: with a TCP mux configured, opt into the TCP
+        // network types so the shared listener is gathered as a passive
+        // ICE-TCP host candidate.
+        if self.ice.tcp_mux.is_some() {
+            builder = builder.with_network_types(vec![
+                NetworkType::Udp4,
+                NetworkType::Udp6,
+                NetworkType::Tcp4,
+                NetworkType::Tcp6,
+            ]);
+        }
+        builder.build()
+    }
+
+    fn effective_ice_servers(&self) -> Vec<RTCIceServer> {
+        // ICE Lite and UDP-muxed sessions gather host candidates only
+        // (RFC 8445 section 2.7; webrtc ignores STUN/TURN on a UDP mux),
+        // so configured ICE servers must not reach the agent or logs.
+        if self.ice.ice_lite || self.ice.udp_mux.is_some() {
+            Vec::new()
+        } else {
+            self.ice.ice_servers.clone()
+        }
+    }
+
+    fn apply_ice_transports(
+        &self,
+        builder: PeerConnectionBuilder<SocketAddr>,
+    ) -> PeerConnectionBuilder<SocketAddr> {
+        // A configured UDP mux carries every session on one shared socket,
+        // demultiplexed by ICE ufrag. The builder treats `with_udp_addrs` and
+        // `with_udp_mux` as mutually exclusive (the mux owns the socket), so
+        // the per-connection binds of `ice_udp_addrs` only apply without one.
+        let builder = match &self.ice.udp_mux {
+            Some(mux) => builder.with_udp_mux(mux.clone()),
+            None => builder.with_udp_addrs(self.ice.ice_udp_addrs.clone()),
+        };
+        match &self.ice.tcp_mux {
+            Some(mux) => builder.with_tcp_mux(mux.clone()),
+            None => builder,
         }
     }
 
@@ -2218,32 +2246,8 @@ impl PeerForwardInternal {
         );
         *self.rtcp_egress_counters.lock().unwrap() = Some(egress_counters);
 
-        let setting_engine = SettingEngineBuilder::new()
-            .with_multicast_dns_mode(MulticastDnsMode::Disabled)
-            .with_lite(self.ice_lite);
-        // Defaults are UDP-only: with a TCP mux configured, opt into the TCP
-        // network types so the shared listener is gathered as a passive
-        // ICE-TCP host candidate.
-        let setting_engine = if self.tcp_mux.is_some() {
-            setting_engine.with_network_types(vec![
-                NetworkType::Udp4,
-                NetworkType::Udp6,
-                NetworkType::Tcp4,
-                NetworkType::Tcp6,
-            ])
-        } else {
-            setting_engine
-        };
-        let s = setting_engine.build();
-
-        // ICE Lite agents gather host candidates only (RFC 8445 section 2.7),
-        // so configured ICE servers must not reach the agent: rtc rejects
-        // STUN/TURN URLs for a host-only candidate set.
-        let ice_servers = if self.ice_lite {
-            Vec::new()
-        } else {
-            self.ice_server.clone()
-        };
+        let s = self.build_setting_engine();
+        let ice_servers = self.effective_ice_servers();
         info!(
             "ICE servers for publish: count={}, urls=[{}], has_username={}, has_credential={}",
             ice_servers.len(),
@@ -2277,19 +2281,8 @@ impl PeerForwardInternal {
             .with_setting_engine(s)
             .with_handler(Arc::new(handler.clone()))
             .with_configuration(config);
-        // A configured UDP mux carries every session on one shared socket,
-        // demultiplexed by ICE ufrag. The builder treats `with_udp_addrs` and
-        // `with_udp_mux` as mutually exclusive (the mux owns the socket), so
-        // the per-connection binds of `ice_udp_addrs` only apply without one.
-        let builder = match &self.udp_mux {
-            Some(mux) => builder.with_udp_mux(mux.clone()),
-            None => builder.with_udp_addrs(self.ice_udp_addrs.clone()),
-        };
-        let builder = match &self.tcp_mux {
-            Some(mux) => builder.with_tcp_mux(mux.clone()),
-            None => builder,
-        };
-        let peer: Arc<dyn PeerConnection> = Arc::new(builder.build().await?);
+        let peer: Arc<dyn PeerConnection> =
+            Arc::new(self.apply_ice_transports(builder).build().await?);
         handler.set_peer(Arc::downgrade(&peer)).await;
         // Store weak ref so the handler can find the peer during events
         *self.publish_peer_ref.lock().await = Some(Arc::downgrade(&peer));
@@ -2578,32 +2571,8 @@ impl PeerForwardInternal {
             )
         };
 
-        let setting_engine = SettingEngineBuilder::new()
-            .with_multicast_dns_mode(MulticastDnsMode::Disabled)
-            .with_lite(self.ice_lite);
-        // Defaults are UDP-only: with a TCP mux configured, opt into the TCP
-        // network types so the shared listener is gathered as a passive
-        // ICE-TCP host candidate.
-        let setting_engine = if self.tcp_mux.is_some() {
-            setting_engine.with_network_types(vec![
-                NetworkType::Udp4,
-                NetworkType::Udp6,
-                NetworkType::Tcp4,
-                NetworkType::Tcp6,
-            ])
-        } else {
-            setting_engine
-        };
-        let s = setting_engine.build();
-
-        // ICE Lite agents gather host candidates only (RFC 8445 section 2.7),
-        // so configured ICE servers must not reach the agent: rtc rejects
-        // STUN/TURN URLs for a host-only candidate set.
-        let ice_servers = if self.ice_lite {
-            Vec::new()
-        } else {
-            self.ice_server.clone()
-        };
+        let s = self.build_setting_engine();
+        let ice_servers = self.effective_ice_servers();
         info!(
             "ICE servers for subscribe: count={}, urls=[{}], has_username={}, has_credential={}",
             ice_servers.len(),
@@ -2632,19 +2601,8 @@ impl PeerForwardInternal {
             .with_setting_engine(s)
             .with_handler(Arc::new(handler.clone()))
             .with_configuration(config);
-        // A configured UDP mux carries every session on one shared socket,
-        // demultiplexed by ICE ufrag. The builder treats `with_udp_addrs` and
-        // `with_udp_mux` as mutually exclusive (the mux owns the socket), so
-        // the per-connection binds of `ice_udp_addrs` only apply without one.
-        let builder = match &self.udp_mux {
-            Some(mux) => builder.with_udp_mux(mux.clone()),
-            None => builder.with_udp_addrs(self.ice_udp_addrs.clone()),
-        };
-        let builder = match &self.tcp_mux {
-            Some(mux) => builder.with_tcp_mux(mux.clone()),
-            None => builder,
-        };
-        let peer: Arc<dyn PeerConnection> = Arc::new(builder.build().await?);
+        let peer: Arc<dyn PeerConnection> =
+            Arc::new(self.apply_ice_transports(builder).build().await?);
         handler.set_peer(Arc::downgrade(&peer)).await;
         spawn_establish_watchdog(
             self.stream.clone(),
@@ -3917,11 +3875,7 @@ mod dc_tests {
         let (lifecycle_tx, _rx) = broadcast::channel(1);
         let forward = PeerForwardInternal::new(
             "test",
-            vec![],
-            vec![],
-            None,
-            None,
-            false,
+            IceConfig::unmuxed(vec![], vec![], false),
             hub.clone(),
             api::strategy::Strategy::default(),
             lifecycle_tx,
@@ -3961,11 +3915,7 @@ mod dc_tests {
             let (lifecycle_tx, _rx) = broadcast::channel(4);
             let internal = PeerForwardInternal::new(
                 "test-pre-reg",
-                vec![],
-                vec![],
-                None,
-                None,
-                true,
+                IceConfig::unmuxed(vec![], vec![], true),
                 Arc::new(crate::stream::cable::CableHub::bare()),
                 api::strategy::Strategy::default(),
                 lifecycle_tx,

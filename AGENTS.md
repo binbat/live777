@@ -218,7 +218,7 @@ sessions gather host candidates only. When it is unset, every session binds
 `[webrtc] ice_tcp_mux` is the ICE-TCP counterpart (`with_tcp_mux`, upstream
 webrtc-rs/webrtc#919): one shared listener, accepted streams dispatched by
 ICE ufrag, TCP network types opted into on the sessions' setting engines.
-The two muxes combine (same port number works) and sessions without a mux
+The two muxes combine (same port number works) and sessions without a UDP mux
 still bind `ice_udp_addrs` per connection.
 
 ## Code Organization

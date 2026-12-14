@@ -29,16 +29,8 @@ impl ManagerConfig {
             ice_udp_addrs: api::webrtc::resolve_webrtc_ice_udp_addrs(Some(
                 cfg.webrtc.ice_udp_addrs.clone(),
             )),
-            ice_udp_mux: cfg.webrtc.ice_udp_mux.and_then(|addr| {
-                addr.parse()
-                    .inspect_err(|e| tracing::error!("Invalid webrtc.ice_udp_mux {addr:?}: {e}"))
-                    .ok()
-            }),
-            ice_tcp_mux: cfg.webrtc.ice_tcp_mux.and_then(|addr| {
-                addr.parse()
-                    .inspect_err(|e| tracing::error!("Invalid webrtc.ice_tcp_mux {addr:?}: {e}"))
-                    .ok()
-            }),
+            ice_udp_mux: cfg.webrtc.ice_udp_mux,
+            ice_tcp_mux: cfg.webrtc.ice_tcp_mux,
             ice_lite: cfg.webrtc.ice_lite,
             stream: cfg.stream,
             strategy: cfg.strategy,
