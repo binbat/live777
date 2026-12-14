@@ -772,6 +772,7 @@ impl Manager {
             IceConfig {
                 ice_servers: self.config.ice_servers.clone(),
                 ice_udp_addrs: self.config.ice_udp_addrs.clone(),
+                outgoing_ice: self.config.outgoing_ice_addrs.clone(),
                 udp_mux: self.udp_mux.clone(),
                 ice_tcp_addrs: self.config.ice_tcp_addrs.clone(),
                 tcp_mux: self.tcp_mux.clone(),

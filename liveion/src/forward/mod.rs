@@ -163,11 +163,15 @@ pub struct VideoTrackInfo {
     pub ssrc: Option<u32>,
 }
 
-/// ICE and transport configuration shared by server-side WHIP/WHEP peers of a stream.
+/// ICE and transport configuration for server-side peers and outgoing cascade peers.
 #[derive(Clone)]
 pub(crate) struct IceConfig {
     pub ice_servers: Vec<RTCIceServer>,
     pub ice_udp_addrs: Vec<SocketAddr>,
+    /// Per-connection binds for outgoing cascade peers. These never reuse a
+    /// server mux port, so multiple hops between the same two nodes remain
+    /// independent.
+    pub outgoing_ice: api::webrtc::IceClientAddrs,
     /// Single shared UDP socket every server-side session multiplexes over
     /// (fixed `udp://` port in `[webrtc] ice_addrs`); overrides `ice_udp_addrs`
     /// when set.
@@ -197,6 +201,10 @@ impl IceConfig {
     ) -> Self {
         Self {
             ice_servers,
+            outgoing_ice: api::webrtc::IceClientAddrs {
+                udp: ice_udp_addrs.clone(),
+                tcp: Vec::new(),
+            },
             ice_udp_addrs,
             udp_mux: None,
             ice_tcp_addrs: Vec::new(),
@@ -510,8 +518,14 @@ impl PeerForward {
             .decide_publish_generation(&media_profile)
             .await;
 
-        let (peer, gather_complete, connection_state_rx) =
-            self.new_publish_peer(media_info).await?;
+        let (peer, gather_complete, connection_state_rx) = self
+            .internal
+            .new_publish_peer(
+                media_info,
+                Arc::downgrade(&self.internal),
+                internal::IceDirection::Outgoing,
+            )
+            .await?;
 
         // From here on the peer is not yet registered as a session, so any
         // failure must close it explicitly — nothing else will clean it up.
@@ -568,7 +582,11 @@ impl PeerForward {
         watch::Receiver<RTCPeerConnectionState>,
     )> {
         self.internal
-            .new_publish_peer(media_info, Arc::downgrade(&self.internal))
+            .new_publish_peer(
+                media_info,
+                Arc::downgrade(&self.internal),
+                internal::IceDirection::Server,
+            )
             .await
     }
 
@@ -868,8 +886,14 @@ impl PeerForward {
             has_data_channel: false,
         };
 
-        let (peer, gather_complete, connection_state_rx, session_id) =
-            self.new_subscription_peer(media_info.clone()).await?;
+        let (peer, gather_complete, connection_state_rx, session_id) = self
+            .internal
+            .new_subscription_peer(
+                media_info.clone(),
+                Arc::downgrade(&self.internal),
+                internal::IceDirection::Outgoing,
+            )
+            .await?;
 
         // From here on the peer is not yet registered as a session, so any
         // failure must close it explicitly — nothing else will clean it up.
@@ -935,7 +959,11 @@ impl PeerForward {
         String,
     )> {
         self.internal
-            .new_subscription_peer(media_info, Arc::downgrade(&self.internal))
+            .new_subscription_peer(
+                media_info,
+                Arc::downgrade(&self.internal),
+                internal::IceDirection::Server,
+            )
             .await
     }
 

@@ -146,6 +146,7 @@ async fn setup_topology(
     let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
     let mut cfg = liveion::config::Config::default();
+    cfg.webrtc.ice_addrs = vec!["udp://127.0.0.1:0".to_string()];
     cfg.stream.streams.insert(
         stream_id.to_string(),
         liveion::config::StreamEntry {
@@ -200,7 +201,7 @@ async fn setup_topology(
         // In-process loopback test: host candidates suffice, no ICE servers
         // needed.
         Vec::new(),
-        api::webrtc::IceClientAddrs::default(),
+        api::webrtc::IceClientAddrs::loopback_udp(),
     ));
 
     assert!(

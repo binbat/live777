@@ -222,8 +222,8 @@ clients via Link headers).
 - `udp://` is enabled by default and `tcp://` is opt-in; omit `udp://` (e.g.
   `["tcp://0.0.0.0:8189"]`) for TCP-only mode, or include both on the same port
   number (`["udp://0.0.0.0:8189", "tcp://0.0.0.0:8189"]`). Outgoing WHEP pull
-  sources derive ephemeral `:0` binds per protocol so they never collide with a
-  server mux.
+  sources and cascade peers derive ephemeral `:0` binds per protocol so they
+  never collide with a server mux or with other hops between the same nodes.
 
 ## Code Organization
 
