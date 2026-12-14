@@ -69,6 +69,7 @@ where
     let addr = listener.local_addr().unwrap();
     let mut config = liveion::config::Config::default();
     config.http.cors = vec!["*".to_string()].into();
+    config.webrtc.ice_udp_addrs = vec!["127.0.0.1:0".to_string()];
     if let Some(token) = token {
         config.auth.tokens = vec![token.to_string()];
     }

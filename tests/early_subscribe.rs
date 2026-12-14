@@ -123,7 +123,8 @@ async fn wait_connected(mut state_rx: watch::Receiver<RTCPeerConnectionState>) -
 async fn whep_subscribe_before_publish_with_codec_switch_receives_media() {
     init_liveion_test_environment();
 
-    let cfg = liveion::config::Config::default();
+    let mut cfg = liveion::config::Config::default();
+    cfg.webrtc.ice_udp_addrs = vec!["127.0.0.1:0".to_string()];
     let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
         .await
         .unwrap();

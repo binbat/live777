@@ -20,7 +20,6 @@ cors = ["*"]
 
 [webrtc]
 # UDP bind addresses used by WebRTC ICE host candidates.
-# Env override priority: LIVE777_WEBRTC_ICE_UDP_ADDRS > LIVE777_WEBRTC_ICE_UDP_ADDR > LIVETWO_WEBRTC_ICE_UDP_ADDR > config > default.
 # - "auto" or port 0 (e.g. ["127.0.0.1:0"]): per-connection ephemeral UDP sockets.
 # - Fixed non-zero port (e.g. ["0.0.0.0:8189"]): single-port UDP mux mode (one socket bound at
 #   startup and shared by all server-side WHIP/WHEP sessions via ICE ufrag; host candidates only).
@@ -28,7 +27,6 @@ cors = ["*"]
 ice_udp_addrs = ["auto"]
 
 # TCP bind addresses used by server-side ICE-TCP host candidates (empty = UDP only).
-# Env override: LIVE777_WEBRTC_ICE_TCP_ADDRS.
 # - Port 0 or "auto": per-connection ephemeral ICE-TCP listeners.
 # - Fixed non-zero port (e.g. ["0.0.0.0:8189"]): single-port ICE-TCP mux mode (one shared listener,
 #   dispatched by ICE ufrag). Can use the same port number as ice_udp_addrs for UDP+TCP on one port.

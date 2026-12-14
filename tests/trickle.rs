@@ -132,6 +132,7 @@ async fn whep_trickle_session(
     ice_lite: bool,
 ) -> watch::Receiver<RTCPeerConnectionState> {
     let mut cfg = liveion::config::Config::default();
+    cfg.webrtc.ice_udp_addrs = vec!["127.0.0.1:0".to_string()];
     cfg.webrtc.ice_lite = ice_lite;
     if ice_lite {
         // ICE Lite agents gather host candidates only — when a STUN server

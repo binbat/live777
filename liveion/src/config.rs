@@ -116,10 +116,6 @@ pub struct WebRtc {
     ///   session multiplexes over it by ICE ufrag (single-port mode). Muxed
     ///   sessions gather host candidates only, so `[[ice_servers]]` do not
     ///   apply to them.
-    ///
-    /// Environment variables are still supported and take priority:
-    /// LIVE777_WEBRTC_ICE_UDP_ADDRS, LIVE777_WEBRTC_ICE_UDP_ADDR,
-    /// LIVETWO_WEBRTC_ICE_UDP_ADDR.
     #[serde(default = "default_webrtc_ice_udp_addrs")]
     pub ice_udp_addrs: Vec<String>,
     /// TCP bind addresses used by server-side ICE-TCP host candidates (empty
@@ -134,7 +130,6 @@ pub struct WebRtc {
     ///
     /// TCP candidates are passive host candidates; when combined with a UDP
     /// mux or the default `ice_lite = true`, `[[ice_servers]]` do not apply.
-    /// Environment override: LIVE777_WEBRTC_ICE_TCP_ADDRS.
     #[serde(default)]
     pub ice_tcp_addrs: Vec<String>,
     /// Run server-side WebRTC sessions as an ICE Lite agent (RFC 8445

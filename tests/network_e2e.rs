@@ -193,8 +193,6 @@ impl Topology {
             "http_proxy",
             "https_proxy",
             "all_proxy",
-            "LIVE777_WEBRTC_ICE_UDP_ADDR",
-            "LIVETWO_WEBRTC_ICE_UDP_ADDR",
         ] {
             command.env_remove(variable);
         }

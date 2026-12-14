@@ -3,9 +3,6 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 pub const DEFAULT_WEBRTC_ICE_UDP_ADDR: &str = "auto";
 const LOOPBACK_WEBRTC_ICE_UDP_ADDR: &str = "127.0.0.1:0";
 const WEBRTC_ICE_UDP_ADDRS_ENV: &str = "LIVE777_WEBRTC_ICE_UDP_ADDRS";
-const WEBRTC_ICE_TCP_ADDRS_ENV: &str = "LIVE777_WEBRTC_ICE_TCP_ADDRS";
-const LEGACY_WEBRTC_ICE_UDP_ADDR_ENV: &str = "LIVE777_WEBRTC_ICE_UDP_ADDR";
-const LEGACY_LIVETWO_WEBRTC_ICE_UDP_ADDR_ENV: &str = "LIVETWO_WEBRTC_ICE_UDP_ADDR";
 
 /// Resolved ICE transport configuration for one protocol (UDP or TCP).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,17 +102,17 @@ pub fn validate_webrtc_ice_tcp_addrs(configured: &[String]) -> Result<(), String
 }
 
 pub fn resolve_webrtc_ice_udp_transport(
-    configured: Option<&[String]>,
+    configured: &[String],
 ) -> Result<IceTransportAddrs, String> {
-    let raw_addrs = std::env::var(WEBRTC_ICE_UDP_ADDRS_ENV)
-        .or_else(|_| std::env::var(LEGACY_WEBRTC_ICE_UDP_ADDR_ENV))
-        .or_else(|_| std::env::var(LEGACY_LIVETWO_WEBRTC_ICE_UDP_ADDR_ENV))
-        .ok()
-        .map(|addr| vec![addr])
-        .or_else(|| configured.map(ToOwned::to_owned))
-        .unwrap_or_else(|| vec![DEFAULT_WEBRTC_ICE_UDP_ADDR.to_string()]);
+    let default_addrs;
+    let raw_addrs = if configured.is_empty() {
+        default_addrs = [DEFAULT_WEBRTC_ICE_UDP_ADDR.to_string()];
+        &default_addrs[..]
+    } else {
+        configured
+    };
 
-    match classify_ice_addrs(&raw_addrs, false)? {
+    match classify_ice_addrs(raw_addrs, false)? {
         ClassifiedIceAddrs::Mux(addr) => Ok(IceTransportAddrs::Mux(addr)),
         ClassifiedIceAddrs::Ephemeral { has_auto, explicit } => {
             let addrs = expand_ephemeral_addrs(has_auto, explicit, "UDP");
@@ -131,15 +128,9 @@ pub fn resolve_webrtc_ice_udp_transport(
 }
 
 pub fn resolve_webrtc_ice_tcp_transport(
-    configured: Option<&[String]>,
+    configured: &[String],
 ) -> Result<IceTransportAddrs, String> {
-    let raw_addrs = std::env::var(WEBRTC_ICE_TCP_ADDRS_ENV)
-        .ok()
-        .map(|addr| vec![addr])
-        .or_else(|| configured.map(ToOwned::to_owned))
-        .unwrap_or_default();
-
-    match classify_ice_addrs(&raw_addrs, true)? {
+    match classify_ice_addrs(configured, true)? {
         ClassifiedIceAddrs::Disabled => Ok(IceTransportAddrs::Disabled),
         ClassifiedIceAddrs::Mux(addr) => Ok(IceTransportAddrs::Mux(addr)),
         ClassifiedIceAddrs::Ephemeral { has_auto, explicit } => {
@@ -177,8 +168,6 @@ pub fn outgoing_ice_udp_addrs(transport: &IceTransportAddrs) -> Vec<SocketAddr> 
 
 pub fn resolve_webrtc_ice_udp_addrs(configured: Option<Vec<String>>) -> Vec<SocketAddr> {
     let raw_addrs = std::env::var(WEBRTC_ICE_UDP_ADDRS_ENV)
-        .or_else(|_| std::env::var(LEGACY_WEBRTC_ICE_UDP_ADDR_ENV))
-        .or_else(|_| std::env::var(LEGACY_LIVETWO_WEBRTC_ICE_UDP_ADDR_ENV))
         .ok()
         .map(|addr| vec![addr])
         .or(configured)
@@ -285,15 +274,9 @@ mod tests {
     fn with_clean_env(test: impl FnOnce()) {
         let _guard = ENV_LOCK.lock().unwrap();
         let old_addrs = std::env::var(WEBRTC_ICE_UDP_ADDRS_ENV).ok();
-        let old_tcp_addrs = std::env::var(WEBRTC_ICE_TCP_ADDRS_ENV).ok();
-        let old_addr = std::env::var(LEGACY_WEBRTC_ICE_UDP_ADDR_ENV).ok();
-        let old_livetwo_addr = std::env::var(LEGACY_LIVETWO_WEBRTC_ICE_UDP_ADDR_ENV).ok();
 
         unsafe {
             std::env::remove_var(WEBRTC_ICE_UDP_ADDRS_ENV);
-            std::env::remove_var(WEBRTC_ICE_TCP_ADDRS_ENV);
-            std::env::remove_var(LEGACY_WEBRTC_ICE_UDP_ADDR_ENV);
-            std::env::remove_var(LEGACY_LIVETWO_WEBRTC_ICE_UDP_ADDR_ENV);
         }
 
         test();
@@ -302,18 +285,6 @@ mod tests {
             match old_addrs {
                 Some(value) => std::env::set_var(WEBRTC_ICE_UDP_ADDRS_ENV, value),
                 None => std::env::remove_var(WEBRTC_ICE_UDP_ADDRS_ENV),
-            }
-            match old_tcp_addrs {
-                Some(value) => std::env::set_var(WEBRTC_ICE_TCP_ADDRS_ENV, value),
-                None => std::env::remove_var(WEBRTC_ICE_TCP_ADDRS_ENV),
-            }
-            match old_addr {
-                Some(value) => std::env::set_var(LEGACY_WEBRTC_ICE_UDP_ADDR_ENV, value),
-                None => std::env::remove_var(LEGACY_WEBRTC_ICE_UDP_ADDR_ENV),
-            }
-            match old_livetwo_addr {
-                Some(value) => std::env::set_var(LEGACY_LIVETWO_WEBRTC_ICE_UDP_ADDR_ENV, value),
-                None => std::env::remove_var(LEGACY_LIVETWO_WEBRTC_ICE_UDP_ADDR_ENV),
             }
         }
     }
@@ -428,11 +399,11 @@ mod tests {
             for addr in ["0.0.0.0:8189", "[::]:8189", "127.0.0.1:8189"] {
                 let configured = [addr.to_string()];
                 assert_eq!(
-                    resolve_webrtc_ice_udp_transport(Some(&configured)),
+                    resolve_webrtc_ice_udp_transport(&configured),
                     Ok(IceTransportAddrs::Mux(addr.parse().unwrap()))
                 );
                 assert_eq!(
-                    resolve_webrtc_ice_tcp_transport(Some(&configured)),
+                    resolve_webrtc_ice_tcp_transport(&configured),
                     Ok(IceTransportAddrs::Mux(addr.parse().unwrap()))
                 );
             }
@@ -443,25 +414,21 @@ mod tests {
     fn resolve_transport_ephemeral_and_disabled() {
         with_clean_env(|| {
             assert_eq!(
-                resolve_webrtc_ice_udp_transport(Some(&["127.0.0.1:0".to_string()])),
+                resolve_webrtc_ice_udp_transport(&["127.0.0.1:0".to_string()]),
                 Ok(IceTransportAddrs::PerConnection(vec![
                     "127.0.0.1:0".parse().unwrap()
                 ]))
             );
             assert!(matches!(
-                resolve_webrtc_ice_udp_transport(Some(&["auto".to_string()])),
+                resolve_webrtc_ice_udp_transport(&["auto".to_string()]),
                 Ok(IceTransportAddrs::PerConnection(addrs)) if !addrs.is_empty() && addrs.iter().all(|a| a.port() == 0)
             ));
             assert_eq!(
-                resolve_webrtc_ice_tcp_transport(None),
+                resolve_webrtc_ice_tcp_transport(&[]),
                 Ok(IceTransportAddrs::Disabled)
             );
             assert_eq!(
-                resolve_webrtc_ice_tcp_transport(Some(&[])),
-                Ok(IceTransportAddrs::Disabled)
-            );
-            assert_eq!(
-                resolve_webrtc_ice_tcp_transport(Some(&["127.0.0.1:0".to_string()])),
+                resolve_webrtc_ice_tcp_transport(&["127.0.0.1:0".to_string()]),
                 Ok(IceTransportAddrs::PerConnection(vec![
                     "127.0.0.1:0".parse().unwrap()
                 ]))
@@ -491,19 +458,18 @@ mod tests {
     }
 
     #[test]
-    fn resolve_transport_respects_env_overrides() {
+    fn resolve_transport_ignores_env_and_uses_config() {
         with_clean_env(|| {
             unsafe {
-                std::env::set_var(WEBRTC_ICE_UDP_ADDRS_ENV, "127.0.0.1:8189");
-                std::env::set_var(WEBRTC_ICE_TCP_ADDRS_ENV, "127.0.0.1:8189");
+                std::env::set_var(WEBRTC_ICE_UDP_ADDRS_ENV, "127.0.0.1:0");
             }
             assert_eq!(
-                resolve_webrtc_ice_udp_transport(Some(&["auto".to_string()])),
-                Ok(IceTransportAddrs::Mux("127.0.0.1:8189".parse().unwrap()))
+                resolve_webrtc_ice_udp_transport(&["0.0.0.0:8189".to_string()]),
+                Ok(IceTransportAddrs::Mux("0.0.0.0:8189".parse().unwrap()))
             );
             assert_eq!(
-                resolve_webrtc_ice_tcp_transport(None),
-                Ok(IceTransportAddrs::Mux("127.0.0.1:8189".parse().unwrap()))
+                resolve_webrtc_ice_tcp_transport(&[]),
+                Ok(IceTransportAddrs::Disabled)
             );
         });
     }

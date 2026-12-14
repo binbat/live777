@@ -495,7 +495,8 @@ async fn test_liveion_source_bitrate_api() {
 async fn test_livetwo_whipinto_synth_input() {
     init_liveion_test_environment();
 
-    let cfg = liveion::config::Config::default();
+    let mut cfg = liveion::config::Config::default();
+    cfg.webrtc.ice_udp_addrs = vec!["127.0.0.1:0".to_string()];
     let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
     let listener = TcpListener::bind(SocketAddr::new(ip, 0)).await.unwrap();
@@ -593,7 +594,8 @@ async fn test_liveion_stream_stats() {
     init_liveion_test_environment();
     METRICS_REGISTER.call_once(liveion::metrics_register);
 
-    let cfg = liveion::config::Config::default();
+    let mut cfg = liveion::config::Config::default();
+    cfg.webrtc.ice_udp_addrs = vec!["127.0.0.1:0".to_string()];
     let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
     let listener = TcpListener::bind(SocketAddr::new(ip, 0)).await.unwrap();
@@ -957,7 +959,8 @@ async fn test_liveion_stream_stats_churn() {
     init_liveion_test_environment();
     METRICS_REGISTER.call_once(liveion::metrics_register);
 
-    let cfg = liveion::config::Config::default();
+    let mut cfg = liveion::config::Config::default();
+    cfg.webrtc.ice_udp_addrs = vec!["127.0.0.1:0".to_string()];
     let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
     let listener = TcpListener::bind(SocketAddr::new(ip, 0)).await.unwrap();
@@ -1304,6 +1307,7 @@ async fn session_usage_survives_close_and_is_operator_only() {
     init_liveion_test_environment();
     let tmp = tempfile::tempdir().unwrap();
     let mut cfg = liveion::config::Config::default();
+    cfg.webrtc.ice_udp_addrs = vec!["127.0.0.1:0".to_string()];
     cfg.usage.database = Some(tmp.path().join("usage.db").display().to_string());
     cfg.usage.node_id = "usage-node".into();
     cfg.auth.tokens = vec!["usage-test-token".into()];
@@ -1395,6 +1399,7 @@ async fn liveman_collects_attributed_node_usage() {
     let tmp = tempfile::tempdir().unwrap();
     let token = "usage-cluster-test-token";
     let mut node = liveion::config::Config::default();
+    node.webrtc.ice_udp_addrs = vec!["127.0.0.1:0".to_string()];
     node.usage.database = Some(tmp.path().join("node.wal").display().to_string());
     node.usage.node_id = "usage-edge".into();
     node.auth.tokens = vec![token.into()];

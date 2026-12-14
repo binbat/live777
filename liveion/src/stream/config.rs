@@ -29,7 +29,7 @@ impl ManagerConfig {
     pub fn from_config(cfg: Config) -> Self {
         let ice_servers = iceserver::to_rtc_ice_servers(cfg.ice_servers);
         let udp_transport =
-            api::webrtc::resolve_webrtc_ice_udp_transport(Some(&cfg.webrtc.ice_udp_addrs))
+            api::webrtc::resolve_webrtc_ice_udp_transport(&cfg.webrtc.ice_udp_addrs)
                 .unwrap_or_else(|e| panic!("Invalid webrtc.ice_udp_addrs configuration: {e}"));
         let ice_udp_addrs = api::webrtc::outgoing_ice_udp_addrs(&udp_transport);
         let ice_udp_mux = match udp_transport {
@@ -38,7 +38,7 @@ impl ManagerConfig {
             | api::webrtc::IceTransportAddrs::Disabled => None,
         };
         let tcp_transport =
-            api::webrtc::resolve_webrtc_ice_tcp_transport(Some(&cfg.webrtc.ice_tcp_addrs))
+            api::webrtc::resolve_webrtc_ice_tcp_transport(&cfg.webrtc.ice_tcp_addrs)
                 .unwrap_or_else(|e| panic!("Invalid webrtc.ice_tcp_addrs configuration: {e}"));
         let (ice_tcp_addrs, ice_tcp_mux) = match tcp_transport {
             api::webrtc::IceTransportAddrs::Disabled => (Vec::new(), None),
