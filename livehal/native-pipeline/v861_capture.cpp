@@ -285,12 +285,12 @@ bool V861CaptureImpl::init(const CaptureConfig& cfg, std::string* err) {
         release_resources();
         return false;
     }
-    // Use the SDK realtime-capture default (2:1) instead of the kernel's
-    // more aggressive 2.6:1 compression, which periodically resets RX at
-    // 720p120 with tdm0 rx0 lbc error.
-    int tdm_lbc_mode = 1;
+    // Use 1.5:1 TDM LBC compression (TDM_1_5_LBC, cmp_ratio=683) instead of
+    // the kernel's 2.6:1 or 2.0:1 defaults, which overflow on high-contrast
+    // QR patterns at 720p120 with tdm0 rx0 lbc error storms.
+    int tdm_lbc_mode = 0;
     if (ioctl(video->entity->fd, VIDIOC_SET_TDMLBCRATIO, &tdm_lbc_mode) < 0) {
-        if (err) *err = "v861: VIDIOC_SET_TDMLBCRATIO(2.0) failed";
+        if (err) *err = "v861: VIDIOC_SET_TDMLBCRATIO(1.5) failed";
         release_resources();
         return false;
     }
