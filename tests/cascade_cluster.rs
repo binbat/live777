@@ -32,6 +32,7 @@ mod cascade_cluster {
     use webrtc::media_stream::MediaStreamTrack;
     use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
     use webrtc::media_stream::track_local::{TrackLocal, TrackLocalEvent};
+    use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
     use webrtc::peer_connection::{
         MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
         RTCConfigurationBuilder, RTCIceGatheringState, RTCPeerConnectionState,
@@ -305,6 +306,7 @@ mod cascade_cluster {
     struct StateHandler {
         state_tx: watch::Sender<RTCPeerConnectionState>,
         gather_complete: Arc<Notify>,
+        packets: Option<Arc<AtomicU64>>,
     }
 
     #[async_trait::async_trait]
@@ -316,6 +318,19 @@ mod cascade_cluster {
             if state == RTCIceGatheringState::Complete {
                 self.gather_complete.notify_one();
             }
+        }
+
+        async fn on_track(&self, track: Arc<dyn TrackRemote>) {
+            let Some(packets) = self.packets.clone() else {
+                return;
+            };
+            tokio::spawn(async move {
+                while let Some(event) = track.poll().await {
+                    if let TrackRemoteEvent::OnRtpPacket(_) = event {
+                        packets.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
         }
     }
 
@@ -329,6 +344,7 @@ mod cascade_cluster {
         let handler: Arc<dyn PeerConnectionEventHandler> = Arc::new(StateHandler {
             state_tx,
             gather_complete: gather_complete.clone(),
+            packets: None,
         });
         let mut media_engine = MediaEngine::default();
         media_engine.register_default_codecs().unwrap();
@@ -346,6 +362,37 @@ mod cascade_cluster {
                 .unwrap(),
         );
         (peer, state_rx, gather_complete)
+    }
+
+    async fn build_counting_peer() -> (
+        Arc<dyn PeerConnection>,
+        watch::Receiver<RTCPeerConnectionState>,
+        Arc<Notify>,
+        Arc<AtomicU64>,
+    ) {
+        let (state_tx, state_rx) = watch::channel(RTCPeerConnectionState::New);
+        let gather_complete = Arc::new(Notify::new());
+        let packets = Arc::new(AtomicU64::new(0));
+        let handler: Arc<dyn PeerConnectionEventHandler> = Arc::new(StateHandler {
+            state_tx,
+            gather_complete: gather_complete.clone(),
+            packets: Some(packets.clone()),
+        });
+        let mut media_engine = MediaEngine::default();
+        media_engine.register_default_codecs().unwrap();
+        let registry = register_default_interceptors(Registry::new(), &mut media_engine).unwrap();
+        let peer: Arc<dyn PeerConnection> = Arc::new(
+            PeerConnectionBuilder::<SocketAddr>::new()
+                .with_media_engine(media_engine)
+                .with_interceptor_registry(registry)
+                .with_handler(handler)
+                .with_udp_addrs(livetwo::utils::webrtc::ice_udp_addrs())
+                .with_configuration(RTCConfigurationBuilder::new().build())
+                .build()
+                .await
+                .unwrap(),
+        );
+        (peer, state_rx, gather_complete, packets)
     }
 
     /// Wait for local ICE gathering to complete (bounded) so the offer
@@ -438,6 +485,40 @@ mod cascade_cluster {
         (peer, state_rx)
     }
 
+    async fn whep_viewer_with_packet_count(
+        cluster: &Cluster,
+        stream: &str,
+        who: &str,
+    ) -> (Arc<dyn PeerConnection>, Arc<AtomicU64>) {
+        let (peer, state_rx, gather_complete, packets) = build_counting_peer().await;
+        peer.add_transceiver_from_kind(
+            RtpCodecKind::Video,
+            Some(RTCRtpTransceiverInit {
+                direction: RTCRtpTransceiverDirection::Recvonly,
+                streams: vec![],
+                send_encodings: vec![],
+            }),
+        )
+        .await
+        .unwrap();
+        let offer = peer.create_offer(None).await.unwrap();
+        peer.set_local_description(offer).await.unwrap();
+        gather_fully(&gather_complete).await;
+
+        let answer = post_sdp(
+            &reqwest::Client::new(),
+            format!("http://{}{}", cluster.liveman, api::path::whep(stream)),
+            peer.local_description().await.unwrap().sdp,
+            cluster.liveman_token.as_deref(),
+        )
+        .await;
+        peer.set_remote_description(RTCSessionDescription::answer(answer).unwrap())
+            .await
+            .unwrap();
+        wait_connected(state_rx, who).await;
+        (peer, packets)
+    }
+
     /// The camera: a WHIP publisher pinned to its edge node through liveman,
     /// so a new stream can never land on the cloud directly.
     async fn whip_publish_with_track(
@@ -445,32 +526,51 @@ mod cascade_cluster {
         alias: &str,
         stream: &str,
     ) -> (Arc<dyn PeerConnection>, Arc<dyn TrackLocal>) {
+        whip_publish_with_codec(cluster, alias, stream, "video/VP8", true).await
+    }
+
+    async fn whip_publish_with_codec(
+        cluster: &Cluster,
+        alias: &str,
+        stream: &str,
+        mime_type: &str,
+        start_pump_immediately: bool,
+    ) -> (Arc<dyn PeerConnection>, Arc<dyn TrackLocal>) {
         let (peer, state_rx, gather_complete) = build_peer().await;
+        let codec = RTCRtpCodec {
+            mime_type: mime_type.to_owned(),
+            clock_rate: 90000,
+            channels: 0,
+            sdp_fmtp_line: if mime_type.eq_ignore_ascii_case("video/H264") {
+                "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f".to_owned()
+            } else {
+                String::new()
+            },
+            rtcp_feedback: vec![],
+        };
+        let encodings = vec![RTCRtpEncodingParameters {
+            rtp_coding_parameters: RTCRtpCodingParameters {
+                ssrc: Some(0xca5cade0),
+                ..Default::default()
+            },
+            codec,
+            ..Default::default()
+        }];
         let track: Arc<dyn TrackLocal> = Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
             stream.to_string(),
             format!("{stream}-video"),
             stream.to_string(),
             RtpCodecKind::Video,
-            vec![RTCRtpEncodingParameters {
-                rtp_coding_parameters: RTCRtpCodingParameters {
-                    ssrc: Some(0xca5cade0),
-                    ..Default::default()
-                },
-                codec: RTCRtpCodec {
-                    mime_type: "video/VP8".to_owned(),
-                    clock_rate: 90000,
-                    channels: 0,
-                    sdp_fmtp_line: String::new(),
-                    rtcp_feedback: vec![],
-                },
-                ..Default::default()
-            }],
+            encodings,
         )));
         peer.add_track(track.clone()).await.unwrap();
         let offer = peer.create_offer(None).await.unwrap();
         peer.set_local_description(offer).await.unwrap();
         gather_fully(&gather_complete).await;
-        let offer_sdp = peer.local_description().await.unwrap().sdp;
+        let mut offer_sdp = peer.local_description().await.unwrap().sdp;
+        if mime_type.eq_ignore_ascii_case("video/H264") {
+            offer_sdp = prefer_vp8_in_offer(&offer_sdp);
+        }
 
         let answer = post_sdp(
             &reqwest::Client::new(),
@@ -488,10 +588,42 @@ mod cascade_cluster {
             .unwrap();
         wait_connected(state_rx, "publisher").await;
 
-        // Pump dummy VP8 packets so codec-readiness checks (WHEP sources,
-        // subscriber answers) see real media. Stops on its own when the
-        // peer closes (writes start failing).
-        let pump_track = track.clone();
+        if start_pump_immediately {
+            spawn_packet_pump(
+                track.clone(),
+                if mime_type.eq_ignore_ascii_case("video/H264") {
+                    102
+                } else {
+                    96
+                },
+            );
+        }
+        (peer, track)
+    }
+
+    fn prefer_vp8_in_offer(sdp: &str) -> String {
+        let mut lines = Vec::new();
+        let has_vp8 = sdp
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case("a=rtpmap:96 VP8/90000"));
+        for line in sdp.lines() {
+            if let Some(rest) = line.strip_prefix("m=video ") {
+                let mut parts = rest.split_whitespace();
+                let port = parts.next().unwrap();
+                let proto = parts.next().unwrap();
+                let payloads = parts.filter(|pt| *pt != "96").collect::<Vec<_>>();
+                lines.push(format!("m=video {port} {proto} 96 {}", payloads.join(" ")));
+                if !has_vp8 {
+                    lines.push("a=rtpmap:96 VP8/90000".to_owned());
+                }
+            } else {
+                lines.push(line.to_owned());
+            }
+        }
+        lines.join("\r\n") + "\r\n"
+    }
+
+    fn spawn_packet_pump(track: Arc<dyn TrackLocal>, payload_type: u8) {
         tokio::spawn(async move {
             let mut sequence_number: u16 = 0;
             let mut timestamp: u32 = 0;
@@ -499,17 +631,17 @@ mod cascade_cluster {
                 let packet = Packet {
                     header: Header {
                         version: 2,
-                        payload_type: 96,
+                        payload_type,
                         sequence_number,
                         timestamp,
                         ssrc: 0xca5cade0,
                         ..Default::default()
                     },
-                    // Minimal VP8 payload descriptor + dummy picture data;
-                    // the SFU forwards RTP without parsing the payload.
+                    // Dummy media payload; the SFU forwards RTP without
+                    // parsing the codec payload.
                     payload: vec![0x10, 0x80, 0x01, 0x02, 0x03, 0x04].into(),
                 };
-                if pump_track.write_rtp(packet).await.is_err() {
+                if track.write_rtp(packet).await.is_err() {
                     break;
                 }
                 sequence_number = sequence_number.wrapping_add(1);
@@ -517,7 +649,6 @@ mod cascade_cluster {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         });
-        (peer, track)
     }
 
     async fn whip_publish(cluster: &Cluster, alias: &str, stream: &str) -> Arc<dyn PeerConnection> {
@@ -1090,6 +1221,48 @@ mod cascade_cluster {
         .await;
 
         for peer in [publisher, direct_viewer, overflow_viewer, late_viewer] {
+            let _ = peer.close().await;
+        }
+    }
+
+    /// A push cascade can be requested as soon as the WHIP session is
+    /// connected, before the publisher's first RTP packet exposes the real
+    /// codec. The cascade offer must wait for that track instead of falling
+    /// back to VP8: otherwise an H264 publisher produces a Connected
+    /// destination peer that receives no RTP.
+    #[tokio::test]
+    async fn cascade_push_waits_for_h264_track_before_offering() {
+        init_test_environment();
+        let cluster = boot_cluster(CascadeMode::Push).await;
+        let stream = "delayed-h264-cascade";
+        let (publisher, publisher_track) =
+            whip_publish_with_codec(&cluster, "edge0", stream, "video/H264", false).await;
+        wait_liveman_sees(&cluster, stream).await;
+
+        // Fill the source node's direct-viewer slot without sending media.
+        let (direct_viewer, _) = whep_viewer(&cluster, stream, "direct-viewer").await;
+
+        // Let the overflow request start the cascade before exposing the
+        // H264 track. One second is intentionally much longer than the
+        // in-process cascade-control path and still keeps the test bounded.
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            spawn_packet_pump(publisher_track, 102);
+        });
+        let (overflow_viewer, packets) =
+            whep_viewer_with_packet_count(&cluster, stream, "overflow-viewer").await;
+
+        wait_until(
+            "H264 RTP crosses the cascade",
+            Duration::from_secs(10),
+            || {
+                let packets = packets.clone();
+                async move { packets.load(Ordering::Relaxed) > 0 }
+            },
+        )
+        .await;
+
+        for peer in [publisher, direct_viewer, overflow_viewer] {
             let _ = peer.close().await;
         }
     }

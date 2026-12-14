@@ -622,6 +622,7 @@ impl PeerForward {
     }
 
     #[cfg(any(
+        feature = "cascade",
         feature = "recorder",
         feature = "rtsp",
         feature = "target-rtp",
@@ -634,7 +635,7 @@ impl PeerForward {
     /// Snapshot of the current publish tracks (clone), for media taps that
     /// need per-track codec/subscribe handles (e.g. the RTP multicast
     /// target).
-    #[cfg(any(feature = "target-rtp", feature = "target-rtsp"))]
+    #[cfg(any(feature = "cascade", feature = "target-rtp", feature = "target-rtsp"))]
     pub(crate) async fn publish_tracks(&self) -> Vec<track::PublishTrackRemote> {
         self.internal.publish_tracks.read().await.clone()
     }
@@ -657,6 +658,15 @@ impl PeerForward {
     #[cfg(any(feature = "target-rtp", feature = "target-rtsp"))]
     pub(crate) async fn wait_for_publish_tracks(
         &self,
+    ) -> anyhow::Result<Vec<track::PublishTrackRemote>> {
+        self.wait_for_publish_tracks_with_timeout(std::time::Duration::from_secs(30))
+            .await
+    }
+
+    #[cfg(any(feature = "cascade", feature = "target-rtp", feature = "target-rtsp"))]
+    async fn wait_for_publish_tracks_with_timeout(
+        &self,
+        timeout: std::time::Duration,
     ) -> anyhow::Result<Vec<track::PublishTrackRemote>> {
         let mut rx = self.subscribe_tracks_change();
 
@@ -682,7 +692,7 @@ impl PeerForward {
 
             tokio::select! {
                 _ = rx.recv() => continue,
-                _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
+                _ = tokio::time::sleep(timeout) => {
                     anyhow::bail!("Timeout waiting for publish tracks");
                 }
             }
@@ -835,6 +845,15 @@ impl PeerForward {
         if let Some(session_id) = self.internal.active_cascade_push_session(&dst).await {
             return Ok(session_id);
         }
+
+        // A WHIP session becomes Connected before its first RTP packet
+        // exposes the codec actually selected by the publisher. Building a
+        // cascade offer from MediaInfo during that gap can pick the first
+        // advertised browser codec (usually VP8) even when the publisher is
+        // sending H264, yielding a Connected hop with zero media. Wait for
+        // the real tracks so the cascade offer is codec-exact.
+        self.wait_for_publish_tracks_with_timeout(std::time::Duration::from_secs(10))
+            .await?;
 
         let media_info = MediaInfo {
             _codec: vec![],
