@@ -45,7 +45,9 @@ pub enum SessionOutcome {
     Cancelled,
 }
 
-/// Per-session metrics, kind-agnostic. `nack_count`/`pli_count` are only
+/// Per-session metrics, kind-agnostic.
+/// `peer_created`/`sdp_exchanged`/`ice_connected`/`first_packet` are populated
+/// on the subscribe (whep) side, while `nack_count`/`pli_count` are only
 /// meaningful on the publish (whip) side.
 #[derive(Debug, Default, Clone)]
 pub struct SessionMetrics {
