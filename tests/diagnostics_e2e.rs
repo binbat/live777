@@ -229,6 +229,8 @@ async fn assert_whipsynth_probe(video_codec: &str, audio_codec: Option<&str>) {
         video_codec,
         "--ice-server",
         "",
+        "--ice-addr",
+        common::LOOPBACK_ICE_ADDR,
     ];
     if let Some(audio_codec) = audio_codec {
         publisher_args.extend(["--acodec", audio_codec]);
@@ -250,6 +252,8 @@ async fn assert_whipsynth_probe(video_codec: &str, audio_codec: Option<&str>) {
             "30",
             "--ice-server",
             "",
+            "--ice-addr",
+            common::LOOPBACK_ICE_ADDR,
         ],
     );
     let probe = tokio::time::timeout(Duration::from_secs(60), probe.output())
@@ -336,6 +340,8 @@ async fn whepprobe_reports_failure_without_media() {
             "5",
             "--ice-server",
             "",
+            "--ice-addr",
+            common::LOOPBACK_ICE_ADDR,
         ],
     );
     // The probe's own timeout is 5s; anything beyond 30s is a hung process.
@@ -417,6 +423,8 @@ async fn unresponsive_whep_http_respects_cli_timeout() {
                 "1",
                 "--ice-server",
                 "",
+                "--ice-addr",
+                common::LOOPBACK_ICE_ADDR,
             ],
         )
         .output(),
@@ -487,6 +495,8 @@ async fn setup_timeout_deletes_created_whep_session() {
                 "1",
                 "--ice-server",
                 "",
+                "--ice-addr",
+                common::LOOPBACK_ICE_ADDR,
             ],
         )
         .output(),

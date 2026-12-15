@@ -41,6 +41,7 @@ pub async fn from(
     cable_url: Option<String>,
     cable_label: String,
     ice_servers: Vec<RTCIceServer>,
+    ice_addrs: api::webrtc::IceClientAddrs,
 ) -> Result<()> {
     from_with_state(
         ct,
@@ -53,6 +54,7 @@ pub async fn from(
         cable_label,
         None,
         ice_servers,
+        ice_addrs,
     )
     .await
 }
@@ -69,6 +71,7 @@ pub async fn from_with_state(
     cable_label: String,
     state_tx: Option<watch::Sender<RTCPeerConnectionState>>,
     ice_servers: Vec<RTCIceServer>,
+    ice_addrs: api::webrtc::IceClientAddrs,
 ) -> Result<()> {
     info!("Starting WHEP session: {}", target_url);
 
@@ -96,6 +99,7 @@ pub async fn from_with_state(
         codec_info.clone(),
         webrtc::WhepPeerOptions {
             ice_servers,
+            ice_addrs,
             cable_label,
             ..Default::default()
         },
@@ -529,6 +533,7 @@ mod tests {
             None,
             "-".to_string(),
             Vec::new(),
+            api::webrtc::IceClientAddrs::loopback_udp(),
         ));
         tokio::time::timeout(Duration::from_secs(5), accepted_rx)
             .await

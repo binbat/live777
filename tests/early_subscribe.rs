@@ -47,12 +47,6 @@ static TRACING_INIT: Once = Once::new();
 
 fn init_liveion_test_environment() {
     TRACING_INIT.call_once(|| {
-        // Both WebRTC peers run in this process; pin ICE candidates to
-        // loopback so CI runners cannot choose an unroutable host interface.
-        unsafe {
-            std::env::set_var("LIVE777_WEBRTC_ICE_UDP_ADDRS", "127.0.0.1:0");
-        }
-
         let filter = std::env::var("RUST_LOG")
             .unwrap_or_else(|_| "live777=info,liveion=info,livetwo=info,libwish=info".to_string());
         let _ = tracing_subscriber::fmt()
@@ -123,7 +117,8 @@ async fn wait_connected(mut state_rx: watch::Receiver<RTCPeerConnectionState>) -
 async fn whep_subscribe_before_publish_with_codec_switch_receives_media() {
     init_liveion_test_environment();
 
-    let cfg = liveion::config::Config::default();
+    let mut cfg = liveion::config::Config::default();
+    cfg.webrtc.ice_addrs = vec!["udp://127.0.0.1:0".to_string()];
     let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
         .await
         .unwrap();
@@ -152,7 +147,7 @@ async fn whep_subscribe_before_publish_with_codec_switch_receives_media() {
         PeerConnectionBuilder::<SocketAddr>::new()
             .with_media_engine(sub_media_engine)
             .with_handler(sub_handler)
-            .with_udp_addrs(livetwo::utils::webrtc::ice_udp_addrs())
+            .with_udp_addrs(common::loopback_ice_udp_addrs())
             .with_configuration(RTCConfigurationBuilder::new().build())
             .build()
             .await
@@ -222,7 +217,7 @@ async fn whep_subscribe_before_publish_with_codec_switch_receives_media() {
         PeerConnectionBuilder::<SocketAddr>::new()
             .with_media_engine(pub_media_engine)
             .with_handler(pub_handler)
-            .with_udp_addrs(livetwo::utils::webrtc::ice_udp_addrs())
+            .with_udp_addrs(common::loopback_ice_udp_addrs())
             .with_configuration(RTCConfigurationBuilder::new().build())
             .build()
             .await

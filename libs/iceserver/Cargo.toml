@@ -24,8 +24,9 @@ anyhow = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
 reqwest = { workspace = true, features = ["json"], optional = true }
 clap = { workspace = true, features = ["derive"], optional = true }
+api = { path = "../api", optional = true }
 
 [features]
 coturn = ["dep:hmac", "dep:sha1", "dep:base64"]
 cloudflare = ["dep:anyhow", "dep:http", "dep:reqwest"]
-clap = ["dep:clap"]
+clap = ["dep:clap", "dep:api"]

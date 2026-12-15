@@ -146,6 +146,13 @@ collect_macos_sources() {
         }
         [[ ${seen} == *$'\n'"${formula}"$'\n'* ]] && continue
         seen+="${formula}"$'\n'
+        # The freshness check below requires the installed keg to match the
+        # current formula (`brew fetch` only downloads the latest source), so
+        # upgrade outdated kegs first — the macOS runner image ships
+        # pre-installed formulae (e.g. libgit2) that fall behind homebrew-core
+        # revision bumps. No-op when the keg is already current; an upgrade
+        # failure still surfaces at the version check below.
+        brew upgrade --formula "${formula}" || true
         prefix=$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$(brew --prefix "${formula}")")
         cache=$(brew --cache --formula --build-from-source "${formula}")
         if [[ ! -d ${cache} && ! -s ${cache} ]]; then

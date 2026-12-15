@@ -101,14 +101,14 @@ repository = "https://github.com/binbat/live777"
 
 [workspace.dependencies]
 async-trait = "0.1"
-webrtc = { version = "0.21.1", features = ["runtime-tokio"] }
-rtc = "0.21.1"
-rtc-ice = "0.21.1"
-rtc-interceptor = "0.21.1"
-rtc-rtcp = "0.21.1"
-rtc-rtp = "0.21.1"
-rtc-shared = "0.21.1"
-sdp = "0.17.2"
+webrtc = { version = "0.21.4", features = ["runtime-tokio"] }
+rtc = "0.21.4"
+rtc-ice = "0.21.4"
+rtc-interceptor = "0.21.4"
+rtc-rtcp = "0.21.4"
+rtc-rtp = "0.21.4"
+rtc-shared = "0.21.4"
+sdp = "0.17.4"
 
 axum = "0.8"
 axum-extra = "0.12"
@@ -132,11 +132,6 @@ uuid = { version = "1", features = ["v4", "fast-rng"] }
 url = "2.5"
 base64 = "0.22"
 tempfile = "3"
-
-[patch.crates-io]
-rtc-crypto = { git = "https://github.com/linkease/rtc.git", rev = "626796ad300408415726861aa8442906d8876c4d" }
-rtc-dtls = { git = "https://github.com/linkease/rtc.git", rev = "626796ad300408415726861aa8442906d8876c4d" }
-rtc-shared = { git = "https://github.com/linkease/rtc.git", rev = "626796ad300408415726861aa8442906d8876c4d" }
 
 [dev-dependencies]
 http = { workspace = true }

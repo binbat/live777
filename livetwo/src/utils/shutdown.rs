@@ -76,9 +76,7 @@ mod tests {
                     tokio_util::sync::CancellationToken::new(),
                     Arc::new(tokio::sync::Notify::new()),
                 ))
-                .with_udp_addrs(api::webrtc::resolve_webrtc_ice_udp_addrs(Some(vec![
-                    "127.0.0.1:0".to_string(),
-                ])))
+                .with_udp_addrs(vec!["127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()])
                 .with_configuration(RTCConfigurationBuilder::new().build())
                 .build()
                 .await

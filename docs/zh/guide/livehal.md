@@ -867,5 +867,5 @@ clock_rate = 90000
 ```
 
 - 用编码器统计行（`[V4l2M2mEncoder] stats: injected=…`）确认真实帧率：它按实际采集 fps 增长。
-- 播放器尽量与服务端同网段（host 候选 ICE，`ice_udp_addrs = ["auto"]`），避免中继绕行。
+- 播放器尽量与服务端同网段（host 候选 ICE，`ice_addrs = ["udp://auto"]`），避免中继绕行。
 - 浏览器 WHEP 客户端应在 POST 前完成 ICE 候选收集（完整 SDP offer）；纯 trickle 的客户端目前连不上——见 issue [#417](https://github.com/binbat/live777/issues/417)。

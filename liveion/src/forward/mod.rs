@@ -31,6 +31,9 @@ use tracing::trace;
     feature = "rtsp"
 ))]
 use tracing::warn;
+use webrtc::peer_connection::crypto::RTCCryptoProvider;
+use webrtc::peer_connection::transport::tcp_mux::TCPMux;
+use webrtc::peer_connection::transport::udp_mux::UDPMux;
 use webrtc::peer_connection::{
     PeerConnection, RTCIceCandidateInit, RTCIceServer, RTCPeerConnectionState,
     RTCSessionDescription,
@@ -166,12 +169,62 @@ pub struct VideoTrackInfo {
     pub ssrc: Option<u32>,
 }
 
+/// ICE and transport configuration for server-side peers and outgoing cascade peers.
+#[derive(Clone)]
+pub(crate) struct IceConfig {
+    pub ice_servers: Vec<RTCIceServer>,
+    pub ice_udp_addrs: Vec<SocketAddr>,
+    /// Per-connection binds for outgoing cascade peers. These never reuse a
+    /// server mux port, so multiple hops between the same two nodes remain
+    /// independent.
+    pub outgoing_ice: api::webrtc::IceClientAddrs,
+    /// Single shared UDP socket every server-side session multiplexes over
+    /// (fixed `udp://` port in `[webrtc] ice_addrs`); overrides `ice_udp_addrs`
+    /// when set.
+    pub udp_mux: Option<Arc<dyn UDPMux>>,
+    /// Per-connection ICE-TCP bind addresses (ephemeral `tcp://` port in
+    /// `[webrtc] ice_addrs`).
+    pub ice_tcp_addrs: Vec<SocketAddr>,
+    /// Single shared ICE-TCP listener every server-side session accepts on
+    /// (fixed `tcp://` port in `[webrtc] ice_addrs`); adds passive TCP host
+    /// candidates when set.
+    pub tcp_mux: Option<Arc<dyn TCPMux>>,
+    /// Shared crypto provider (reused with `UDPMuxDefault` when UDP muxed).
+    pub crypto_provider: Option<Arc<dyn RTCCryptoProvider>>,
+    /// Server-side sessions run as an ICE Lite agent (RFC 8445 section 2.7):
+    /// answer with `a=ice-lite`, respond to connectivity checks but never
+    /// initiate them, so trickled client candidates the server cannot use
+    /// (browser mDNS `*.local`) no longer break session setup.
+    pub ice_lite: bool,
+}
+
+impl IceConfig {
+    #[cfg(test)]
+    pub(crate) fn unmuxed(
+        ice_servers: Vec<RTCIceServer>,
+        ice_udp_addrs: Vec<SocketAddr>,
+        ice_lite: bool,
+    ) -> Self {
+        Self {
+            ice_servers,
+            outgoing_ice: api::webrtc::IceClientAddrs {
+                udp: ice_udp_addrs.clone(),
+                tcp: Vec::new(),
+            },
+            ice_udp_addrs,
+            udp_mux: None,
+            ice_tcp_addrs: Vec::new(),
+            tcp_mux: None,
+            crypto_provider: None,
+            ice_lite,
+        }
+    }
+}
+
 impl PeerForward {
     pub(crate) fn new(
         stream: impl ToString,
-        ice_server: Vec<RTCIceServer>,
-        ice_udp_addrs: Vec<SocketAddr>,
-        ice_lite: bool,
+        ice: IceConfig,
         cables: Arc<crate::stream::cable::CableHub>,
         strategy: api::strategy::Strategy,
         lifecycle_sender: broadcast::Sender<Event>,
@@ -183,9 +236,7 @@ impl PeerForward {
             cascade_push_locks: Default::default(),
             internal: Arc::new(PeerForwardInternal::new(
                 stream,
-                ice_server,
-                ice_udp_addrs,
-                ice_lite,
+                ice,
                 cables,
                 strategy,
                 lifecycle_sender,
@@ -475,8 +526,14 @@ impl PeerForward {
             .decide_publish_generation(&media_profile)
             .await;
 
-        let (peer, gather_complete, connection_state_rx) =
-            self.new_publish_peer(media_info).await?;
+        let (peer, gather_complete, connection_state_rx) = self
+            .internal
+            .new_publish_peer(
+                media_info,
+                Arc::downgrade(&self.internal),
+                internal::IceDirection::Outgoing,
+            )
+            .await?;
 
         // From here on the peer is not yet registered as a session, so any
         // failure must close it explicitly — nothing else will clean it up.
@@ -531,7 +588,11 @@ impl PeerForward {
         watch::Receiver<RTCPeerConnectionState>,
     )> {
         self.internal
-            .new_publish_peer(media_info, Arc::downgrade(&self.internal))
+            .new_publish_peer(
+                media_info,
+                Arc::downgrade(&self.internal),
+                internal::IceDirection::Server,
+            )
             .await
     }
 
@@ -862,8 +923,14 @@ impl PeerForward {
             has_data_channel: false,
         };
 
-        let (peer, gather_complete, connection_state_rx, session_id) =
-            self.new_subscription_peer(media_info.clone()).await?;
+        let (peer, gather_complete, connection_state_rx, session_id) = self
+            .internal
+            .new_subscription_peer(
+                media_info.clone(),
+                Arc::downgrade(&self.internal),
+                internal::IceDirection::Outgoing,
+            )
+            .await?;
 
         // From here on the peer is not yet registered as a session, so any
         // failure must close it explicitly — nothing else will clean it up.
@@ -927,7 +994,11 @@ impl PeerForward {
         String,
     )> {
         self.internal
-            .new_subscription_peer(media_info, Arc::downgrade(&self.internal))
+            .new_subscription_peer(
+                media_info,
+                Arc::downgrade(&self.internal),
+                internal::IceDirection::Server,
+            )
             .await
     }
 
@@ -1382,6 +1453,7 @@ mod test {
         rewrite_nat_1to1_host_candidates, sdp_has_ice_candidate,
         strip_unusable_remote_ice_candidates,
     };
+    use rtc::ice::mdns::MulticastDnsMode;
     use rtc::media_stream::MediaStreamTrack;
     use rtc::peer_connection::configuration::interceptor_registry::{
         configure_nack, configure_rtcp_reports, configure_simulcast_extension_headers,
@@ -1391,13 +1463,15 @@ mod test {
     use rtc::rtp_transceiver::rtp_sender::{
         RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
     };
+    use rtc::stun::message::{BINDING_SUCCESS, Message as StunMessage, Setter as StunSetter};
+    use rtc::stun::xoraddr::XorMappedAddress;
     use sdp::extmap::TRANSPORT_CC_URI;
     use std::sync::Arc;
     use webrtc::data_channel::DataChannel;
     use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
     use webrtc::peer_connection::{
         MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
-        RTCConfigurationBuilder, Registry,
+        RTCConfigurationBuilder, RTCIceServer, Registry, SettingEngineBuilder,
     };
 
     #[derive(Clone)]
@@ -1550,9 +1624,7 @@ a=end-of-candidates\r\n";
         };
         let forward = PeerForward::new(
             "server-cable-test",
-            vec![],
-            api::webrtc::resolve_webrtc_ice_udp_addrs(Some(vec!["127.0.0.1:0".to_owned()])),
-            true,
+            super::IceConfig::unmuxed(vec![], vec!["127.0.0.1:0".parse().unwrap()], true),
             std::sync::Arc::new(crate::stream::cable::CableHub::from_configs(&[cable])),
             api::strategy::Strategy::default(),
             tokio::sync::broadcast::channel(4).0,
@@ -1576,11 +1648,11 @@ a=end-of-candidates\r\n";
             !dc.ordered().await.unwrap(),
             "configured ordered=false lost"
         );
-        // Known limitation of the rtc accept path: the reliability parameter
-        // is not surfaced on the accepted side, even though it applies to the
-        // wire. Pinned here so an upstream fix turns this into a failure to
-        // revisit.
-        assert_eq!(dc.max_retransmits().await.unwrap(), None);
+        assert_eq!(
+            dc.max_retransmits().await.unwrap(),
+            Some(0),
+            "configured max_retransmits=0 lost"
+        );
 
         forward.remove_peer(session).await?;
         offer_peer.close().await?;
@@ -1609,9 +1681,7 @@ a=end-of-candidates\r\n";
 
         let forward = PeerForward::new(
             "cable-dedupe-test",
-            vec![],
-            api::webrtc::resolve_webrtc_ice_udp_addrs(Some(vec!["127.0.0.1:0".to_owned()])),
-            true,
+            super::IceConfig::unmuxed(vec![], vec!["127.0.0.1:0".parse().unwrap()], true),
             std::sync::Arc::new(crate::stream::cable::CableHub::from_configs(&[
                 crate::config::CableConfig::new("control"),
             ])),
@@ -1693,9 +1763,7 @@ a=end-of-candidates\r\n";
         let offer = offer_peer.create_offer(None).await?;
         let forward = PeerForward::new(
             "bwe-contract-test",
-            vec![],
-            api::webrtc::resolve_webrtc_ice_udp_addrs(Some(vec!["127.0.0.1:0".to_owned()])),
-            true,
+            super::IceConfig::unmuxed(vec![], vec!["127.0.0.1:0".parse().unwrap()], true),
             std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
             api::strategy::Strategy::default(),
             tokio::sync::broadcast::channel(4).0,
@@ -1778,9 +1846,7 @@ a=end-of-candidates\r\n";
         let (event_tx, mut event_rx) = tokio::sync::broadcast::channel(16);
         let forward = PeerForward::new(
             "lifecycle-test",
-            vec![],
-            api::webrtc::resolve_webrtc_ice_udp_addrs(Some(vec!["127.0.0.1:0".to_owned()])),
-            true,
+            super::IceConfig::unmuxed(vec![], vec!["127.0.0.1:0".parse().unwrap()], true),
             std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
             api::strategy::Strategy::default(),
             event_tx,
@@ -1922,9 +1988,7 @@ a=end-of-candidates\r\n";
     async fn confirm_orphan_teardown_empty_forward_is_orphan() {
         let forward = PeerForward::new(
             "orphan-empty",
-            vec![],
-            vec![],
-            true,
+            super::IceConfig::unmuxed(vec![], vec![], true),
             std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
             api::strategy::Strategy::default(),
             tokio::sync::broadcast::channel(4).0,
@@ -1941,9 +2005,7 @@ a=end-of-candidates\r\n";
     async fn confirm_orphan_teardown_virtual_publisher_keeps_stream() {
         let forward = PeerForward::new(
             "orphan-virtual",
-            vec![],
-            vec![],
-            true,
+            super::IceConfig::unmuxed(vec![], vec![], true),
             std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
             api::strategy::Strategy::default(),
             tokio::sync::broadcast::channel(4).0,
@@ -2022,9 +2084,7 @@ a=end-of-candidates\r\n";
         let (event_tx, mut event_rx) = tokio::sync::broadcast::channel(16);
         let forward = PeerForward::new(
             "replace-test",
-            vec![],
-            api::webrtc::resolve_webrtc_ice_udp_addrs(Some(vec!["127.0.0.1:0".to_owned()])),
-            true,
+            super::IceConfig::unmuxed(vec![], vec!["127.0.0.1:0".parse().unwrap()], true),
             std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
             api::strategy::Strategy::default(),
             event_tx,
@@ -2099,9 +2159,7 @@ a=end-of-candidates\r\n";
         };
         let forward = PeerForward::new(
             "no-override-test",
-            vec![],
-            api::webrtc::resolve_webrtc_ice_udp_addrs(Some(vec!["127.0.0.1:0".to_owned()])),
-            true,
+            super::IceConfig::unmuxed(vec![], vec!["127.0.0.1:0".parse().unwrap()], true),
             std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
             strategy,
             tokio::sync::broadcast::channel(4).0,
@@ -2136,9 +2194,7 @@ a=end-of-candidates\r\n";
     async fn cascade_pull_incumbent_is_not_displaced() -> crate::result::Result<()> {
         let forward = PeerForward::new(
             "cascade-incumbent-test",
-            vec![],
-            api::webrtc::resolve_webrtc_ice_udp_addrs(Some(vec!["127.0.0.1:0".to_owned()])),
-            true,
+            super::IceConfig::unmuxed(vec![], vec!["127.0.0.1:0".parse().unwrap()], true),
             std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
             api::strategy::Strategy::default(),
             tokio::sync::broadcast::channel(4).0,
@@ -2191,9 +2247,7 @@ a=end-of-candidates\r\n";
     async fn connecting_incumbents_are_not_replaced() -> crate::result::Result<()> {
         let forward = PeerForward::new(
             "cascade-connecting-incumbent-test",
-            vec![],
-            api::webrtc::resolve_webrtc_ice_udp_addrs(Some(vec!["127.0.0.1:0".to_owned()])),
-            true,
+            super::IceConfig::unmuxed(vec![], vec!["127.0.0.1:0".parse().unwrap()], true),
             std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
             api::strategy::Strategy::default(),
             tokio::sync::broadcast::channel(4).0,
@@ -2238,6 +2292,174 @@ a=end-of-candidates\r\n";
                 .is_none()
         );
         assert!(forward.internal.publish_is_some().await);
+        Ok(())
+    }
+
+    fn build_stun_binding_response(
+        req_bytes: &[u8],
+        peer: std::net::SocketAddr,
+    ) -> Option<Vec<u8>> {
+        let mut req = StunMessage::new();
+        req.raw = req_bytes.to_vec();
+        req.decode().ok()?;
+        let mut resp = StunMessage::new();
+        let setters: Vec<Box<dyn StunSetter>> = vec![
+            Box::new(req.transaction_id),
+            Box::new(BINDING_SUCCESS),
+            Box::new(XorMappedAddress {
+                ip: peer.ip(),
+                port: peer.port(),
+            }),
+        ];
+        resp.build(&setters).ok()?;
+        Some(resp.raw)
+    }
+
+    async fn spawn_mock_stun_server() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            while let Ok((len, peer)) = socket.recv_from(&mut buf).await {
+                if let Some(raw) = build_stun_binding_response(&buf[..len], peer) {
+                    let _ = socket.send_to(&raw, peer).await;
+                }
+            }
+        });
+        (addr, handle)
+    }
+
+    /// Regression for live777#499: a full-ICE answerer with an IPv6 host
+    /// address and credentials on a `stun:` entry must still complete
+    /// gathering quickly and include both `host` and `srflx` candidates in the
+    /// answer SDP.
+    #[tokio::test]
+    async fn peer_complete_gathers_srflx_with_ipv6_socket_and_credentials()
+    -> crate::result::Result<()> {
+        let (stun_addr, stun_task) = spawn_mock_stun_server().await;
+        let (offer_peer, offer) = new_offer_peer("ice-499-srflx").await?;
+
+        let mut udp_addrs: Vec<std::net::SocketAddr> = vec!["127.0.0.1:0".parse().unwrap()];
+        if std::net::UdpSocket::bind("[::1]:0").is_ok() {
+            udp_addrs.push("[::1]:0".parse().unwrap());
+        }
+
+        let config = RTCConfigurationBuilder::new()
+            .with_ice_servers(vec![RTCIceServer {
+                urls: vec![format!("stun:{stun_addr}")],
+                username: "u".to_owned(),
+                credential: "p".to_owned(),
+            }])
+            .build();
+
+        let setting_engine = SettingEngineBuilder::new()
+            .with_multicast_dns_mode(MulticastDnsMode::Disabled)
+            .with_lite(false)
+            .build();
+
+        let gather_complete = std::sync::Arc::new(tokio::sync::Notify::new());
+        let answer_peer: std::sync::Arc<dyn PeerConnection> = std::sync::Arc::new(
+            PeerConnectionBuilder::<std::net::SocketAddr>::new()
+                .with_media_engine(MediaEngine::default())
+                .with_setting_engine(setting_engine)
+                .with_handler(std::sync::Arc::new(GatherCompleteHandler(
+                    gather_complete.clone(),
+                )))
+                .with_configuration(config)
+                .with_udp_addrs(udp_addrs)
+                .build()
+                .await?,
+        );
+
+        let started = std::time::Instant::now();
+        let answer = super::peer_complete(offer, answer_peer.clone(), gather_complete).await?;
+
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "gathering should complete before the 3s fallback deadline, took {:?}:\n{}",
+            started.elapsed(),
+            answer.sdp
+        );
+        assert!(
+            answer.sdp.contains("typ host") && answer.sdp.contains("typ srflx"),
+            "expected answer SDP to include both host and srflx candidates:\n{}",
+            answer.sdp
+        );
+
+        answer_peer.close().await?;
+        offer_peer.close().await?;
+        stun_task.abort();
+        Ok(())
+    }
+
+    /// Regression for live777#499: a silent/black-holed TURN server must not
+    /// suppress `srflx` candidates gathered from a reachable STUN server.
+    #[tokio::test]
+    async fn peer_complete_preserves_srflx_when_another_server_is_silent()
+    -> crate::result::Result<()> {
+        let (stun_addr, stun_task) = spawn_mock_stun_server().await;
+        let silent_socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent_addr = silent_socket.local_addr().unwrap();
+        let silent_task = tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            while silent_socket.recv_from(&mut buf).await.is_ok() {}
+        });
+
+        let (offer_peer, offer) = new_offer_peer("ice-499-silent-turn").await?;
+
+        let config = RTCConfigurationBuilder::new()
+            .with_ice_servers(vec![
+                RTCIceServer {
+                    urls: vec![format!("stun:{stun_addr}")],
+                    username: String::new(),
+                    credential: String::new(),
+                },
+                RTCIceServer {
+                    urls: vec![format!("turn:{silent_addr}?transport=udp")],
+                    username: "u".to_owned(),
+                    credential: "p".to_owned(),
+                },
+            ])
+            .build();
+
+        let setting_engine = SettingEngineBuilder::new()
+            .with_multicast_dns_mode(MulticastDnsMode::Disabled)
+            .with_lite(false)
+            .build();
+
+        let gather_complete = std::sync::Arc::new(tokio::sync::Notify::new());
+        let answer_peer: std::sync::Arc<dyn PeerConnection> = std::sync::Arc::new(
+            PeerConnectionBuilder::<std::net::SocketAddr>::new()
+                .with_media_engine(MediaEngine::default())
+                .with_setting_engine(setting_engine)
+                .with_handler(std::sync::Arc::new(GatherCompleteHandler(
+                    gather_complete.clone(),
+                )))
+                .with_configuration(config)
+                .with_udp_addrs(vec!["127.0.0.1:0".parse().unwrap()])
+                .build()
+                .await?,
+        );
+
+        let started = std::time::Instant::now();
+        let answer = super::peer_complete(offer, answer_peer.clone(), gather_complete).await?;
+
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "peer_complete should be bounded by the 3s fallback deadline, took {:?}:\n{}",
+            started.elapsed(),
+            answer.sdp
+        );
+        assert!(
+            answer.sdp.contains("typ host") && answer.sdp.contains("typ srflx"),
+            "expected answer SDP to preserve host and srflx candidates despite silent TURN:\n{}",
+            answer.sdp
+        );
+
+        answer_peer.close().await?;
+        offer_peer.close().await?;
+        stun_task.abort();
+        silent_task.abort();
         Ok(())
     }
 }

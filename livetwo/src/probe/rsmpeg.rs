@@ -77,6 +77,7 @@ impl ProbeBackend for RsmpegProbe {
             codec_info.clone(),
             crate::whep::WhepPeerOptions {
                 ice_servers: config.ice_servers.clone(),
+                ice_addrs: config.ice_addrs.clone(),
                 setup_timeout: Some(config.timeout),
                 ..Default::default()
             },

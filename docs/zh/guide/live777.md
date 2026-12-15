@@ -112,7 +112,7 @@ url = "whep://edge-0:7777/whep/cam1"
 
 外出的 WHEP peer 使用服务器自己的 `[[ice_servers]]` 配置收集 ICE
 候选（默认为空——仅 host candidate，没有硬编码的 STUN 服务器），并使用
-`[webrtc] ice_udp_addrs` 绑定的 UDP 端口。
+`[webrtc] ice_addrs` 配置绑定的端口。
 
 链式 on-demand 拉流默认支持一跳：该源的 WHEP HTTP 请求最长等待
 `40000ms` 应答，可以覆盖自身最多挂起 `35000ms` 的上游（on-demand WHEP

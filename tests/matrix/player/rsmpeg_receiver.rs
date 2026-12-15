@@ -75,6 +75,7 @@ impl Player for RsmpegWhepReceiver {
             token: None,
             // Loopback test: host candidates suffice, no ICE servers needed.
             ice_servers: Vec::new(),
+            ice_addrs: crate::runner::loopback_ice_addrs(),
         };
 
         let backend = RsmpegProbe {

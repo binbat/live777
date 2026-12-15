@@ -33,7 +33,7 @@ provides the embedded WebUIs.
 
 - **Rust** — edition 2024, workspace version `0.9.0`; Tokio async runtime.
 - **HTTP/API layer** — Axum, `tower-http` (CORS, tracing).
-- **WebRTC stack** — `webrtc`/`rtc-*` crates, release `0.21.1` from crates.io.
+- **WebRTC stack** — `webrtc`/`rtc-*` crates, release `0.21.4` from crates.io.
 - **Web UI** — Vite, Vue 3, Tailwind CSS, DaisyUI, TypeScript.
 - **Package manager** — pnpm 12.16.1 (workspace covers `web/*`).
 - **Storage** — OpenDAL for object/FS storage; Sea-ORM + SQLite (or Postgres)
@@ -217,6 +217,22 @@ liveman's `extra_ice` are empty unless configured, so an out-of-the-box
 deployment is LAN-only (host candidates only, no STUN/TURN advertised to
 clients via Link headers).
 
+`[webrtc] ice_addrs` uses `[udp://|tcp://](<ip>:<port>|auto)` (bare entries or
+`"auto"` default to UDP) to unify per-connection binds and single-port muxing:
+- `"udp://auto"` or port `0` (e.g. `["udp://auto"]`, `["udp://127.0.0.1:0"]`):
+  each session binds its own ephemeral socket/listener (`with_udp_addrs` /
+  `with_tcp_addrs`).
+- A fixed non-zero port (e.g. `["udp://0.0.0.0:8189"]`, `["tcp://0.0.0.0:8189"]`):
+  `Manager::new` binds one process-wide `UDPMuxDefault` / `TCPMuxDefault` at
+  startup and passes `PeerConnectionBuilder::with_udp_mux` / `with_tcp_mux`
+  instead (SRS/mediamtx single-port mode). UDP-muxed sessions gather host
+  candidates only.
+- `udp://` is enabled by default and `tcp://` is opt-in; omit `udp://` (e.g.
+  `["tcp://0.0.0.0:8189"]`) for TCP-only mode, or include both on the same port
+  number (`["udp://0.0.0.0:8189", "tcp://0.0.0.0:8189"]`). Outgoing WHEP pull
+  sources and cascade peers derive ephemeral `:0` binds per protocol so they
+  never collide with a server mux or with other hops between the same nodes.
+
 ## Code Organization
 
 - Rust crate source lives in `src/` or `<crate>/src/`.
@@ -313,8 +329,10 @@ Integration test binaries in `tests/`:
 
 Notes:
 
-- Tests that create local WebRTC peers set
-  `LIVE777_WEBRTC_ICE_UDP_ADDRS=127.0.0.1:0` to force loopback ICE candidates.
+- Tests that create local WebRTC peers pin `[webrtc] ice_addrs = ["udp://127.0.0.1:0"]`
+  on `liveion` configs and pass loopback addresses to `livetwo` peer options
+  (or `--ice-addr udp://127.0.0.1:0` on client tools) to force loopback ICE
+  candidates.
 - The source-side UDP cable cases in `tests/channel.rs` require the `source`
   feature. Default-feature runs skip those cases; CI feature-set runs must
   include `source` (directly or through `source-all`) to exercise them.

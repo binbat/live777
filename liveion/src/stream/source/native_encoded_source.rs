@@ -844,9 +844,7 @@ mod tests {
 
         let forward = PeerForward::new(
             "mic-inject",
-            vec![],
-            vec![],
-            true,
+            crate::forward::IceConfig::unmuxed(vec![], vec![], true),
             std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
             api::strategy::Strategy::default(),
             broadcast::channel(4).0,

@@ -290,11 +290,12 @@ impl WhepSource {
             codec_info.clone(),
             livetwo::whep::WhepPeerOptions {
                 ice_servers: ctx.net.ice_servers.clone(),
-                ice_udp_addrs: ctx.net.ice_udp_addrs.clone(),
+                ice_addrs: ctx.net.ice_addrs.clone(),
                 // Pure pull: no need to join the upstream's WHEP control group.
                 control_channel: false,
                 cable_label: String::new(),
                 setup_timeout: None,
+                progress: None,
             },
             None,
             None,
