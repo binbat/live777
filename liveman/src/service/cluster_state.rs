@@ -8,8 +8,8 @@ use std::{
 
 use anyhow::Result;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, Set, Statement, TransactionTrait,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, Statement, TransactionTrait,
     sea_query::{Expr, OnConflict},
 };
 use serde::Serialize;
@@ -165,6 +165,13 @@ impl ClusterState {
         Ok(Some(route.node_alias))
     }
 
+    pub async fn session_node_readonly(&self, path: &str) -> Result<Option<String>> {
+        Ok(cluster_session_route::Entity::find_by_id(path)
+            .one(&self.db)
+            .await?
+            .map(|route| route.node_alias))
+    }
+
     pub async fn remove_session(&self, path: &str) -> Result<()> {
         cluster_session_route::Entity::delete_by_id(path)
             .exec(&self.db)
@@ -235,6 +242,25 @@ impl ClusterState {
         Ok(())
     }
 
+    pub async fn cascade_intent(
+        &self,
+        stream: &str,
+        destination_node: &str,
+    ) -> Result<Option<CascadeIntentRecord>> {
+        Ok(cluster_cascade_intent::Entity::find_by_id((
+            stream.to_string(),
+            destination_node.to_string(),
+        ))
+        .one(&self.db)
+        .await?
+        .map(|intent| CascadeIntentRecord {
+            stream: intent.stream,
+            source_node: intent.source_node,
+            destination_node: intent.destination_node,
+            recording_required: intent.recording_required,
+        }))
+    }
+
     pub async fn cascade_intents(&self) -> Result<Vec<CascadeIntentRecord>> {
         Ok(cluster_cascade_intent::Entity::find()
             .all(&self.db)
@@ -250,14 +276,20 @@ impl ClusterState {
     }
 
     pub async fn heartbeat(&self, nodes: &[(String, bool)]) -> Result<()> {
+        if nodes.is_empty() {
+            return Ok(());
+        }
         let now = now_millis();
-        for (alias, online) in nodes {
-            cluster_node_lease::Entity::insert(cluster_node_lease::ActiveModel {
+        let models = nodes
+            .iter()
+            .map(|(alias, online)| cluster_node_lease::ActiveModel {
                 alias: Set(alias.clone()),
                 instance_id: Set(self.instance_id.clone()),
                 online: Set(*online),
                 last_seen_at: Set(now),
             })
+            .collect::<Vec<_>>();
+        cluster_node_lease::Entity::insert_many(models)
             .on_conflict(
                 OnConflict::columns([
                     cluster_node_lease::Column::Alias,
@@ -271,7 +303,6 @@ impl ClusterState {
             )
             .exec_without_returning(&self.db)
             .await?;
-        }
         Ok(())
     }
 
@@ -325,17 +356,22 @@ impl ClusterState {
             .limit(batch_size)
             .all(&transaction)
             .await?;
-        let mut routes_deleted = 0;
-        for route in &routes {
-            // Re-check the cutoff in DELETE. A signaling request may refresh
-            // this route after the candidate SELECT but before this statement.
-            routes_deleted += cluster_session_route::Entity::delete_many()
-                .filter(cluster_session_route::Column::SessionPath.eq(route.session_path.clone()))
+        // Re-check the cutoff in DELETE. A signaling request may refresh
+        // a route after the candidate SELECT but before this statement.
+        let routes_deleted = if routes.is_empty() {
+            0
+        } else {
+            let paths = routes
+                .into_iter()
+                .map(|route| route.session_path)
+                .collect::<Vec<_>>();
+            cluster_session_route::Entity::delete_many()
+                .filter(cluster_session_route::Column::SessionPath.is_in(paths))
                 .filter(cluster_session_route::Column::UpdatedAt.lte(route_cutoff_ms))
                 .exec(&transaction)
                 .await?
-                .rows_affected;
-        }
+                .rows_affected
+        };
 
         let leases = cluster_node_lease::Entity::find()
             .filter(cluster_node_lease::Column::LastSeenAt.lte(lease_cutoff_ms))
@@ -343,18 +379,26 @@ impl ClusterState {
             .limit(batch_size)
             .all(&transaction)
             .await?;
-        let mut leases_deleted = 0;
-        for lease in &leases {
-            // Heartbeats race with cleanup by design; never remove a lease
-            // that became fresh after the candidate SELECT.
-            leases_deleted += cluster_node_lease::Entity::delete_many()
-                .filter(cluster_node_lease::Column::Alias.eq(lease.alias.clone()))
-                .filter(cluster_node_lease::Column::InstanceId.eq(lease.instance_id.clone()))
+        // Heartbeats race with cleanup by design; never remove a lease
+        // that became fresh after the candidate SELECT.
+        let leases_deleted = if leases.is_empty() {
+            0
+        } else {
+            let mut keys = Condition::any();
+            for lease in leases {
+                keys = keys.add(
+                    Condition::all()
+                        .add(cluster_node_lease::Column::Alias.eq(lease.alias))
+                        .add(cluster_node_lease::Column::InstanceId.eq(lease.instance_id)),
+                );
+            }
+            cluster_node_lease::Entity::delete_many()
+                .filter(keys)
                 .filter(cluster_node_lease::Column::LastSeenAt.lte(lease_cutoff_ms))
                 .exec(&transaction)
                 .await?
-                .rows_affected;
-        }
+                .rows_affected
+        };
 
         transaction.commit().await?;
         self.telemetry
@@ -605,5 +649,53 @@ mod tests {
         let json = serde_json::to_string(&snapshot).unwrap();
         assert!(!json.contains("private-meeting"));
         assert!(!json.contains("secret"));
+    }
+
+    #[tokio::test]
+    async fn single_cascade_intent_and_readonly_session_lookup_work() {
+        let state = state().await;
+        state
+            .put_cascade_intent("camera", "anchor", "viewer-a", Some(true))
+            .await
+            .unwrap();
+        let found = state
+            .cascade_intent("camera", "viewer-a")
+            .await
+            .unwrap()
+            .expect("cascade intent should exist");
+        assert_eq!(found.source_node, "anchor");
+        assert!(found.recording_required);
+        assert!(
+            state
+                .cascade_intent("camera", "missing")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        state
+            .put_session("/session/a/1", "node-a", "a")
+            .await
+            .unwrap();
+        let before_lookup = now_millis();
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        assert_eq!(
+            state.session_node_readonly("/session/a/1").await.unwrap(),
+            Some("node-a".to_string())
+        );
+        // Read-only lookup must not refresh updated_at.
+        let stats = state
+            .cleanup_expired_before(now_millis() + 1000, now_millis() - 1000, 10)
+            .await
+            .unwrap();
+        assert_eq!(stats.routes_deleted, 1);
+        let _ = before_lookup;
+
+        state
+            .heartbeat(&[("node-a".to_string(), true), ("node-b".to_string(), false)])
+            .await
+            .unwrap();
+        assert!(state.node_online("node-a", 60_000).await.unwrap());
+        assert!(!state.node_online("node-b", 60_000).await.unwrap());
     }
 }

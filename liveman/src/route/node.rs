@@ -97,6 +97,10 @@ pub async fn update_state(
     Json(update): Json<StateUpdate>,
 ) -> Result<Json<Node>> {
     state
+        .storage
+        .server_by_alias(&alias)
+        .map_err(|_| AppError::UnknownNode)?;
+    state
         .cluster
         .set_node_accepting(&alias, update.accepting)
         .await?;

@@ -359,6 +359,14 @@ impl Storage {
         servers.retain(|s| nodes.get(&s.alias).map(|n| n.online).unwrap_or(false));
     }
 
+    /// Drop draining nodes from unpinned placement/cascade candidate lists.
+    /// Explicitly pinned routes bypass this filter so existing meetings keep
+    /// working while a node drains.
+    pub fn filter_accepting(&self, servers: &mut Vec<Server>) {
+        let nodes = self.list.read().unwrap();
+        servers.retain(|s| nodes.get(&s.alias).map(|n| n.accepting).unwrap_or(false));
+    }
+
     pub async fn nodes(&mut self) -> Vec<Server> {
         self.update().await;
         self.get_cluster()
@@ -668,6 +676,80 @@ impl Storage {
         self.cascade_notify.notify_one();
     }
 
+    /// Insert or update an explicit control-plane cascade intent, marking fresh
+    /// demand and applying `recording_required` when supplied.
+    pub fn cascade_intent_upsert(
+        &self,
+        stream: String,
+        src: String,
+        dst: String,
+        recording_required: Option<bool>,
+    ) {
+        let mut intents = self.cascade_intents.write().unwrap();
+        let key = (stream.clone(), dst.clone());
+        match intents.get_mut(&key) {
+            Some(intent) => {
+                intent.src = src;
+                intent.idle_since = None;
+                intent.was_healthy = false;
+                intent.next_attempt = Instant::now();
+                if let Some(required) = recording_required {
+                    intent.recording_required = required;
+                }
+            }
+            None => {
+                intents.insert(
+                    key,
+                    CascadeIntent::new(stream, src, dst)
+                        .with_recording_required(recording_required.unwrap_or(false)),
+                );
+            }
+        }
+        drop(intents);
+        self.cascade_notify.notify_one();
+    }
+
+    /// Converge the local cascade-intent cache from shared cluster state,
+    /// preserving runtime progress while keeping `src` and `recording_required`
+    /// synchronized across replicas.
+    pub fn cascade_intent_sync(
+        &self,
+        stream: String,
+        src: String,
+        dst: String,
+        recording_required: bool,
+    ) {
+        let mut notify = false;
+        let mut intents = self.cascade_intents.write().unwrap();
+        let key = (stream.clone(), dst.clone());
+        match intents.get_mut(&key) {
+            Some(intent) => {
+                intent.src = src;
+                if intent.recording_required != recording_required {
+                    intent.recording_required = recording_required;
+                    if recording_required {
+                        intent.idle_since = None;
+                        intent.was_healthy = false;
+                        intent.next_attempt = Instant::now();
+                        notify = true;
+                    }
+                }
+            }
+            None => {
+                intents.insert(
+                    key,
+                    CascadeIntent::new(stream, src, dst)
+                        .with_recording_required(recording_required),
+                );
+                notify = true;
+            }
+        }
+        drop(intents);
+        if notify {
+            self.cascade_notify.notify_one();
+        }
+    }
+
     pub fn cascade_intents(&self) -> Vec<CascadeIntent> {
         self.cascade_intents
             .read()
@@ -726,10 +808,13 @@ impl Storage {
         let node = nodes
             .get_mut(alias)
             .ok_or_else(|| anyhow!("node not found"))?;
+        let changed = node.accepting != accepting;
         node.accepting = accepting;
         let result = node.clone();
         drop(nodes);
-        self.notify_change();
+        if changed {
+            self.notify_change();
+        }
         Ok(result)
     }
 
@@ -920,5 +1005,51 @@ mod tests {
         storage.cascade_intent_remove("camera", "viewer-a");
         assert!(storage.cascade_intent_get("camera", "viewer-a").is_none());
         assert!(storage.cascade_intent_get("camera", "viewer-b").is_some());
+    }
+
+    #[test]
+    fn cascade_intent_sync_preserves_and_updates_recording_lease_and_source() {
+        let storage = Storage::new(reqwest::Client::new());
+        storage.cascade_intent_sync("camera".into(), "anchor-a".into(), "viewer-a".into(), true);
+        let synced = storage.cascade_intent_get("camera", "viewer-a").unwrap();
+        assert_eq!(synced.src, "anchor-a");
+        assert!(synced.recording_required);
+
+        storage.cascade_intent_sync("camera".into(), "anchor-b".into(), "viewer-a".into(), false);
+        let updated = storage.cascade_intent_get("camera", "viewer-a").unwrap();
+        assert_eq!(updated.src, "anchor-b");
+        assert!(!updated.recording_required);
+    }
+
+    #[test]
+    fn filter_accepting_skips_draining_nodes() {
+        let storage = Storage::new(reqwest::Client::new());
+        {
+            let nodes = storage.get_map_nodes_mut();
+            let mut map = nodes.write().unwrap();
+            map.insert(
+                "accepting".to_string(),
+                Node::new(
+                    String::new(),
+                    NodeKind::Static,
+                    "http://127.0.0.1:7780".to_string(),
+                    UpdateMode::Poll,
+                ),
+            );
+            let mut draining = Node::new(
+                String::new(),
+                NodeKind::Static,
+                "http://127.0.0.1:7781".to_string(),
+                UpdateMode::Poll,
+            );
+            draining.accepting = false;
+            map.insert("draining".to_string(), draining);
+        }
+
+        let mut servers = storage.get_cluster();
+        assert_eq!(servers.len(), 2);
+        storage.filter_accepting(&mut servers);
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].alias, "accepting");
     }
 }

@@ -46,8 +46,8 @@ cors = ["*"]
 # [extra_ice.coturn]
 # Coturn must use: --use-auth-secret
 # The secret is: --static-auth-secret=live777
-# Iceway compatibility mode uses this same section unchanged: point the URLs
-# at iceway-turn and put the same secret in iceway-turn --auth-secret-file.
+# Any TURN server compatible with coturn's HMAC static-auth-secret scheme uses
+# this same section unchanged.
 # secret = "live777"
 # urls = [
 #     "stun:coturn.22333.fun:3478",
@@ -167,7 +167,7 @@ enabled = false
 # drains the node: existing explicitly pinned streams and sessions continue.
 # accepting = true
 # Optional aggregate PeerConnection admission limit advertised to external
-# schedulers such as WOOM. Liveman reports current usage in GET /api/nodes/.
+# schedulers. Liveman reports current usage in GET /api/nodes/.
 # max_peer_connections = 2000
 # Per-stream subscriber capacity for WHEP routing and cascade target
 # selection (absent = unlimited). This is a liveman-side scheduling policy;

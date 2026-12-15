@@ -58,24 +58,12 @@ pub async fn put_intent(
             request.recording_required,
         )
         .await?;
-    if state
-        .storage
-        .cascade_intent_get(&stream, &destination)
-        .is_none()
-    {
-        state.storage.cascade_intent_insert(CascadeIntent::new(
-            stream.clone(),
-            request.source_node,
-            destination.clone(),
-        ));
-    } else {
-        state.storage.cascade_intent_demand(&stream, &destination);
-    }
-    if let Some(required) = request.recording_required {
-        state
-            .storage
-            .cascade_intent_recording_required(&stream, &destination, required);
-    }
+    state.storage.cascade_intent_upsert(
+        stream,
+        request.source_node,
+        destination,
+        request.recording_required,
+    );
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -102,7 +90,15 @@ pub async fn wait_for_destination_stream(state: &mut AppState, stream: &str, des
         .cascade_intent_get(stream, destination)
         .is_none()
     {
-        return;
+        let Ok(Some(intent)) = state.cluster.cascade_intent(stream, destination).await else {
+            return;
+        };
+        state.storage.cascade_intent_sync(
+            intent.stream,
+            intent.source_node,
+            intent.destination_node,
+            intent.recording_required,
+        );
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
@@ -161,6 +157,7 @@ pub async fn cascade_new_node(
 
     let mut all = state.storage.nodes().await;
     state.storage.filter_online(&mut all);
+    state.storage.filter_accepting(&mut all);
     let set_all: HashSet<Server> = all.into_iter().collect();
     let set_src: HashSet<Server> = nodes.clone().into_iter().collect();
 

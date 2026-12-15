@@ -730,13 +730,14 @@ impl PeerForward {
         timeout: std::time::Duration,
     ) -> anyhow::Result<Vec<track::PublishTrackRemote>> {
         let mut rx = self.subscribe_tracks_change();
+        let deadline = tokio::time::Instant::now() + timeout;
 
         loop {
-            let (expected_video, expected_audio) = self
-                .internal
-                .negotiated_publish_track_counts()
-                .await
-                .unwrap_or((0, 0));
+            let negotiated = self.internal.negotiated_publish_track_counts().await;
+            if negotiated == Some((0, 0)) {
+                return Ok(self.publish_tracks().await);
+            }
+            let (expected_video, expected_audio) = negotiated.unwrap_or((0, 0));
 
             let tracks = self.publish_tracks().await;
             let video = tracks
@@ -753,7 +754,7 @@ impl PeerForward {
 
             tokio::select! {
                 _ = rx.recv() => continue,
-                _ = tokio::time::sleep(timeout) => {
+                _ = tokio::time::sleep_until(deadline) => {
                     anyhow::bail!("Timeout waiting for publish tracks");
                 }
             }
@@ -1128,6 +1129,9 @@ fn rewrite_nat_1to1_host_candidates(sdp: &str, external_ips: &[String]) -> Strin
             else {
                 return line.to_owned();
             };
+            if candidate_ip.is_loopback() {
+                return line.to_owned();
+            }
             let replacement = if candidate_ip.is_ipv4() {
                 external_v4.as_ref()
             } else {
@@ -1575,6 +1579,8 @@ a=end-of-candidates";
 a=candidate:1 1 udp 2130706431 10.6.0.4 53151 typ host\r\n\
 a=candidate:2 1 udp 2130706431 fd00::4 53152 typ host\r\n\
 a=candidate:3 1 udp 1694498815 203.0.113.8 3478 typ srflx raddr 10.6.0.4 rport 53151\r\n\
+a=candidate:4 1 udp 2130706431 127.0.0.1 53153 typ host\r\n\
+a=candidate:5 1 udp 2130706431 ::1 53154 typ host\r\n\
 a=end-of-candidates\r\n";
 
         let rewritten = rewrite_nat_1to1_host_candidates(
@@ -1585,6 +1591,8 @@ a=end-of-candidates\r\n";
         assert!(rewritten.contains("139.155.152.145 53151 typ host"));
         assert!(rewritten.contains("2001:db8::145 53152 typ host"));
         assert!(rewritten.contains("203.0.113.8 3478 typ srflx raddr 10.6.0.4"));
+        assert!(rewritten.contains("127.0.0.1 53153 typ host"));
+        assert!(rewritten.contains("::1 53154 typ host"));
         assert!(!rewritten.contains("10.6.0.4 53151 typ host"));
     }
 

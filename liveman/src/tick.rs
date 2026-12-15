@@ -212,17 +212,12 @@ async fn sync_shared_cascade_intents(state: &AppState) -> Result<()> {
         .map(|intent| (intent.stream.clone(), intent.destination_node.clone()))
         .collect();
     for intent in shared {
-        if state
-            .storage
-            .cascade_intent_get(&intent.stream, &intent.destination_node)
-            .is_none()
-        {
-            state.storage.cascade_intent_insert(CascadeIntent::new(
-                intent.stream,
-                intent.source_node,
-                intent.destination_node,
-            ));
-        }
+        state.storage.cascade_intent_sync(
+            intent.stream,
+            intent.source_node,
+            intent.destination_node,
+            intent.recording_required,
+        );
     }
     for intent in state.storage.cascade_intents() {
         if !desired.contains(&(intent.stream.clone(), intent.dst.clone())) {

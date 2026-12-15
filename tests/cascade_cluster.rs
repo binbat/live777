@@ -345,7 +345,7 @@ mod cascade_cluster {
         let mut media_engine = MediaEngine::default();
         media_engine.register_default_codecs().unwrap();
         let registry = register_default_interceptors(Registry::new(), &mut media_engine).unwrap();
-        let registry = registry.with(Slot::from(1000), KeyframeFeedbackToApplication::new());
+        let registry = registry.with(Slot::from(20_000), KeyframeFeedbackToApplication::new());
         let peer: Arc<dyn PeerConnection> = Arc::new(
             PeerConnectionBuilder::<SocketAddr>::new()
                 .with_media_engine(media_engine)
@@ -1525,8 +1525,8 @@ mod cascade_cluster {
     }
 
     /// A designated recording node is an independent consumer of a cascade.
-    /// Losing the last WHEP viewer must not reap that hop until WOOM releases
-    /// the durable recording lease.
+    /// Losing the last WHEP viewer must not reap that hop until the control plane
+    /// releases the durable recording lease.
     #[tokio::test]
     async fn recording_lease_keeps_a_viewerless_cascade_alive() {
         init_test_environment();

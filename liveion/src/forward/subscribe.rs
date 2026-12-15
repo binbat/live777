@@ -201,10 +201,10 @@ impl SubscribeRTCPeerConnection {
                     };
                     if publish_rtcp_sender.send((message, mapped_ssrc)).is_err() {
                         debug!(
-                            "[{}] [{}] {} keyframe feedback relay stopped for source ssrc {}",
+                            "[{}] [{}] {} keyframe feedback relay has no active publisher receiver for source ssrc {}",
                             stream, id, kind, mapped_ssrc
                         );
-                        return;
+                        continue;
                     }
                     debug!(
                         "[{}] [{}] {} relayed downstream keyframe feedback to source ssrc {}",

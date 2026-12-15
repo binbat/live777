@@ -456,9 +456,9 @@ async fn pinned_whip_and_session_never_cross_nodes() {
         assert_eq!(response.status(), StatusCode::CREATED);
         assert_eq!(response.headers()["x-upstream-node"], "a");
     }
-    // WOOM preserves its public /whip route and pins Liveman through the
-    // existing nodes query parameter. Keep this compatibility seam as strict
-    // as the explicit control-plane route above.
+    // External callers may keep the public /whip route and pin Liveman through
+    // the existing nodes query parameter. Keep this compatibility seam as
+    // strict as the explicit control-plane route above.
     for _ in 0..50 {
         let response = client
             .post(format!("http://{liveman}/whip/test?nodes=a"))
@@ -553,6 +553,32 @@ async fn drain_stops_new_placement_but_keeps_pinned_signaling_available() {
     assert_eq!(state["accepting"], false);
     assert_eq!(state["draining"], true);
 
+    // Unknown node aliases must fail with 404 without leaving policy rows.
+    let unknown_drain = client
+        .put(format!("http://{liveman}/api/nodes/missing/state"))
+        .json(&serde_json::json!({"accepting": false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown_drain.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        unknown_drain.json::<Value>().await.unwrap()["code"],
+        "unknown_node"
+    );
+
+    // Unpinned placement skips draining nodes, while pinned signaling continues.
+    let unpinned = client
+        .post(format!("http://{liveman}/whip/new-unpinned"))
+        .body("offer")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unpinned.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        unpinned.json::<Value>().await.unwrap()["code"],
+        "no_available_node"
+    );
+
     // Drain affects new meeting placement, not a meeting already pinned to
     // the node. Liveman cannot infer that lifecycle itself, so the pinned
     // signaling route remains available.
@@ -564,4 +590,79 @@ async fn drain_stops_new_placement_but_keeps_pinned_signaling_available() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::CREATED);
     assert_eq!(calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn pinned_whep_query_never_cascades_to_another_node() {
+    let listener_a = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .unwrap();
+    let addr_a = listener_a.local_addr().unwrap();
+    let full_stream = vec![api::response::Stream {
+        id: "room".to_string(),
+        created_at: 1,
+        provisioned: false,
+        on_demand: false,
+        codecs: Vec::new(),
+        cables: Vec::new(),
+        publish: api::response::PubSub {
+            leave_at: 0,
+            sessions: vec![api::response::Session {
+                id: "pub-1".to_string(),
+                created_at: 1,
+                leave_at: 0,
+                state: api::response::RTCPeerConnectionState::Connected,
+                cascade: None,
+                has_data_channel: false,
+                stats: Default::default(),
+            }],
+        },
+        subscribe: api::response::PubSub {
+            leave_at: 0,
+            sessions: vec![api::response::Session {
+                id: "sub-1".to_string(),
+                created_at: 1,
+                leave_at: 0,
+                state: api::response::RTCPeerConnectionState::Connected,
+                cascade: None,
+                has_data_channel: false,
+                stats: Default::default(),
+            }],
+        },
+        stats: Default::default(),
+        stats_scope: Default::default(),
+    }];
+    let app_a = Router::new().route(
+        "/api/streams/",
+        get(move || {
+            let body = full_stream.clone();
+            async move { axum::Json(body) }
+        }),
+    );
+    tokio::spawn(async move {
+        axum::serve(listener_a, app_a).await.unwrap();
+    });
+
+    let (addr_b, calls_b) = boot_upstream("b", "token-b").await;
+    let mut node_a = node("a", addr_a, "token-a");
+    node_a.sub_max = Some(1);
+    let mut node_b = node("b", addr_b, "token-b");
+    node_b.sub_max = Some(10);
+
+    let (liveman, _shutdown) = boot_liveman(vec![node_a, node_b]).await;
+    let client = reqwest::Client::new();
+    wait_for_nodes(&client, liveman).await;
+
+    let response = client
+        .post(format!("http://{liveman}/whep/room?nodes=a"))
+        .body("offer")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["code"],
+        "no_available_node"
+    );
+    assert!(calls_b.lock().unwrap().is_empty());
 }

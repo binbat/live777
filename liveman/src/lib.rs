@@ -319,7 +319,7 @@ where
         let storage = app_state.storage.clone();
         let cancel = cancel.clone();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(1));
+            let mut interval = tokio::time::interval(Duration::from_secs(2));
             loop {
                 tokio::select! {
                     _ = cancel.cancelled() => return,

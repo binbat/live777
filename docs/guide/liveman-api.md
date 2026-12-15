@@ -151,13 +151,49 @@ configuration when a drain must survive a restart in that mode.
 
 ## Explicit node pinning
 
-WOOM keeps its browser-facing routes unchanged and pins internal requests with
-`POST /whip/{stream}?nodes={alias}` and `POST /whep/{stream}?nodes={alias}`.
-Liveman filters strictly to that node and records the returned session route;
-it never silently forwards the meeting to another node. Control-plane callers
-may equivalently use `POST /api/whip/{alias}/{stream}` and
-`POST /api/whep/{alias}/{stream}`. The explicit form reports typed errors:
+External schedulers can keep browser-facing routes unchanged and pin internal
+requests with `POST /whip/{stream}?nodes={alias}` and
+`POST /whep/{stream}?nodes={alias}`. Liveman filters strictly to that node and
+records the returned session route; it never silently forwards or cascades the
+meeting to another node (if the pinned node is full, unhealthy, or lacks the
+stream, Liveman returns `no_available_node` or `resource_not_found`).
+Control-plane callers may equivalently use `POST /api/whip/{alias}/{stream}`
+and `POST /api/whep/{alias}/{stream}`. The explicit form reports typed errors:
 `unknown_node` (404), `node_unhealthy` (503) and `upstream_unavailable` (502).
+
+## Cluster state & explicit cascades
+
+### Cluster state lifecycle snapshot
+
+`GET /api/cluster-state`
+
+Returns aggregate counts and cleanup telemetry for replicated Liveman state
+(`sessionRouteCount`, `nodeLeaseCount`, `cascadeIntentCount`, oldest row ages,
+and sweep counters).
+
+### Create or refresh a planned cascade intent
+
+`PUT /api/cascades/{stream}/{destination}`
+
+Request:
+
+```json
+{
+  "sourceNode": "anchor-0",
+  "recordingRequired": true
+}
+```
+
+Persists a per-destination cascade intent from `sourceNode` to `destination`
+(returns `204` on success, `404 unknown_node`, or `503 node_unhealthy`). When
+`recordingRequired` is `true`, the hop stays alive without active WHEP viewers.
+
+### Release a cascade recording lease
+
+`DELETE /api/cascades/{stream}/{destination}/recording`
+
+Clears `recordingRequired` on the shared cascade intent (`204`), allowing the
+idle reaper to tear down the hop once no WHEP viewers remain.
 
 ## Source
 

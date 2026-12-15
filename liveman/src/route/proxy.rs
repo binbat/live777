@@ -225,6 +225,8 @@ async fn whip(
             debug!(nodes = nodes.len(), "available routing candidates");
             if !query_extract.nodes.is_empty() {
                 nodes.retain(|x| query_extract.nodes.contains(&x.alias));
+            } else {
+                state.storage.filter_accepting(&mut nodes);
             }
             maximum_idle_node(state.clone(), nodes, stream.clone()).await
         }
@@ -277,6 +279,7 @@ async fn whep(
 
     let target = match maximum_idle_node {
         Some(server) => Some(server),
+        None if !query_extract.nodes.is_empty() => return Err(AppError::NoAvailableNode),
         None => {
             match cascade::cascade_new_node(state.clone(), servers.clone(), stream.clone()).await {
                 Ok(server) => Some(server),
@@ -314,8 +317,18 @@ async fn session(
     // Replicated cluster state is authoritative in HA mode. A process-local
     // storage snapshot can outlive a DELETE handled by another replica and
     // must never resurrect that route.
-    let server = match state.cluster.session_node(&session_path).await? {
-        Some(alias) => Some(state.storage.server_by_alias(&alias)?),
+    let route = if is_delete {
+        state.cluster.session_node_readonly(&session_path).await?
+    } else {
+        state.cluster.session_node(&session_path).await?
+    };
+    let server = match route {
+        Some(alias) => Some(
+            state
+                .storage
+                .server_by_alias(&alias)
+                .map_err(|_| AppError::UnknownNode)?,
+        ),
         None => None,
     };
     match server {
@@ -371,8 +384,8 @@ fn retarget_request(req: &mut Request, target: &Server) -> Result<()> {
         .unwrap_or(path);
     let uri = format!("{}{}", target.url, path_query);
     *req.uri_mut() = Uri::try_from(uri).unwrap();
-    // The incoming Host belongs to WOOM/Liveman. Keeping it while dialing a
-    // remote HTTPS node breaks virtual-host routing at the node's reverse
+    // The incoming Host belongs to a reverse proxy or Liveman. Keeping it while
+    // dialing a remote HTTPS node breaks virtual-host routing at the node's reverse
     // proxy. Let reqwest derive Host from the rewritten absolute URI.
     req.headers_mut().remove(header::HOST);
     req.headers_mut().remove("Authorization");
