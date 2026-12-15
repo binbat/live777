@@ -82,6 +82,14 @@ Response: [200]
 - `alias`: String, Alias must be unique
 - `url`: String, Node API URL
 - `status`: StringEnum("running" | "stopped"), Node contact health: the latest poll result for `poll` nodes (any HTTP response counts as reachable), the SSE connection state for `sse` nodes, and the discovery presence for net4mqtt nodes
+- `accepting`: Boolean, whether an external scheduler may place a new meeting on this node
+- `draining`: Boolean, inverse of `accepting`; draining never blocks existing explicitly pinned streams or sessions
+- `peerConnectionCount`: Integer, aggregate publisher/subscriber PeerConnections observed in the current node snapshot
+- `peerConnectionLimit`: Optional integer configured by `max_peer_connections`
+- `activeStreamCount`: Integer, streams with at least one active publisher or subscriber session
+- `ingressBps` / `egressBps`: Integer, aggregate current media bitrate from the node snapshot
+- `cpuPercent`: Number or `null`; currently `null` until a node-local sampler is available
+- `lastSeenAt`: Integer or `null`, Unix time in milliseconds of the most recent successful node contact
 - `duration`: String, Round-trip of the latest node contact (e.g. `"12ms"`): the poll RTT for `poll` nodes, the SSE connect handshake RTT for `sse` nodes, or the `/api/info` fetch RTT whenever liveman refreshes the node's build info; `"-"` until the first successful contact
 - `info`: Object, optional — the node's own `GET /api/info` build information (`version`, `gitHash`, `buildTime`, `features`), cached by liveman and refetched on reconnect; absent until the first successful fetch
 
@@ -93,6 +101,15 @@ For Example:
     "alias": "buildin-0",
     "url": "http://127.0.0.1:55581",
     "status": "running",
+    "accepting": true,
+    "draining": false,
+    "peerConnectionCount": 12,
+    "peerConnectionLimit": 2000,
+    "activeStreamCount": 5,
+    "ingressBps": 4200000,
+    "egressBps": 16800000,
+    "cpuPercent": null,
+    "lastSeenAt": 1797000000000,
     "duration": "3ms",
     "info": {
       "version": "v0.10.2",
@@ -115,6 +132,68 @@ For Example:
   }
 ]
 ```
+
+### Drain or re-enable a node
+
+`PUT /api/nodes/{alias}/state`
+
+Request:
+
+```json
+{ "accepting": false }
+```
+
+The response is the updated node view. Unknown aliases return `404` with
+`{"code":"unknown_node",...}`. With a PostgreSQL database configured, the
+policy is shared by every Liveman replica and survives restarts. Without a
+database, it remains process-local; also set `accepting = false` in
+configuration when a drain must survive a restart in that mode.
+
+## Explicit node pinning
+
+External schedulers can keep browser-facing routes unchanged and pin internal
+requests with `POST /whip/{stream}?nodes={alias}` and
+`POST /whep/{stream}?nodes={alias}`. Liveman filters strictly to that node and
+records the returned session route; it never silently forwards or cascades the
+meeting to another node (if the pinned node is full, unhealthy, or lacks the
+stream, Liveman returns `no_available_node` or `resource_not_found`).
+Control-plane callers may equivalently use `POST /api/whip/{alias}/{stream}`
+and `POST /api/whep/{alias}/{stream}`. The explicit form reports typed errors:
+`unknown_node` (404), `node_unhealthy` (503) and `upstream_unavailable` (502).
+
+## Cluster state & explicit cascades
+
+### Cluster state lifecycle snapshot
+
+`GET /api/cluster-state`
+
+Returns aggregate counts and cleanup telemetry for replicated Liveman state
+(`sessionRouteCount`, `nodeLeaseCount`, `cascadeIntentCount`, oldest row ages,
+and sweep counters).
+
+### Create or refresh a planned cascade intent
+
+`PUT /api/cascades/{stream}/{destination}`
+
+Request:
+
+```json
+{
+  "sourceNode": "anchor-0",
+  "recordingRequired": true
+}
+```
+
+Persists a per-destination cascade intent from `sourceNode` to `destination`
+(returns `204` on success, `404 unknown_node`, or `503 node_unhealthy`). When
+`recordingRequired` is `true`, the hop stays alive without active WHEP viewers.
+
+### Release a cascade recording lease
+
+`DELETE /api/cascades/{stream}/{destination}/recording`
+
+Clears `recordingRequired` on the shared cascade intent (`204`), allowing the
+idle reaper to tear down the hop once no WHEP viewers remain.
 
 ## Source
 

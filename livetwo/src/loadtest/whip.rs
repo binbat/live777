@@ -89,6 +89,7 @@ pub async fn collect(
                         nack_count: stats.nack_count,
                         pli_count: stats.pli_count,
                         connected_duration: stats.connected_duration,
+                        ..Default::default()
                     };
                     // Zero packets only mean a broken pipeline when the
                     // session stayed connected long enough to have produced

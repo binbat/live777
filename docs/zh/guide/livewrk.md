@@ -111,6 +111,7 @@ just livewrk-whep 100 60 load-0
 ══════════════════════════════════════════════
   whep loadtest results
   Sessions: 100 total, 100 connected, 0 failed, 0 cancelled, 0 aborted
+  Stages: 100 peer, 100 SDP, 100 ICE, 100 first packet
   Packets: 152340, bytes: 52428800 (52.43 MB)
   Avg connected duration: 58.9s
 ══════════════════════════════════════════════
@@ -120,13 +121,17 @@ just livewrk-whep 100 60 load-0
 `whep` 运行统计接收的包数。
 
 使用 `--output json` 时，stdout 只包含一个 JSON 报告，日志写入 stderr。schema
-第 1 版包含以下顶层字段（成功和失败的运行都会输出相同字段）：
+第 2 版包含以下顶层字段（成功和失败的运行都会输出相同字段）：
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "stats": {
     "sessions_total": 2,
+    "sessions_peer_created": 2,
+    "sessions_sdp_exchanged": 2,
+    "sessions_ice_connected": 2,
+    "sessions_first_packet": 2,
     "sessions_connected": 2,
     "sessions_failed": 0,
     "sessions_cancelled": 0,

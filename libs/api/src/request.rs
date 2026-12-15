@@ -21,7 +21,8 @@ pub struct QueryInfo {
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Cascade {
-    // server auth
+    // Raw bearer token for the source/target HTTP leg. The receiver adds
+    // the `Bearer ` scheme; callers must not pass a complete header value.
     pub token: Option<String>,
     // pull mode ,value : whep_url
     pub source_url: Option<String>,

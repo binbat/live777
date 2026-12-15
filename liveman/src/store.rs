@@ -24,7 +24,7 @@ pub struct Server {
     pub sub_max: u16,
 }
 
-#[derive(Default, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Node {
     pub token: String,
     pub kind: NodeKind,
@@ -37,6 +37,9 @@ pub struct Node {
     /// by their `/api/streams/` poll result, SSE nodes by their stream
     /// connection, and net4mqtt nodes by discovery presence.
     pub online: bool,
+    pub accepting: bool,
+    pub max_peer_connections: Option<u32>,
+    pub last_seen_at: Option<i64>,
 
     streams: Vec<Stream>,
     /// Round-trip of the last successful node contact: the poll RTT for
@@ -53,6 +56,26 @@ pub struct Node {
     pub info_fetched_at: Option<Instant>,
 }
 
+impl Default for Node {
+    fn default() -> Self {
+        Self {
+            token: String::new(),
+            kind: NodeKind::default(),
+            url: String::new(),
+            mode: UpdateMode::default(),
+            sub_max: None,
+            online: false,
+            accepting: true,
+            max_peer_connections: None,
+            last_seen_at: None,
+            streams: Vec::new(),
+            duration: None,
+            info: None,
+            info_fetched_at: None,
+        }
+    }
+}
+
 impl Node {
     pub fn new(token: String, kind: NodeKind, url: String, mode: UpdateMode) -> Self {
         Self {
@@ -62,6 +85,48 @@ impl Node {
             mode,
             ..Default::default()
         }
+    }
+
+    pub fn peer_connection_count(&self) -> u32 {
+        self.streams
+            .iter()
+            .flat_map(|stream| {
+                stream
+                    .publish
+                    .sessions
+                    .iter()
+                    .chain(&stream.subscribe.sessions)
+            })
+            .filter(|session| session.state != api::response::RTCPeerConnectionState::Closed)
+            .count() as u32
+    }
+
+    pub fn active_stream_count(&self) -> u32 {
+        self.streams
+            .iter()
+            .filter(|stream| {
+                stream
+                    .publish
+                    .sessions
+                    .iter()
+                    .chain(&stream.subscribe.sessions)
+                    .any(|session| session.state != api::response::RTCPeerConnectionState::Closed)
+            })
+            .count() as u32
+    }
+
+    pub fn ingress_bps(&self) -> u64 {
+        self.streams
+            .iter()
+            .map(|stream| stream.stats.publish.bitrate)
+            .sum()
+    }
+
+    pub fn egress_bps(&self) -> u64 {
+        self.streams
+            .iter()
+            .map(|stream| stream.stats.subscribe.bitrate)
+            .sum()
     }
 }
 
@@ -153,12 +218,12 @@ pub struct Storage {
     /// erase the record and reopen the oversubscribe window).
     pending_subs: PendingSubs,
     update_lock: Arc<tokio::sync::Mutex<()>>,
-    /// Desired cascade hops, keyed by stream. The supervisor
+    /// Desired cascade hops, keyed by (stream, destination). The supervisor
     /// (`route::cascade::cascade_supervisor`) converges the actual hop to
     /// each intent and the reaper (`tick::cascade_check`) tears intents
     /// down; inserts notify `cascade_notify` so the first establishment
     /// attempt is immediate instead of waiting for a tick.
-    cascade_intents: Arc<RwLock<HashMap<String, CascadeIntent>>>,
+    cascade_intents: Arc<RwLock<HashMap<(String, String), CascadeIntent>>>,
     cascade_notify: Arc<tokio::sync::Notify>,
     /// Wakes `tick::node_info_check` when a node comes online without a
     /// fresh build-info fetch, so the dashboard shows its version
@@ -179,6 +244,9 @@ pub struct CascadeIntent {
     pub stream: String,
     pub src: String,
     pub dst: String,
+    /// A recording consumer is reading this destination. Such a hop remains
+    /// live even when there are no WHEP viewers.
+    pub recording_required: bool,
     /// Whether the one-time `close_other_sub` cleanup already ran for this
     /// hop. Runs once per intent, right after the hop first establishes.
     pub subs_closed: bool,
@@ -206,12 +274,18 @@ impl CascadeIntent {
             stream,
             src,
             dst,
+            recording_required: false,
             subs_closed: false,
             attempts: 0,
             next_attempt: Instant::now(),
             idle_since: None,
             was_healthy: false,
         }
+    }
+
+    pub fn with_recording_required(mut self, required: bool) -> Self {
+        self.recording_required = required;
+        self
     }
 }
 
@@ -265,6 +339,17 @@ impl Storage {
             .collect()
     }
 
+    pub fn server_by_alias(&self, alias: &str) -> Result<Server> {
+        let node = self
+            .list
+            .read()
+            .map_err(|error| anyhow!("{error:?}"))?
+            .get(alias)
+            .cloned()
+            .ok_or_else(|| anyhow!("node not found"))?;
+        Ok((alias.to_string(), node).into())
+    }
+
     /// Drop offline nodes from a routing candidate list (`Node::online` is
     /// maintained by poll/SSE/net4mqtt contact health). Candidates built
     /// from snapshots keep stale entries after a node departs; picking one
@@ -272,6 +357,14 @@ impl Storage {
     pub fn filter_online(&self, servers: &mut Vec<Server>) {
         let nodes = self.list.read().unwrap();
         servers.retain(|s| nodes.get(&s.alias).map(|n| n.online).unwrap_or(false));
+    }
+
+    /// Drop draining nodes from unpinned placement/cascade candidate lists.
+    /// Explicitly pinned routes bypass this filter so existing meetings keep
+    /// working while a node drains.
+    pub fn filter_accepting(&self, servers: &mut Vec<Server>) {
+        let nodes = self.list.read().unwrap();
+        servers.retain(|s| nodes.get(&s.alias).map(|n| n.accepting).unwrap_or(false));
     }
 
     pub async fn nodes(&mut self) -> Vec<Server> {
@@ -484,27 +577,6 @@ impl Storage {
         Ok(())
     }
 
-    pub async fn session_get(&mut self, session: String) -> Result<Server> {
-        self.update().await;
-        let alias = self
-            .session
-            .read()
-            .map_err(|e| anyhow!("{:?}", e))?
-            .get(&session)
-            .ok_or(anyhow!("session not found"))?
-            .clone();
-
-        let node = self
-            .list
-            .read()
-            .map_err(|e| anyhow!("{:?}", e))?
-            .get(&alias)
-            .ok_or(anyhow!("node not found"))?
-            .clone();
-
-        Ok((alias, node).into())
-    }
-
     // Serialize with snapshot updates so proxy writes are not interleaved
     // with apply_snapshot_body rebuilding the stream/session indexes.
     pub async fn session_remove(&self, session: &str) -> Result<()> {
@@ -542,10 +614,8 @@ impl Storage {
     /// Insert or replace the cascade intent for a stream and wake the
     /// supervisor, so the first establishment attempt is immediate.
     pub fn cascade_intent_insert(&self, intent: CascadeIntent) {
-        self.cascade_intents
-            .write()
-            .unwrap()
-            .insert(intent.stream.clone(), intent);
+        let key = (intent.stream.clone(), intent.dst.clone());
+        self.cascade_intents.write().unwrap().insert(key, intent);
         self.cascade_notify.notify_one();
     }
 
@@ -554,22 +624,25 @@ impl Storage {
     /// after the supervisor snapshotted it (idle teardown, node gone), the
     /// write-back is dropped instead of resurrecting the intent.
     pub fn cascade_intent_update(&self, intent: CascadeIntent) {
-        if let Some(slot) = self
-            .cascade_intents
-            .write()
-            .unwrap()
-            .get_mut(&intent.stream)
-        {
+        let key = (intent.stream.clone(), intent.dst.clone());
+        if let Some(slot) = self.cascade_intents.write().unwrap().get_mut(&key) {
             *slot = intent;
         }
     }
 
-    pub fn cascade_intent_get(&self, stream: &str) -> Option<CascadeIntent> {
-        self.cascade_intents.read().unwrap().get(stream).cloned()
+    pub fn cascade_intent_get(&self, stream: &str, dst: &str) -> Option<CascadeIntent> {
+        self.cascade_intents
+            .read()
+            .unwrap()
+            .get(&(stream.to_string(), dst.to_string()))
+            .cloned()
     }
 
-    pub fn cascade_intent_remove(&self, stream: &str) -> Option<CascadeIntent> {
-        self.cascade_intents.write().unwrap().remove(stream)
+    pub fn cascade_intent_remove(&self, stream: &str, dst: &str) -> Option<CascadeIntent> {
+        self.cascade_intents
+            .write()
+            .unwrap()
+            .remove(&(stream.to_string(), dst.to_string()))
     }
 
     /// Mark demand on an existing intent: a viewer just arrived for its
@@ -578,9 +651,9 @@ impl Storage {
     /// destination stream is also gone (e.g. the destination restarted with
     /// `auto_create_whep = false`, so the viewer's WHEP keeps 404ing) would
     /// wait out the idle reaper before anyone rebuilt it.
-    pub fn cascade_intent_demand(&self, stream: &str) {
+    pub fn cascade_intent_demand(&self, stream: &str, dst: &str) {
         let mut intents = self.cascade_intents.write().unwrap();
-        if let Some(intent) = intents.get_mut(stream) {
+        if let Some(intent) = intents.get_mut(&(stream.to_string(), dst.to_string())) {
             intent.idle_since = None;
             intent.was_healthy = false;
             intent.next_attempt = Instant::now();
@@ -589,11 +662,109 @@ impl Storage {
         self.cascade_notify.notify_one();
     }
 
+    pub fn cascade_intent_recording_required(&self, stream: &str, dst: &str, required: bool) {
+        let mut intents = self.cascade_intents.write().unwrap();
+        if let Some(intent) = intents.get_mut(&(stream.to_string(), dst.to_string())) {
+            intent.recording_required = required;
+            if required {
+                intent.idle_since = None;
+                intent.was_healthy = false;
+                intent.next_attempt = Instant::now();
+            }
+        }
+        drop(intents);
+        self.cascade_notify.notify_one();
+    }
+
+    /// Insert or update an explicit control-plane cascade intent, marking fresh
+    /// demand and applying `recording_required` when supplied.
+    pub fn cascade_intent_upsert(
+        &self,
+        stream: String,
+        src: String,
+        dst: String,
+        recording_required: Option<bool>,
+    ) {
+        let mut intents = self.cascade_intents.write().unwrap();
+        let key = (stream.clone(), dst.clone());
+        match intents.get_mut(&key) {
+            Some(intent) => {
+                intent.src = src;
+                intent.idle_since = None;
+                intent.was_healthy = false;
+                intent.next_attempt = Instant::now();
+                if let Some(required) = recording_required {
+                    intent.recording_required = required;
+                }
+            }
+            None => {
+                intents.insert(
+                    key,
+                    CascadeIntent::new(stream, src, dst)
+                        .with_recording_required(recording_required.unwrap_or(false)),
+                );
+            }
+        }
+        drop(intents);
+        self.cascade_notify.notify_one();
+    }
+
+    /// Converge the local cascade-intent cache from shared cluster state,
+    /// preserving runtime progress while keeping `src` and `recording_required`
+    /// synchronized across replicas.
+    pub fn cascade_intent_sync(
+        &self,
+        stream: String,
+        src: String,
+        dst: String,
+        recording_required: bool,
+    ) {
+        let mut notify = false;
+        let mut intents = self.cascade_intents.write().unwrap();
+        let key = (stream.clone(), dst.clone());
+        match intents.get_mut(&key) {
+            Some(intent) => {
+                intent.src = src;
+                if intent.recording_required != recording_required {
+                    intent.recording_required = recording_required;
+                    if recording_required {
+                        intent.idle_since = None;
+                        intent.was_healthy = false;
+                        intent.next_attempt = Instant::now();
+                        notify = true;
+                    }
+                }
+            }
+            None => {
+                intents.insert(
+                    key,
+                    CascadeIntent::new(stream, src, dst)
+                        .with_recording_required(recording_required),
+                );
+                notify = true;
+            }
+        }
+        drop(intents);
+        if notify {
+            self.cascade_notify.notify_one();
+        }
+    }
+
     pub fn cascade_intents(&self) -> Vec<CascadeIntent> {
         self.cascade_intents
             .read()
             .unwrap()
             .values()
+            .cloned()
+            .collect()
+    }
+
+    pub fn cascade_intents_for_stream(&self, stream: &str) -> Vec<CascadeIntent> {
+        self.cascade_intents
+            .read()
+            .unwrap()
+            .values()
+            .filter(|intent| intent.stream == stream)
             .cloned()
             .collect()
     }
@@ -611,6 +782,14 @@ impl Storage {
             if online && let Some(rtt) = rtt {
                 node.duration = Some(rtt);
             }
+            if online {
+                node.last_seen_at = Some(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as i64,
+                );
+            }
             if !online {
                 // Force a re-fetch on the next contact: a node that
                 // restarted may come back running a different build. The
@@ -622,6 +801,21 @@ impl Storage {
         if need_info {
             self.info_notify.notify_one();
         }
+    }
+
+    pub fn node_set_accepting(&self, alias: &str, accepting: bool) -> Result<Node> {
+        let mut nodes = self.list.write().map_err(|e| anyhow!("{:?}", e))?;
+        let node = nodes
+            .get_mut(alias)
+            .ok_or_else(|| anyhow!("node not found"))?;
+        let changed = node.accepting != accepting;
+        node.accepting = accepting;
+        let result = node.clone();
+        drop(nodes);
+        if changed {
+            self.notify_change();
+        }
+        Ok(result)
     }
 
     /// Cache a node's `GET /api/info` response for the dashboard. The
@@ -774,5 +968,88 @@ mod tests {
         );
         let server: Server = ("cloud".to_string(), unlimited).into();
         assert_eq!(server.sub_max, u16::MAX);
+    }
+
+    #[test]
+    fn cascade_intents_are_isolated_by_stream_and_destination() {
+        let storage = Storage::new(reqwest::Client::new());
+        storage.cascade_intent_insert(CascadeIntent::new(
+            "camera".into(),
+            "anchor".into(),
+            "viewer-a".into(),
+        ));
+        storage.cascade_intent_insert(CascadeIntent::new(
+            "camera".into(),
+            "anchor".into(),
+            "viewer-b".into(),
+        ));
+
+        assert_eq!(storage.cascade_intents_for_stream("camera").len(), 2);
+        assert!(storage.cascade_intent_get("camera", "viewer-a").is_some());
+        assert!(storage.cascade_intent_get("camera", "viewer-b").is_some());
+        storage.cascade_intent_recording_required("camera", "viewer-b", true);
+        assert!(
+            storage
+                .cascade_intent_get("camera", "viewer-b")
+                .unwrap()
+                .recording_required
+        );
+        storage.cascade_intent_demand("camera", "viewer-b");
+        assert!(
+            storage
+                .cascade_intent_get("camera", "viewer-b")
+                .unwrap()
+                .recording_required,
+            "viewer demand must not clear an independent recording lease"
+        );
+        storage.cascade_intent_remove("camera", "viewer-a");
+        assert!(storage.cascade_intent_get("camera", "viewer-a").is_none());
+        assert!(storage.cascade_intent_get("camera", "viewer-b").is_some());
+    }
+
+    #[test]
+    fn cascade_intent_sync_preserves_and_updates_recording_lease_and_source() {
+        let storage = Storage::new(reqwest::Client::new());
+        storage.cascade_intent_sync("camera".into(), "anchor-a".into(), "viewer-a".into(), true);
+        let synced = storage.cascade_intent_get("camera", "viewer-a").unwrap();
+        assert_eq!(synced.src, "anchor-a");
+        assert!(synced.recording_required);
+
+        storage.cascade_intent_sync("camera".into(), "anchor-b".into(), "viewer-a".into(), false);
+        let updated = storage.cascade_intent_get("camera", "viewer-a").unwrap();
+        assert_eq!(updated.src, "anchor-b");
+        assert!(!updated.recording_required);
+    }
+
+    #[test]
+    fn filter_accepting_skips_draining_nodes() {
+        let storage = Storage::new(reqwest::Client::new());
+        {
+            let nodes = storage.get_map_nodes_mut();
+            let mut map = nodes.write().unwrap();
+            map.insert(
+                "accepting".to_string(),
+                Node::new(
+                    String::new(),
+                    NodeKind::Static,
+                    "http://127.0.0.1:7780".to_string(),
+                    UpdateMode::Poll,
+                ),
+            );
+            let mut draining = Node::new(
+                String::new(),
+                NodeKind::Static,
+                "http://127.0.0.1:7781".to_string(),
+                UpdateMode::Poll,
+            );
+            draining.accepting = false;
+            map.insert("draining".to_string(), draining);
+        }
+
+        let mut servers = storage.get_cluster();
+        assert_eq!(servers.len(), 2);
+        storage.filter_accepting(&mut servers);
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].alias, "accepting");
     }
 }

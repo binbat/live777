@@ -27,6 +27,7 @@ use rtc::peer_connection::configuration::interceptor_registry::{
     configure_twcc_receiver_only, configure_twcc_sender_only,
 };
 use rtc::peer_connection::configuration::media_engine::{MIME_TYPE_OPUS, MIME_TYPE_VP8};
+use rtc::peer_connection::transport::RTCIceCandidateType;
 use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
 };
@@ -1001,6 +1002,29 @@ pub(crate) enum IceDirection {
 }
 
 impl PeerForwardInternal {
+    #[cfg(feature = "cascade")]
+    pub(crate) async fn active_cascade_push_session(&self, target: &str) -> Option<String> {
+        let subscribe_group = self.subscribe_group.read().await;
+        for subscribe in subscribe_group.iter() {
+            let Some(cascade) = subscribe.cascade.as_ref() else {
+                continue;
+            };
+            if cascade.target_url.as_deref() != Some(target) {
+                continue;
+            }
+            let state = subscribe.info().await.state;
+            if !matches!(
+                state,
+                RTCPeerConnectionState::Disconnected
+                    | RTCPeerConnectionState::Failed
+                    | RTCPeerConnectionState::Closed
+            ) {
+                return Some(subscribe.id.clone());
+            }
+        }
+        None
+    }
+
     pub(crate) fn new(
         stream: impl ToString,
         ice: IceConfig,
@@ -1046,6 +1070,10 @@ impl PeerForwardInternal {
         let mut builder = SettingEngineBuilder::new()
             .with_multicast_dns_mode(MulticastDnsMode::Disabled)
             .with_lite(self.ice.ice_lite);
+        let nat_ips = api::webrtc::resolve_webrtc_nat_1to1_ips();
+        if !nat_ips.is_empty() {
+            builder = builder.with_nat_1to1_ips(nat_ips, RTCIceCandidateType::Host);
+        }
         if let Some(provider) = &self.ice.crypto_provider {
             builder = builder.with_crypto_provider(provider.clone());
         }
@@ -2198,7 +2226,7 @@ impl PeerForwardInternal {
     /// virtual (source bridge / RTSP push carries no session media info).
     /// Lets media taps wait for the full track set instead of racing the
     /// first `on_track`.
-    #[cfg(any(feature = "target-rtsp", feature = "target-rtp"))]
+    #[cfg(any(feature = "cascade", feature = "target-rtsp", feature = "target-rtp"))]
     pub(crate) async fn negotiated_publish_track_counts(&self) -> Option<(usize, usize)> {
         self.publish.read().await.as_ref().map(|p| {
             (
@@ -2534,6 +2562,7 @@ impl PeerForwardInternal {
     }
 
     #[cfg(any(
+        feature = "cascade",
         feature = "recorder",
         feature = "rtsp",
         feature = "target-rtp",
@@ -2592,6 +2621,15 @@ impl PeerForwardInternal {
         let registry = configure_rtcp_reports(registry);
         configure_simulcast_extension_headers(&mut m)?;
         let registry = configure_twcc_sender_only(registry, &mut m)?;
+
+        // Application-most on the inbound RTCP path (past JitterBuffer = 13_000):
+        // after NACK/TWCC/RR interceptors have observed their packets, surface
+        // only PLI/FIR to the local sender track so the SFU can relay keyframe
+        // requests upstream.
+        let registry = registry.with(
+            rtc::interceptor::Slot::from(20_000),
+            super::subscribe_feedback::SubscribeFeedbackInterceptor::new(),
+        );
 
         // Wire-most slot: tap inbound subscriber feedback (NACK / RR /
         // TWCC / PLI) into per-subscriber quality counters for the
@@ -2995,7 +3033,7 @@ impl PeerForwardInternal {
         if let Some(cascade) = subscribe.cascade.clone() {
             metrics::REFORWARD.dec();
 
-            match Client::get_authorization_header_map(cascade.token.clone()) {
+            match Client::get_auth_header_map(cascade.token.clone()) {
                 Ok(auth) => {
                     let client = Client::build(
                         cascade.target_url.clone().unwrap(),

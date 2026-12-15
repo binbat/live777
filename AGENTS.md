@@ -193,7 +193,15 @@ synthetic WHIP publish → WHEP decode smoke, and include `livewrk
   endpoints, admin/session APIs, Prometheus metrics, optional embedded WebUI.
 - `liveman` sits in front of multiple `live777` nodes, proxies requests,
   manages cascade state, records via cluster policy, and stores recording
-  indexes in a database.
+  indexes in a database. With a shared PostgreSQL `database.url`, replicas
+  also share drain policy, WHIP/WHEP session routes and per-replica node
+  leases; SQLite remains a single-process development profile.
+- External meeting schedulers use `GET /api/nodes/` for health, accepting/
+  drain, PeerConnection capacity and bitrate, then pin signaling with the
+  existing `?nodes=<alias>` filter or `/api/whip|whep/{alias}/{stream}`.
+  A pin is strict: Liveman returns a typed routing error instead of silently
+  selecting another node; existing pinned sessions remain usable while a
+  node is draining.
 - `livetwo` is the protocol-conversion engine used by `whipinto`/`whepfrom`
   and the `cascade` feature — see [livetwo/AGENTS.md](livetwo/AGENTS.md).
 - `net4mqtt` exposes a local SOCKS proxy and tunnels traffic over MQTT for
@@ -325,6 +333,9 @@ Notes:
   on `liveion` configs and pass loopback addresses to `livetwo` peer options
   (or `--ice-addr udp://127.0.0.1:0` on client tools) to force loopback ICE
   candidates.
+- The source-side UDP cable cases in `tests/channel.rs` require the `source`
+  feature. Default-feature runs skip those cases; CI feature-set runs must
+  include `source` (directly or through `source-all`) to exercise them.
 - Playwright browser tests: `pnpm exec playwright install --with-deps
   chromium` and `export PLAYWRIGHT_BROWSERS_PATH=$PWD/.playwright`.
 - mediamtx interop tests (`whep_mediamtx_pull_*`, `rtsp_push_mediamtx_*`,
@@ -352,7 +363,8 @@ Notes:
 - Recording storage supports local filesystem and S3/S3-compatible backends via
   OpenDAL; credentials belong in config files or environment, never in source.
 - `liveman` database URL can be set via `DATABASE_URL`; default is SQLite
-  (`sqlite://./liveman.db?mode=rwc`).
+  (`sqlite://./liveman.db?mode=rwc`). Use PostgreSQL for multiple replicas;
+  startup migrations are serialized with a transaction advisory lock.
 
 ## Deployment & Packaging
 

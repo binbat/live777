@@ -46,6 +46,8 @@ cors = ["*"]
 # [extra_ice.coturn]
 # Coturn must use: --use-auth-secret
 # The secret is: --static-auth-secret=live777
+# Any TURN server compatible with coturn's HMAC static-auth-secret scheme uses
+# this same section unchanged.
 # secret = "live777"
 # urls = [
 #     "stun:coturn.22333.fun:3478",
@@ -98,6 +100,14 @@ url = "sqlite://./liveman.db?mode=rwc"
 max_connections = 10
 # Connection timeout in seconds (Default: 30)
 connect_timeout = 30
+
+# Replicated routing/lease lifecycle. Long route retention protects meetings
+# with sparse signaling; stale rows are removed in bounded batches.
+[cluster_state]
+session_route_ttl_secs = 604800
+node_lease_ttl_secs = 1800
+cleanup_interval_secs = 60
+cleanup_batch_size = 500
 
 # Example for PostgreSQL:
 # [database]
@@ -153,6 +163,12 @@ enabled = false
 # url = "http://127.0.0.1:7777"
 # Update mechanism: "poll" (default) or "sse"
 # mode = "sse"
+# Whether this node may receive new meeting/placement traffic. Setting false
+# drains the node: existing explicitly pinned streams and sessions continue.
+# accepting = true
+# Optional aggregate PeerConnection admission limit advertised to external
+# schedulers. Liveman reports current usage in GET /api/nodes/.
+# max_peer_connections = 2000
 # Per-stream subscriber capacity for WHEP routing and cascade target
 # selection (absent = unlimited). This is a liveman-side scheduling policy;
 # liveion does not enforce it.
@@ -177,6 +193,8 @@ enabled = false
 # token = "live777"
 # url = "http://127.0.0.1:7778"
 # mode = "poll"
+# accepting = true
+# max_peer_connections = 2000
 
 # [[nodes]]
 # Globally unique id

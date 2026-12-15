@@ -10,7 +10,7 @@ use tracing::{error, info, info_span};
 
 use crate::admin::{authorize, token};
 use crate::config::{Config, UpdateMode};
-use crate::service::database::DatabaseService;
+use crate::service::{cluster_state::ClusterState, database::DatabaseService};
 use crate::store::{Node, NodeKind, Storage};
 
 #[cfg(feature = "webui")]
@@ -100,11 +100,17 @@ where
     };
 
     let store = Storage::new(client_mem.build().unwrap());
+    let cluster = ClusterState::new(database_service.get_connection().clone());
     let cancel = CancellationToken::new();
     let nodes = store.get_map_nodes_mut();
     for v in cfg.nodes.clone() {
         let mut node = Node::new(v.token.clone(), NodeKind::Static, v.url.clone(), v.mode);
         node.sub_max = v.sub_max.or_else(|| cfg.node_sub_max(&v.alias));
+        node.accepting = cluster
+            .ensure_node(&v.alias, v.accepting)
+            .await
+            .unwrap_or(v.accepting);
+        node.max_peer_connections = v.max_peer_connections;
         nodes.write().unwrap().insert(v.alias.clone(), node);
 
         if v.mode == UpdateMode::Sse {
@@ -278,6 +284,21 @@ where
     let usage = usage::Meter::open(&cfg.usage, database_service.get_connection().clone())
         .await
         .expect("failed to open the usage journal");
+    match cluster.cascade_intents().await {
+        Ok(intents) => {
+            for intent in intents {
+                store.cascade_intent_insert(
+                    crate::store::CascadeIntent::new(
+                        intent.stream,
+                        intent.source_node,
+                        intent.destination_node,
+                    )
+                    .with_recording_required(intent.recording_required),
+                );
+            }
+        }
+        Err(error) => error!(?error, "failed to restore shared cascade intents"),
+    }
     let app_state = AppState {
         #[cfg(feature = "usage")]
         usage,
@@ -285,12 +306,89 @@ where
         client: client_req.build().unwrap(),
         storage: store,
         database: database_service,
+        cluster: cluster.clone(),
         record_sync_cursor: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         cancel: cancel.clone(),
         whep_locks: Arc::new(std::sync::RwLock::new(HashMap::new())),
         #[cfg(feature = "recorder")]
         file_storage,
     };
+
+    {
+        let cluster = cluster.clone();
+        let storage = app_state.storage.clone();
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(2));
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = interval.tick() => {
+                        let nodes = storage
+                            .get_map_nodes()
+                            .into_iter()
+                            .map(|(alias, node)| (alias, node.online))
+                            .collect::<Vec<_>>();
+                        if let Err(error) = cluster.heartbeat(&nodes).await {
+                            error!(?error, "cluster heartbeat failed");
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    {
+        let cluster = cluster.clone();
+        let cancel = cancel.clone();
+        let lifecycle = cfg.cluster_state.clone();
+        tokio::spawn(async move {
+            let mut interval =
+                tokio::time::interval(Duration::from_secs(lifecycle.cleanup_interval_secs));
+            // Startup heartbeats should be visible before the first sweep.
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = interval.tick() => {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis() as i64;
+                        let route_cutoff = now.saturating_sub(
+                            (lifecycle.session_route_ttl_secs.saturating_mul(1000)) as i64,
+                        );
+                        let lease_cutoff = now.saturating_sub(
+                            (lifecycle.node_lease_ttl_secs.saturating_mul(1000)) as i64,
+                        );
+                        match cluster
+                            .cleanup_expired_before(
+                                route_cutoff,
+                                lease_cutoff,
+                                lifecycle.cleanup_batch_size,
+                            )
+                            .await
+                        {
+                            Ok(stats) if stats.skipped => {
+                                tracing::debug!("cluster state cleanup skipped; another replica owns the sweep");
+                            }
+                            Ok(stats) => {
+                                tracing::info!(
+                                    routes_deleted = stats.routes_deleted,
+                                    leases_deleted = stats.leases_deleted,
+                                    "cluster state cleanup completed"
+                                );
+                            }
+                            Err(error) => {
+                                cluster.record_cleanup_failure();
+                                error!(?error, "cluster state cleanup failed");
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     #[cfg(feature = "usage")]
     usage::spawn(app_state.clone());
@@ -388,6 +486,7 @@ struct AppState {
     client: reqwest::Client,
     storage: Storage,
     database: DatabaseService,
+    cluster: ClusterState,
     record_sync_cursor: Arc<tokio::sync::RwLock<HashMap<String, i64>>>,
     /// Shutdown signal shared with long-lived per-request tasks (the
     /// dashboard SSE loop), so graceful shutdown is not held open by a

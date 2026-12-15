@@ -268,6 +268,15 @@ fn print_stats(kind: &str, stats: &livetwo::loadtest::LoadtestStats) {
         stats.sessions_cancelled,
         stats.sessions_aborted
     );
+    if kind == "whep" {
+        println!(
+            "  Stages: {} peer, {} SDP, {} ICE, {} first packet",
+            stats.sessions_peer_created,
+            stats.sessions_sdp_exchanged,
+            stats.sessions_ice_connected,
+            stats.sessions_first_packet
+        );
+    }
     println!(
         "  Packets: {}, bytes: {} ({:.2} MB)",
         stats.total_packets,

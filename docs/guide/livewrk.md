@@ -121,6 +121,7 @@ At the end of a run `livewrk` prints a summary:
 ══════════════════════════════════════════════
   whep loadtest results
   Sessions: 100 total, 100 connected, 0 failed, 0 cancelled, 0 aborted
+  Stages: 100 peer, 100 SDP, 100 ICE, 100 first packet
   Packets: 152340, bytes: 52428800 (52.43 MB)
   Avg connected duration: 58.9s
 ══════════════════════════════════════════════
@@ -130,14 +131,18 @@ Media write errors and RTCP feedback (NACK/PLI) are shown when non-zero;
 `whip` runs report sent packets, `whep` runs received ones.
 
 With `--output json`, stdout contains only one JSON report and logs go to
-stderr. Schema version 1 has the following top-level fields (the same fields
+stderr. Schema version 2 has the following top-level fields (the same fields
 are emitted for successful and failed runs):
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "stats": {
     "sessions_total": 2,
+    "sessions_peer_created": 2,
+    "sessions_sdp_exchanged": 2,
+    "sessions_ice_connected": 2,
+    "sessions_first_packet": 2,
     "sessions_connected": 2,
     "sessions_failed": 0,
     "sessions_cancelled": 0,

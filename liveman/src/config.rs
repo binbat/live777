@@ -38,6 +38,10 @@ pub struct Config {
     #[serde(default)]
     pub database: Database,
 
+    /// Lifecycle policy for replicated Liveman routing and lease state.
+    #[serde(default)]
+    pub cluster_state: ClusterState,
+
     #[serde(default)]
     pub playback: Playback,
 
@@ -61,6 +65,45 @@ pub struct Database {
     pub max_connections: u32,
     #[serde(default = "default_database_connect_timeout")]
     pub connect_timeout: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClusterState {
+    #[serde(default = "default_session_route_ttl_secs")]
+    pub session_route_ttl_secs: u64,
+    #[serde(default = "default_node_lease_ttl_secs")]
+    pub node_lease_ttl_secs: u64,
+    #[serde(default = "default_cluster_cleanup_interval_secs")]
+    pub cleanup_interval_secs: u64,
+    #[serde(default = "default_cluster_cleanup_batch_size")]
+    pub cleanup_batch_size: u64,
+}
+
+impl Default for ClusterState {
+    fn default() -> Self {
+        Self {
+            session_route_ttl_secs: default_session_route_ttl_secs(),
+            node_lease_ttl_secs: default_node_lease_ttl_secs(),
+            cleanup_interval_secs: default_cluster_cleanup_interval_secs(),
+            cleanup_batch_size: default_cluster_cleanup_batch_size(),
+        }
+    }
+}
+
+fn default_session_route_ttl_secs() -> u64 {
+    7 * 24 * 60 * 60
+}
+
+fn default_node_lease_ttl_secs() -> u64 {
+    30 * 60
+}
+
+fn default_cluster_cleanup_interval_secs() -> u64 {
+    60
+}
+
+fn default_cluster_cleanup_batch_size() -> u64 {
+    500
 }
 
 impl Default for Database {
@@ -93,7 +136,7 @@ pub enum UpdateMode {
     Sse,
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Node {
     #[serde(default)]
     pub alias: String,
@@ -109,6 +152,28 @@ pub struct Node {
     /// it and no longer carries `each_stream_max_sub` for liveman's sake.
     #[serde(default)]
     pub sub_max: Option<u16>,
+    #[serde(default = "true_value")]
+    pub accepting: bool,
+    #[serde(default)]
+    pub max_peer_connections: Option<u32>,
+}
+
+impl Default for Node {
+    fn default() -> Self {
+        Self {
+            alias: String::new(),
+            token: String::new(),
+            url: String::new(),
+            mode: UpdateMode::default(),
+            sub_max: None,
+            accepting: true,
+            max_peer_connections: None,
+        }
+    }
+}
+
+fn true_value() -> bool {
+    true
 }
 
 /// Policy rule applied to nodes whose alias matches `pattern` (glob) and
@@ -330,6 +395,22 @@ impl Config {
         if self.http.public.is_empty() {
             self.http.public = format!("http://{}", self.http.listen);
         }
+        anyhow::ensure!(
+            self.cluster_state.session_route_ttl_secs > 0,
+            "cluster_state.session_route_ttl_secs must be greater than zero"
+        );
+        anyhow::ensure!(
+            self.cluster_state.node_lease_ttl_secs > 0,
+            "cluster_state.node_lease_ttl_secs must be greater than zero"
+        );
+        anyhow::ensure!(
+            self.cluster_state.cleanup_interval_secs > 0,
+            "cluster_state.cleanup_interval_secs must be greater than zero"
+        );
+        anyhow::ensure!(
+            self.cluster_state.cleanup_batch_size > 0,
+            "cluster_state.cleanup_batch_size must be greater than zero"
+        );
         for (i, rule) in self.node_rules.iter().enumerate() {
             glob::Pattern::new(&rule.pattern).map_err(|e| {
                 anyhow::anyhow!("invalid node_rules pattern {:?}: {}", rule.pattern, e)
@@ -518,6 +599,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cluster_state_lifecycle_defaults_are_conservative() {
+        let config = ClusterState::default();
+        assert_eq!(config.session_route_ttl_secs, 604_800);
+        assert_eq!(config.node_lease_ttl_secs, 1_800);
+        assert_eq!(config.cleanup_interval_secs, 60);
+        assert_eq!(config.cleanup_batch_size, 500);
+    }
+
+    #[test]
+    fn cluster_state_lifecycle_rejects_disabled_cleanup_values() {
+        let mut config = Config::default();
+        config.cluster_state.cleanup_batch_size = 0;
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("cleanup_batch_size"));
+    }
+
+    #[test]
     fn node_mode_defaults_to_poll() {
         let node: Node = toml::from_str(
             r#"
@@ -567,6 +665,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(node.sub_max, Some(1));
+    }
+
+    #[test]
+    fn node_accepts_new_meetings_by_default_and_parses_capacity() {
+        let node: Node = toml::from_str(
+            r#"
+            alias = "node-0"
+            url = "http://127.0.0.1:7777"
+            max_peer_connections = 200
+        "#,
+        )
+        .unwrap();
+        assert!(node.accepting);
+        assert_eq!(node.max_peer_connections, Some(200));
     }
 
     #[test]

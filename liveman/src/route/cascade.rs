@@ -3,8 +3,15 @@ use std::time::{Duration, Instant};
 
 use tracing::{error, info};
 
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::StatusCode,
+};
+use serde::Deserialize;
+
 use crate::config::CascadeMode;
-use crate::route::utils::{cascade_pull, cascade_push, session_delete};
+use crate::route::utils::{CascadeIssueError, cascade_pull, cascade_push, session_delete};
 use crate::store::{CascadeIntent, Server};
 use crate::{AppState, error::AppError, result::Result};
 
@@ -16,6 +23,107 @@ const CASCADE_RETRY_MAX: Duration = Duration::from_secs(60);
 /// How often the supervisor re-evaluates intents between notifications.
 const SUPERVISOR_TICK: Duration = Duration::from_millis(500);
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PutCascadeIntent {
+    source_node: String,
+    #[serde(default)]
+    recording_required: Option<bool>,
+}
+
+pub async fn put_intent(
+    State(mut state): State<AppState>,
+    Path((stream, destination)): Path<(String, String)>,
+    Json(request): Json<PutCascadeIntent>,
+) -> Result<StatusCode> {
+    if request.source_node == destination {
+        return Err(AppError::NoAvailableNode);
+    }
+    state.storage.nodes().await;
+    let nodes = state.storage.get_map_nodes();
+    for alias in [&request.source_node, &destination] {
+        let Some(node) = nodes.get(alias) else {
+            return Err(AppError::UnknownNode);
+        };
+        if !node.online {
+            return Err(AppError::NodeUnhealthy);
+        }
+    }
+    state
+        .cluster
+        .put_cascade_intent(
+            &stream,
+            &request.source_node,
+            &destination,
+            request.recording_required,
+        )
+        .await?;
+    state.storage.cascade_intent_upsert(
+        stream,
+        request.source_node,
+        destination,
+        request.recording_required,
+    );
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn release_recording(
+    State(state): State<AppState>,
+    Path((stream, destination)): Path<(String, String)>,
+) -> Result<StatusCode> {
+    state
+        .cluster
+        .set_cascade_recording_required(&stream, &destination, false)
+        .await?;
+    state
+        .storage
+        .cascade_intent_recording_required(&stream, &destination, false);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// A topology-controlled WHEP can arrive immediately after its cascade
+/// intent. Give the supervisor a bounded window to materialize the stream on
+/// the pinned destination instead of returning a transient 404 to the client.
+pub async fn wait_for_destination_stream(state: &mut AppState, stream: &str, destination: &str) {
+    if state
+        .storage
+        .cascade_intent_get(stream, destination)
+        .is_none()
+    {
+        let Ok(Some(intent)) = state.cluster.cascade_intent(stream, destination).await else {
+            return;
+        };
+        state.storage.cascade_intent_sync(
+            intent.stream,
+            intent.source_node,
+            intent.destination_node,
+            intent.recording_required,
+        );
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if state
+            .storage
+            .info_get(destination.to_string())
+            .await
+            .is_ok_and(|streams| {
+                streams.iter().any(|info| {
+                    info.id == stream
+                        && info.publish.sessions.iter().any(|session| {
+                            session.state == api::response::RTCPeerConnectionState::Connected
+                        })
+                })
+            })
+        {
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// Called from the WHEP path when every node hosting the stream is full.
 /// Records (or reuses) a cascade *intent* and returns the destination node
 /// the viewer should be proxied to; the supervisor establishes the actual
@@ -25,13 +133,20 @@ pub async fn cascade_new_node(
     nodes: Vec<Server>,
     stream: String,
 ) -> Result<Server> {
-    // A stream cascades to at most one destination; an existing intent pins
-    // the choice so rapid successive viewers never spawn duplicate hops.
-    if let Some(intent) = state.storage.cascade_intent_get(&stream) {
+    let hosting: HashSet<&str> = nodes.iter().map(|node| node.alias.as_str()).collect();
+    // Reuse only a destination whose hop is still being established. If its
+    // stream is already in `nodes`, that destination participated in the
+    // failed capacity check and a new destination is required.
+    if let Some(intent) = state
+        .storage
+        .cascade_intents_for_stream(&stream)
+        .into_iter()
+        .find(|intent| !hosting.contains(intent.dst.as_str()))
+    {
         // A viewer just arrived: that's demand — reopen the supervisor's
         // no-viewers gates so the hop is (re)established immediately instead
         // of waiting out the idle reaper.
-        state.storage.cascade_intent_demand(&stream);
+        state.storage.cascade_intent_demand(&stream, &intent.dst);
         return state
             .storage
             .get_map_server()
@@ -42,6 +157,7 @@ pub async fn cascade_new_node(
 
     let mut all = state.storage.nodes().await;
     state.storage.filter_online(&mut all);
+    state.storage.filter_accepting(&mut all);
     let set_all: HashSet<Server> = all.into_iter().collect();
     let set_src: HashSet<Server> = nodes.clone().into_iter().collect();
 
@@ -52,6 +168,10 @@ pub async fn cascade_new_node(
         "cascade intent: stream {}, from: {:?}, to: {:?}",
         stream, server_src, server_dst
     );
+    state
+        .cluster
+        .put_cascade_intent(&stream, &server_src.alias, &server_dst.alias, None)
+        .await?;
     state.storage.cascade_intent_insert(CascadeIntent::new(
         stream,
         server_src.alias,
@@ -85,6 +205,10 @@ enum IntentOutcome {
     Keep,
     /// Remove the intent entirely (one of its nodes is gone).
     Dropped,
+}
+
+fn issue_error_is_terminal(error: &CascadeIssueError, was_healthy: bool) -> bool {
+    was_healthy && matches!(error, CascadeIssueError::SourceStreamGone)
 }
 
 /// Keeps every cascade intent's actual hop converged to the desired state:
@@ -121,7 +245,17 @@ pub async fn cascade_supervisor(state: AppState) {
                 // teardown, node gone) stays removed.
                 IntentOutcome::Keep => state.storage.cascade_intent_update(intent),
                 IntentOutcome::Dropped => {
-                    state.storage.cascade_intent_remove(&intent.stream);
+                    if let Err(error) = state
+                        .cluster
+                        .remove_cascade_intent(&intent.stream, &intent.dst)
+                        .await
+                    {
+                        error!(?error, "failed to remove dropped shared cascade intent");
+                        continue;
+                    }
+                    state
+                        .storage
+                        .cascade_intent_remove(&intent.stream, &intent.dst);
                 }
             }
         }
@@ -178,24 +312,34 @@ async fn supervise_intent(state: &AppState, intent: &mut CascadeIntent) -> Inten
                     // `subs_closed` unset so a later healthy pass retries —
                     // running it blind would delete the hop's own source
                     // session along with the real subscribers.
-                    if let Some(hop) =
-                        hop_session_on_source(state.client.clone(), dst.clone(), &intent.stream)
-                            .await
-                    {
-                        cascade_close_other_sub(
-                            state.clone(),
-                            src,
-                            intent.stream.clone(),
-                            Some(hop),
-                        )
-                        .await;
+                    let mut hops = HashSet::new();
+                    for sibling in state.storage.cascade_intents_for_stream(&intent.stream) {
+                        let Some(sibling_dst) = map_server.get(&sibling.dst).cloned() else {
+                            continue;
+                        };
+                        if let Some(hop) =
+                            hop_session_on_source(state.client.clone(), sibling_dst, &intent.stream)
+                                .await
+                        {
+                            hops.insert(hop);
+                        }
+                    }
+                    if !hops.is_empty() {
+                        cascade_close_other_sub(state.clone(), src, intent.stream.clone(), hops)
+                            .await;
                         intent.subs_closed = true;
                     }
                 }
                 // Push mode needs nothing: the source marks its own outgoing
                 // push session.
                 CascadeMode::Push => {
-                    cascade_close_other_sub(state.clone(), src, intent.stream.clone(), None).await;
+                    cascade_close_other_sub(
+                        state.clone(),
+                        src,
+                        intent.stream.clone(),
+                        HashSet::new(),
+                    )
+                    .await;
                     intent.subs_closed = true;
                 }
             }
@@ -211,7 +355,7 @@ async fn supervise_intent(state: &AppState, intent: &mut CascadeIntent) -> Inten
     // the counter — otherwise a dead hop would be rebuilt exactly once into
     // a viewer-less stream and thrash with the destination's
     // auto_delete_whep.
-    if intent.was_healthy && !has_viewers {
+    if intent.was_healthy && !has_viewers && !intent.recording_required {
         return IntentOutcome::Keep;
     }
 
@@ -219,10 +363,15 @@ async fn supervise_intent(state: &AppState, intent: &mut CascadeIntent) -> Inten
         return IntentOutcome::Keep;
     }
     let mode = state.config.cascade.mode.clone();
-    let result = match mode {
+    let result: std::result::Result<(), CascadeIssueError> = match mode {
         CascadeMode::Push => {
             cascade_push(
                 state.config.http.public.clone(),
+                // Push re-enters liveman through its protected alias-pinned
+                // WHIP proxy. `auth.tokens` are equivalent accepted static
+                // credentials; the first is the service identity used by
+                // internal cascade clients.
+                state.config.auth.tokens.first().cloned(),
                 state.client.clone(),
                 src.clone(),
                 dst.clone(),
@@ -230,32 +379,44 @@ async fn supervise_intent(state: &AppState, intent: &mut CascadeIntent) -> Inten
             )
             .await
         }
-        CascadeMode::Pull => {
-            cascade_pull(
-                state.client.clone(),
-                src.clone(),
-                dst.clone(),
-                intent.stream.clone(),
-            )
-            .await
-        }
+        CascadeMode::Pull => cascade_pull(
+            state.client.clone(),
+            src.clone(),
+            dst.clone(),
+            intent.stream.clone(),
+        )
+        .await
+        .map_err(CascadeIssueError::Other),
     };
-    intent.attempts += 1;
-    intent.next_attempt = Instant::now() + retry_delay(intent.attempts);
     match result {
-        Ok(()) => info!(
-            "cascade {:?} issued: stream {}, {} -> {} (attempt {})",
-            mode, intent.stream, intent.src, intent.dst, intent.attempts
-        ),
-        Err(e) => error!(
-            "cascade {:?} issue error: stream {}, {} -> {}: {:?} (retry in {:?})",
-            mode,
-            intent.stream,
-            intent.src,
-            intent.dst,
-            e,
-            retry_delay(intent.attempts)
-        ),
+        Ok(()) => {
+            intent.attempts += 1;
+            intent.next_attempt = Instant::now() + retry_delay(intent.attempts);
+            info!(
+                "cascade {:?} issued: stream {}, {} -> {} (attempt {})",
+                mode, intent.stream, intent.src, intent.dst, intent.attempts
+            );
+        }
+        Err(error) if issue_error_is_terminal(&error, intent.was_healthy) => {
+            info!(
+                "cascade intent completed (source stream gone): stream {}, {} -> {}",
+                intent.stream, intent.src, intent.dst
+            );
+            return IntentOutcome::Dropped;
+        }
+        Err(error) => {
+            intent.attempts += 1;
+            intent.next_attempt = Instant::now() + retry_delay(intent.attempts);
+            error!(
+                "cascade {:?} issue error: stream {}, {} -> {}: {} (retry in {:?})",
+                mode,
+                intent.stream,
+                intent.src,
+                intent.dst,
+                error,
+                retry_delay(intent.attempts)
+            );
+        }
     }
     IntentOutcome::Keep
 }
@@ -298,7 +459,7 @@ async fn cascade_close_other_sub(
     mut state: AppState,
     server: Server,
     stream: String,
-    known_hop_session: Option<String>,
+    known_hop_sessions: HashSet<String>,
 ) {
     match state.storage.info_get(server.clone().alias).await {
         Ok(streams) => {
@@ -308,7 +469,7 @@ async fn cascade_close_other_sub(
                         // A hop is either self-marked by the node (push mode)
                         // or identified by liveman (pull mode, see above).
                         let is_hop = sub_info.cascade.is_some()
-                            || known_hop_session.as_deref() == Some(sub_info.id.as_str());
+                            || known_hop_sessions.contains(sub_info.id.as_str());
                         if is_hop {
                             info!("Skip. Is cascade hop: {:?}", sub_info.id);
                         } else {
@@ -403,5 +564,21 @@ mod tests {
         assert_eq!(retry_delay(2), CASCADE_RETRY_INITIAL * 2);
         assert_eq!(retry_delay(3), CASCADE_RETRY_INITIAL * 4);
         assert_eq!(retry_delay(100), CASCADE_RETRY_MAX);
+    }
+
+    #[test]
+    fn missing_source_is_terminal_only_after_the_hop_was_healthy() {
+        assert!(issue_error_is_terminal(
+            &CascadeIssueError::SourceStreamGone,
+            true
+        ));
+        assert!(!issue_error_is_terminal(
+            &CascadeIssueError::SourceStreamGone,
+            false
+        ));
+        assert!(!issue_error_is_terminal(
+            &CascadeIssueError::Other(anyhow::anyhow!("network")),
+            true
+        ));
     }
 }

@@ -94,6 +94,7 @@ mod publish;
 pub mod rtcp;
 pub(crate) mod stats;
 mod subscribe;
+mod subscribe_feedback;
 #[cfg(feature = "source")]
 pub(crate) mod subscribe_quality;
 
@@ -114,6 +115,11 @@ pub mod bridge;
 pub struct PeerForward {
     pub(crate) stream: String,
     publish_lock: Arc<Mutex<()>>,
+    /// Serializes one outbound cascade target per stream. Liveman delivers
+    /// intents at least once, so duplicate replicas must converge here at
+    /// the node that owns the actual WebRTC side effect.
+    #[cfg(feature = "cascade")]
+    cascade_push_locks: Arc<Mutex<std::collections::HashMap<String, Arc<Mutex<()>>>>>,
     pub(crate) internal: Arc<PeerForwardInternal>,
 }
 
@@ -226,6 +232,8 @@ impl PeerForward {
         PeerForward {
             stream: stream.to_string(),
             publish_lock: Arc::new(Mutex::new(())),
+            #[cfg(feature = "cascade")]
+            cascade_push_locks: Default::default(),
             internal: Arc::new(PeerForwardInternal::new(
                 stream,
                 ice,
@@ -539,13 +547,11 @@ impl PeerForward {
                 .await
                 .ok_or(AppError::throw("pending_local_description error"))?;
 
-            let mut client = Client::new(
-                src.clone(),
-                Client::get_authorization_header_map(token.clone())?,
-            );
+            let mut client = Client::new(src.clone(), Client::get_auth_header_map(token.clone())?);
 
+            let local_sdp = rewrite_local_sdp_for_nat(&description.sdp);
             let (target_sdp, _) = client
-                .wish(description.sdp.clone())
+                .wish(local_sdp)
                 .await
                 .map_err(AppError::InternalServerError)?;
             let _ = peer.set_remote_description(target_sdp).await;
@@ -677,6 +683,7 @@ impl PeerForward {
     }
 
     #[cfg(any(
+        feature = "cascade",
         feature = "recorder",
         feature = "rtsp",
         feature = "target-rtp",
@@ -689,7 +696,7 @@ impl PeerForward {
     /// Snapshot of the current publish tracks (clone), for media taps that
     /// need per-track codec/subscribe handles (e.g. the RTP multicast
     /// target).
-    #[cfg(any(feature = "target-rtp", feature = "target-rtsp"))]
+    #[cfg(any(feature = "cascade", feature = "target-rtp", feature = "target-rtsp"))]
     pub(crate) async fn publish_tracks(&self) -> Vec<track::PublishTrackRemote> {
         self.internal.publish_tracks.read().await.clone()
     }
@@ -713,14 +720,24 @@ impl PeerForward {
     pub(crate) async fn wait_for_publish_tracks(
         &self,
     ) -> anyhow::Result<Vec<track::PublishTrackRemote>> {
+        self.wait_for_publish_tracks_with_timeout(std::time::Duration::from_secs(30))
+            .await
+    }
+
+    #[cfg(any(feature = "cascade", feature = "target-rtp", feature = "target-rtsp"))]
+    async fn wait_for_publish_tracks_with_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> anyhow::Result<Vec<track::PublishTrackRemote>> {
         let mut rx = self.subscribe_tracks_change();
+        let deadline = tokio::time::Instant::now() + timeout;
 
         loop {
-            let (expected_video, expected_audio) = self
-                .internal
-                .negotiated_publish_track_counts()
-                .await
-                .unwrap_or((0, 0));
+            let negotiated = self.internal.negotiated_publish_track_counts().await;
+            if negotiated == Some((0, 0)) {
+                return Ok(self.publish_tracks().await);
+            }
+            let (expected_video, expected_audio) = negotiated.unwrap_or((0, 0));
 
             let tracks = self.publish_tracks().await;
             let video = tracks
@@ -737,7 +754,7 @@ impl PeerForward {
 
             tokio::select! {
                 _ = rx.recv() => continue,
-                _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
+                _ = tokio::time::sleep_until(deadline) => {
                     anyhow::bail!("Timeout waiting for publish tracks");
                 }
             }
@@ -879,6 +896,27 @@ impl PeerForward {
 
     #[cfg(feature = "cascade")]
     pub async fn subscribe_push(&self, dst: String, token: Option<String>) -> Result<String> {
+        let target_lock = self
+            .cascade_push_locks
+            .lock()
+            .await
+            .entry(dst.clone())
+            .or_default()
+            .clone();
+        let _target_guard = target_lock.lock().await;
+        if let Some(session_id) = self.internal.active_cascade_push_session(&dst).await {
+            return Ok(session_id);
+        }
+
+        // A WHIP session becomes Connected before its first RTP packet
+        // exposes the codec actually selected by the publisher. Building a
+        // cascade offer from MediaInfo during that gap can pick the first
+        // advertised browser codec (usually VP8) even when the publisher is
+        // sending H264, yielding a Connected hop with zero media. Wait for
+        // the real tracks so the cascade offer is codec-exact.
+        self.wait_for_publish_tracks_with_timeout(std::time::Duration::from_secs(10))
+            .await?;
+
         let media_info = MediaInfo {
             _codec: vec![],
             video_transceiver: (0, 1, false),
@@ -907,12 +945,10 @@ impl PeerForward {
                 .await
                 .ok_or(AppError::throw("pending_local_description error"))?;
 
-            let mut client = Client::new(
-                dst.clone(),
-                Client::get_authorization_header_map(token.clone())?,
-            );
+            let mut client = Client::new(dst.clone(), Client::get_auth_header_map(token.clone())?);
 
-            let (target_sdp, _) = client.wish(description.sdp.clone()).await.map_err(|err| {
+            let local_sdp = rewrite_local_sdp_for_nat(&description.sdp);
+            let (target_sdp, _) = client.wish(local_sdp).await.map_err(|err| {
                 error!("cascade push dst: {}, err: {}", dst, err);
                 AppError::InternalServerError(err)
             })?;
@@ -1042,12 +1078,72 @@ async fn peer_complete(
         }
     }
 
-    let description = peer
+    let mut description = peer
         .local_description()
         .await
         .ok_or(anyhow::anyhow!("failed to get local description"))?;
+    description.sdp = rewrite_local_sdp_for_nat(&description.sdp);
 
     Ok(description)
+}
+
+fn rewrite_local_sdp_for_nat(sdp: &str) -> String {
+    rewrite_nat_1to1_host_candidates(sdp, &api::webrtc::resolve_webrtc_nat_1to1_ips())
+}
+
+fn rewrite_nat_1to1_host_candidates(sdp: &str, external_ips: &[String]) -> String {
+    let external_v4 = external_ips
+        .iter()
+        .find_map(|value| value.parse::<IpAddr>().ok().filter(IpAddr::is_ipv4));
+    let external_v6 = external_ips
+        .iter()
+        .find_map(|value| value.parse::<IpAddr>().ok().filter(IpAddr::is_ipv6));
+    if external_v4.is_none() && external_v6.is_none() {
+        return sdp.to_owned();
+    }
+
+    sdp.split_inclusive('\n')
+        .map(|line| {
+            let newline = if line.ends_with("\r\n") {
+                "\r\n"
+            } else if line.ends_with('\n') {
+                "\n"
+            } else {
+                ""
+            };
+            let content = line.trim_end_matches(['\r', '\n']);
+            if !content.starts_with("a=candidate:") {
+                return line.to_owned();
+            }
+
+            let mut fields = content
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            if fields.get(6).map(String::as_str) != Some("typ")
+                || fields.get(7).map(String::as_str) != Some("host")
+            {
+                return line.to_owned();
+            }
+            let Some(candidate_ip) = fields.get(4).and_then(|value| value.parse::<IpAddr>().ok())
+            else {
+                return line.to_owned();
+            };
+            if candidate_ip.is_loopback() {
+                return line.to_owned();
+            }
+            let replacement = if candidate_ip.is_ipv4() {
+                external_v4.as_ref()
+            } else {
+                external_v6.as_ref()
+            };
+            let Some(replacement) = replacement else {
+                return line.to_owned();
+            };
+            fields[4] = replacement.to_string();
+            format!("{}{}", fields.join(" "), newline)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1357,7 +1453,10 @@ impl PeerForward {
 mod test {
     use crate::forward::PeerForward;
     use crate::forward::parse_ice_candidate;
-    use crate::forward::{sdp_has_ice_candidate, strip_unusable_remote_ice_candidates};
+    use crate::forward::{
+        rewrite_nat_1to1_host_candidates, sdp_has_ice_candidate,
+        strip_unusable_remote_ice_candidates,
+    };
     use rtc::ice::mdns::MulticastDnsMode;
     use rtc::media_stream::MediaStreamTrack;
     use rtc::peer_connection::configuration::interceptor_registry::{
@@ -1472,6 +1571,29 @@ a=end-of-candidates";
             "v=0\na=candidate:1 1 udp 2122260223 127.0.0.1 5000 typ host\n"
         ));
         assert!(!sdp_has_ice_candidate("v=0\na=end-of-candidates\n"));
+    }
+
+    #[test]
+    fn nat_mapping_rewrites_host_candidates_by_address_family() {
+        let sdp = "v=0\r\n\
+a=candidate:1 1 udp 2130706431 10.6.0.4 53151 typ host\r\n\
+a=candidate:2 1 udp 2130706431 fd00::4 53152 typ host\r\n\
+a=candidate:3 1 udp 1694498815 203.0.113.8 3478 typ srflx raddr 10.6.0.4 rport 53151\r\n\
+a=candidate:4 1 udp 2130706431 127.0.0.1 53153 typ host\r\n\
+a=candidate:5 1 udp 2130706431 ::1 53154 typ host\r\n\
+a=end-of-candidates\r\n";
+
+        let rewritten = rewrite_nat_1to1_host_candidates(
+            sdp,
+            &["139.155.152.145".into(), "2001:db8::145".into()],
+        );
+
+        assert!(rewritten.contains("139.155.152.145 53151 typ host"));
+        assert!(rewritten.contains("2001:db8::145 53152 typ host"));
+        assert!(rewritten.contains("203.0.113.8 3478 typ srflx raddr 10.6.0.4"));
+        assert!(rewritten.contains("127.0.0.1 53153 typ host"));
+        assert!(rewritten.contains("::1 53154 typ host"));
+        assert!(!rewritten.contains("10.6.0.4 53151 typ host"));
     }
 
     /// A declared cable with `create = true` makes the server create the

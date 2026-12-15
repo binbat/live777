@@ -2,6 +2,29 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 pub const DEFAULT_WEBRTC_ICE_ADDR: &str = "udp://auto";
 const LOOPBACK_WEBRTC_ICE_ADDR: &str = "127.0.0.1:0";
+const WEBRTC_NAT_1TO1_IPS_ENV: &str = "LIVE777_WEBRTC_NAT_1TO1_IPS";
+
+pub fn resolve_webrtc_nat_1to1_ips() -> Vec<String> {
+    std::env::var(WEBRTC_NAT_1TO1_IPS_ENV)
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|raw| {
+            let value = raw.trim();
+            match value.parse::<IpAddr>() {
+                Ok(ip) if !ip.is_unspecified() => Some(ip.to_string()),
+                Ok(_) => {
+                    tracing::warn!("Ignoring unspecified WebRTC NAT 1:1 IP '{value}'");
+                    None
+                }
+                Err(error) if !value.is_empty() => {
+                    tracing::warn!("Ignoring invalid WebRTC NAT 1:1 IP '{value}': {error}");
+                    None
+                }
+                Err(_) => None,
+            }
+        })
+        .collect()
+}
 
 /// Resolved ICE transport configuration for one protocol (UDP or TCP).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -359,6 +382,8 @@ fn fallback_webrtc_ice_addrs(protocol: &str) -> Vec<SocketAddr> {
 mod tests {
     use super::*;
 
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn empty_defaults_to_udp_auto_without_benchmarking_ips_and_tcp_disabled() {
         let resolved = resolve_webrtc_ice_transports(&[]).unwrap();
@@ -524,6 +549,28 @@ mod tests {
                 validate_webrtc_ice_client_addr_arg(invalid).is_err(),
                 "expected client arg validation error for '{invalid}'"
             );
+        }
+    }
+
+    #[test]
+    fn parses_public_nat_mapping_ips_and_rejects_non_ips() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let name = "LIVE777_WEBRTC_NAT_1TO1_IPS";
+        let previous = std::env::var(name).ok();
+        unsafe {
+            std::env::set_var(name, "139.155.152.145, invalid, 2001:db8::1");
+        }
+
+        assert_eq!(
+            resolve_webrtc_nat_1to1_ips(),
+            vec!["139.155.152.145".to_string(), "2001:db8::1".to_string()]
+        );
+
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
         }
     }
 

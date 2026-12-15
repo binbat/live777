@@ -64,6 +64,21 @@ pub struct WhepLoadParams {
     pub verify_window: Option<Duration>,
 }
 
+fn peer_options(
+    params: &WhepLoadParams,
+    progress: crate::whep::WhepSessionProgress,
+) -> crate::whep::WhepPeerOptions {
+    crate::whep::WhepPeerOptions {
+        ice_servers: params.ice_servers.clone(),
+        ice_addrs: params.ice_addrs.clone(),
+        // Synthetic WHEP sessions only receive media. Avoid negotiating an
+        // unused SCTP/DataChannel association for every load-test subscriber.
+        control_channel: false,
+        progress: Some(progress),
+        ..Default::default()
+    }
+}
+
 /// Aggregate stats of the rotating decode verifier.
 #[derive(Debug, Default, Clone, serde::Serialize)]
 pub struct VerifyStats {
@@ -128,13 +143,26 @@ async fn run_one(
 ) -> (SessionMetrics, Result<SessionOutcome>) {
     let packets = Arc::new(AtomicU64::new(0));
     let bytes = Arc::new(AtomicU64::new(0));
+    let progress = crate::whep::WhepSessionProgress::default();
 
-    let (connected_duration, result) =
-        run_session(index, &params, verify, ct, packets.clone(), bytes.clone()).await;
+    let (connected_duration, result) = run_session(
+        index,
+        &params,
+        verify,
+        ct,
+        packets.clone(),
+        bytes.clone(),
+        progress.clone(),
+    )
+    .await;
 
     // Metrics are returned even on failure so traffic from sessions that die
     // mid-run still counts towards the aggregate.
     let metrics = SessionMetrics {
+        peer_created: progress.reached(crate::whep::WhepSessionStage::PeerCreated),
+        sdp_exchanged: progress.reached(crate::whep::WhepSessionStage::SdpExchanged),
+        ice_connected: progress.reached(crate::whep::WhepSessionStage::IceConnected),
+        first_packet: progress.reached(crate::whep::WhepSessionStage::FirstPacket),
         packets: packets.load(Ordering::Relaxed),
         bytes: bytes.load(Ordering::Relaxed),
         connected_duration,
@@ -150,6 +178,7 @@ async fn run_session(
     ct: CancellationToken,
     packets: Arc<AtomicU64>,
     bytes: Arc<AtomicU64>,
+    progress: crate::whep::WhepSessionProgress,
 ) -> (Duration, Result<SessionOutcome>) {
     const MEDIA_CHANNEL_CAPACITY: usize = 512;
 
@@ -172,11 +201,7 @@ async fn run_session(
         video_tx,
         audio_tx,
         codec_info,
-        crate::whep::WhepPeerOptions {
-            ice_servers: params.ice_servers.clone(),
-            ice_addrs: params.ice_addrs.clone(),
-            ..Default::default()
-        },
+        peer_options(params, progress),
         Some(state_tx),
         verify.is_some().then_some(video_mime_tx),
     )
@@ -800,6 +825,20 @@ async fn wait_for_stop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn synthetic_subscribers_do_not_negotiate_a_control_channel() {
+        let params = WhepLoadParams {
+            whep_url: "http://example.test/whep/stream".to_string(),
+            token: None,
+            ice_servers: Vec::new(),
+            ice_addrs: api::webrtc::IceClientAddrs::default(),
+            verify_window: None,
+        };
+        let options = peer_options(&params, crate::whep::WhepSessionProgress::default());
+
+        assert!(!options.control_channel);
+    }
 
     #[tokio::test]
     async fn drain_video_forwards_packets_while_targeted() {

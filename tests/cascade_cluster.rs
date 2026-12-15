@@ -21,15 +21,18 @@ mod common;
 
 #[cfg(feature = "cascade")]
 mod cascade_cluster {
+    use std::collections::VecDeque;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Once};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use tokio::net::TcpListener;
     use tokio::sync::{Notify, oneshot, watch};
     use webrtc::media_stream::MediaStreamTrack;
-    use webrtc::media_stream::track_local::TrackLocal;
     use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
+    use webrtc::media_stream::track_local::{TrackLocal, TrackLocalEvent};
+    use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
     use webrtc::peer_connection::{
         MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
         RTCConfigurationBuilder, RTCIceGatheringState, RTCPeerConnectionState,
@@ -37,17 +40,91 @@ mod cascade_cluster {
     };
     use webrtc::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit};
 
+    use rtc::interceptor::{
+        Attribute, Interceptor, Packet as InterceptorPacket, Slot, StreamInfo, TaggedPacket,
+    };
+    use rtc::peer_connection::configuration::interceptor_registry::{
+        Registry, register_default_interceptors,
+    };
+    use rtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
+    use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
     use rtc::rtp::header::Header;
     use rtc::rtp::packet::Packet;
     use rtc::rtp_transceiver::rtp_sender::{
         RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
     };
+    use rtc::sansio::Protocol;
+    use rtc::shared::error::Error as RtcError;
 
     use liveman::config::{CascadeMode, CheckCascadeTickTime};
 
     use crate::common::shutdown_signal;
 
     static TRACING_INIT: Once = Once::new();
+
+    /// Deliver only downstream keyframe requests to the test publisher's
+    /// local track. The production peer installs the equivalent interceptor;
+    /// without it inbound RTCP stops at the end of rtc's interceptor chain.
+    struct KeyframeFeedbackToApplication {
+        read_queue: VecDeque<TaggedPacket>,
+        write_queue: VecDeque<TaggedPacket>,
+    }
+
+    impl KeyframeFeedbackToApplication {
+        fn new() -> Self {
+            Self {
+                read_queue: VecDeque::new(),
+                write_queue: VecDeque::new(),
+            }
+        }
+    }
+
+    impl Protocol<TaggedPacket, TaggedPacket, ()> for KeyframeFeedbackToApplication {
+        type Rout = TaggedPacket;
+        type Wout = TaggedPacket;
+        type Eout = ();
+        type Time = Instant;
+        type Error = RtcError;
+
+        fn handle_read(&mut self, mut msg: TaggedPacket) -> Result<(), Self::Error> {
+            if let InterceptorPacket::Rtcp(packets) = &msg.message.packet {
+                let requests = packets
+                    .iter()
+                    .filter(|packet| {
+                        let any = packet.as_any();
+                        any.is::<PictureLossIndication>() || any.is::<FullIntraRequest>()
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if !requests.is_empty() {
+                    msg.message.packet = InterceptorPacket::Rtcp(requests);
+                    msg.message.add(Attribute::DeliverToApplication);
+                }
+            }
+            self.read_queue.push_back(msg);
+            Ok(())
+        }
+
+        fn poll_read(&mut self) -> Option<Self::Rout> {
+            self.read_queue.pop_front()
+        }
+
+        fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
+            self.write_queue.push_back(msg);
+            Ok(())
+        }
+
+        fn poll_write(&mut self) -> Option<Self::Wout> {
+            self.write_queue.pop_front()
+        }
+    }
+
+    impl Interceptor for KeyframeFeedbackToApplication {
+        fn bind_local_stream(&mut self, _info: &StreamInfo) {}
+        fn unbind_local_stream(&mut self, _info: &StreamInfo) {}
+        fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
+        fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
+    }
 
     fn init_test_environment() {
         TRACING_INIT.call_once(|| {
@@ -62,6 +139,7 @@ mod cascade_cluster {
 
     struct Cluster {
         liveman: SocketAddr,
+        liveman_token: Option<String>,
         edge0: SocketAddr,
         edge1: SocketAddr,
         cloud: SocketAddr,
@@ -84,12 +162,14 @@ mod cascade_cluster {
     /// Build the liveman config for the three-node edge+cloud topology. The
     /// listener is bound separately so a test can restart liveman (new port,
     /// independent shutdown) against the same nodes.
-    fn liveman_config(
+    fn liveman_config_with_cloud_limit(
         mode: CascadeMode,
         liveman: SocketAddr,
         edge0: SocketAddr,
         edge1: SocketAddr,
         cloud: SocketAddr,
+        cloud_sub_max: Option<u16>,
+        liveman_token: Option<&str>,
     ) -> liveman::config::Config {
         let mut cfg = liveman::config::Config::default();
         cfg.http.listen = liveman;
@@ -113,6 +193,7 @@ mod cascade_cluster {
                 alias: "cloud".to_string(),
                 url: format!("http://{cloud}"),
                 mode: liveman::config::UpdateMode::Sse,
+                sub_max: cloud_sub_max,
                 ..Default::default()
             },
         ];
@@ -120,6 +201,7 @@ mod cascade_cluster {
         cfg.cascade.close_other_sub = true;
         cfg.cascade.check_tick_time = CheckCascadeTickTime(1000);
         cfg.cascade.maximum_idle_time = 1000;
+        cfg.auth.tokens = liveman_token.into_iter().map(str::to_owned).collect();
         cfg.validate().unwrap();
         cfg
     }
@@ -132,13 +214,42 @@ mod cascade_cluster {
         edge1: SocketAddr,
         cloud: SocketAddr,
     ) -> (SocketAddr, oneshot::Sender<()>) {
+        boot_liveman_with_cloud_limit(mode, edge0, edge1, cloud, None).await
+    }
+
+    async fn boot_liveman_with_cloud_limit(
+        mode: CascadeMode,
+        edge0: SocketAddr,
+        edge1: SocketAddr,
+        cloud: SocketAddr,
+        cloud_sub_max: Option<u16>,
+    ) -> (SocketAddr, oneshot::Sender<()>) {
+        boot_liveman_with_options(mode, edge0, edge1, cloud, cloud_sub_max, None).await
+    }
+
+    async fn boot_liveman_with_options(
+        mode: CascadeMode,
+        edge0: SocketAddr,
+        edge1: SocketAddr,
+        cloud: SocketAddr,
+        cloud_sub_max: Option<u16>,
+        liveman_token: Option<&str>,
+    ) -> (SocketAddr, oneshot::Sender<()>) {
         let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
             .await
             .unwrap();
         let addr = listener.local_addr().unwrap();
         // Bound first: `http.public` (the pinned cascade endpoint nodes push
         // to) is derived from the real address by validate().
-        let cfg = liveman_config(mode, addr, edge0, edge1, cloud);
+        let cfg = liveman_config_with_cloud_limit(
+            mode,
+            addr,
+            edge0,
+            edge1,
+            cloud,
+            cloud_sub_max,
+            liveman_token,
+        );
         let (tx, rx) = oneshot::channel::<()>();
         tokio::spawn(liveman::serve(cfg, listener, async {
             let _ = rx.await;
@@ -150,6 +261,21 @@ mod cascade_cluster {
     /// cloud node behind a single liveman. Nodes update liveman over SSE so
     /// routing decisions see fresh state.
     async fn boot_cluster(mode: CascadeMode) -> Cluster {
+        boot_cluster_with_cloud_limit(mode, None).await
+    }
+
+    async fn boot_cluster_with_cloud_limit(
+        mode: CascadeMode,
+        cloud_sub_max: Option<u16>,
+    ) -> Cluster {
+        boot_cluster_with_options(mode, cloud_sub_max, None).await
+    }
+
+    async fn boot_cluster_with_options(
+        mode: CascadeMode,
+        cloud_sub_max: Option<u16>,
+        liveman_token: Option<&str>,
+    ) -> Cluster {
         let edge0 = boot_liveion(|_| {}).await;
         let edge1 = boot_liveion(|_| {}).await;
         let cloud = boot_liveion(|cfg| {
@@ -159,9 +285,12 @@ mod cascade_cluster {
         })
         .await;
 
-        let (liveman, shutdown) = boot_liveman(mode, edge0, edge1, cloud).await;
+        let (liveman, shutdown) =
+            boot_liveman_with_options(mode, edge0, edge1, cloud, cloud_sub_max, liveman_token)
+                .await;
         Cluster {
             liveman,
+            liveman_token: liveman_token.map(str::to_owned),
             edge0,
             edge1,
             cloud,
@@ -173,6 +302,7 @@ mod cascade_cluster {
     struct StateHandler {
         state_tx: watch::Sender<RTCPeerConnectionState>,
         gather_complete: Arc<Notify>,
+        packets: Option<Arc<AtomicU64>>,
     }
 
     #[async_trait::async_trait]
@@ -184,6 +314,19 @@ mod cascade_cluster {
             if state == RTCIceGatheringState::Complete {
                 self.gather_complete.notify_one();
             }
+        }
+
+        async fn on_track(&self, track: Arc<dyn TrackRemote>) {
+            let Some(packets) = self.packets.clone() else {
+                return;
+            };
+            tokio::spawn(async move {
+                while let Some(event) = track.poll().await {
+                    if let TrackRemoteEvent::OnRtpPacket(_) = event {
+                        packets.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
         }
     }
 
@@ -197,12 +340,16 @@ mod cascade_cluster {
         let handler: Arc<dyn PeerConnectionEventHandler> = Arc::new(StateHandler {
             state_tx,
             gather_complete: gather_complete.clone(),
+            packets: None,
         });
         let mut media_engine = MediaEngine::default();
         media_engine.register_default_codecs().unwrap();
+        let registry = register_default_interceptors(Registry::new(), &mut media_engine).unwrap();
+        let registry = registry.with(Slot::from(20_000), KeyframeFeedbackToApplication::new());
         let peer: Arc<dyn PeerConnection> = Arc::new(
             PeerConnectionBuilder::<SocketAddr>::new()
                 .with_media_engine(media_engine)
+                .with_interceptor_registry(registry)
                 .with_handler(handler)
                 .with_udp_addrs(crate::common::loopback_ice_udp_addrs())
                 .with_configuration(RTCConfigurationBuilder::new().build())
@@ -211,6 +358,37 @@ mod cascade_cluster {
                 .unwrap(),
         );
         (peer, state_rx, gather_complete)
+    }
+
+    async fn build_counting_peer() -> (
+        Arc<dyn PeerConnection>,
+        watch::Receiver<RTCPeerConnectionState>,
+        Arc<Notify>,
+        Arc<AtomicU64>,
+    ) {
+        let (state_tx, state_rx) = watch::channel(RTCPeerConnectionState::New);
+        let gather_complete = Arc::new(Notify::new());
+        let packets = Arc::new(AtomicU64::new(0));
+        let handler: Arc<dyn PeerConnectionEventHandler> = Arc::new(StateHandler {
+            state_tx,
+            gather_complete: gather_complete.clone(),
+            packets: Some(packets.clone()),
+        });
+        let mut media_engine = MediaEngine::default();
+        media_engine.register_default_codecs().unwrap();
+        let registry = register_default_interceptors(Registry::new(), &mut media_engine).unwrap();
+        let peer: Arc<dyn PeerConnection> = Arc::new(
+            PeerConnectionBuilder::<SocketAddr>::new()
+                .with_media_engine(media_engine)
+                .with_interceptor_registry(registry)
+                .with_handler(handler)
+                .with_udp_addrs(crate::common::loopback_ice_udp_addrs())
+                .with_configuration(RTCConfigurationBuilder::new().build())
+                .build()
+                .await
+                .unwrap(),
+        );
+        (peer, state_rx, gather_complete, packets)
     }
 
     /// Wait for local ICE gathering to complete (bounded) so the offer
@@ -243,14 +421,20 @@ mod cascade_cluster {
         );
     }
 
-    async fn post_sdp(client: &reqwest::Client, url: String, sdp: String) -> String {
-        let res = client
+    async fn post_sdp(
+        client: &reqwest::Client,
+        url: String,
+        sdp: String,
+        token: Option<&str>,
+    ) -> String {
+        let mut request = client
             .post(url)
             .header(http::header::CONTENT_TYPE, "application/sdp")
-            .body(sdp)
-            .send()
-            .await
-            .unwrap();
+            .body(sdp);
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        let res = request.send().await.unwrap();
         assert_eq!(http::StatusCode::CREATED, res.status());
         res.text().await.unwrap()
     }
@@ -287,6 +471,7 @@ mod cascade_cluster {
             &reqwest::Client::new(),
             format!("http://{}{}", cluster.liveman, api::path::whep(stream)),
             offer_sdp,
+            cluster.liveman_token.as_deref(),
         )
         .await;
         peer.set_remote_description(RTCSessionDescription::answer(answer).unwrap())
@@ -296,35 +481,92 @@ mod cascade_cluster {
         (peer, state_rx)
     }
 
+    async fn whep_viewer_with_packet_count(
+        cluster: &Cluster,
+        stream: &str,
+        who: &str,
+    ) -> (Arc<dyn PeerConnection>, Arc<AtomicU64>) {
+        let (peer, state_rx, gather_complete, packets) = build_counting_peer().await;
+        peer.add_transceiver_from_kind(
+            RtpCodecKind::Video,
+            Some(RTCRtpTransceiverInit {
+                direction: RTCRtpTransceiverDirection::Recvonly,
+                streams: vec![],
+                send_encodings: vec![],
+            }),
+        )
+        .await
+        .unwrap();
+        let offer = peer.create_offer(None).await.unwrap();
+        peer.set_local_description(offer).await.unwrap();
+        gather_fully(&gather_complete).await;
+
+        let answer = post_sdp(
+            &reqwest::Client::new(),
+            format!("http://{}{}", cluster.liveman, api::path::whep(stream)),
+            peer.local_description().await.unwrap().sdp,
+            cluster.liveman_token.as_deref(),
+        )
+        .await;
+        peer.set_remote_description(RTCSessionDescription::answer(answer).unwrap())
+            .await
+            .unwrap();
+        wait_connected(state_rx, who).await;
+        (peer, packets)
+    }
+
     /// The camera: a WHIP publisher pinned to its edge node through liveman,
     /// so a new stream can never land on the cloud directly.
-    async fn whip_publish(cluster: &Cluster, alias: &str, stream: &str) -> Arc<dyn PeerConnection> {
+    async fn whip_publish_with_track(
+        cluster: &Cluster,
+        alias: &str,
+        stream: &str,
+    ) -> (Arc<dyn PeerConnection>, Arc<dyn TrackLocal>) {
+        whip_publish_with_codec(cluster, alias, stream, "video/VP8", true).await
+    }
+
+    async fn whip_publish_with_codec(
+        cluster: &Cluster,
+        alias: &str,
+        stream: &str,
+        mime_type: &str,
+        start_pump_immediately: bool,
+    ) -> (Arc<dyn PeerConnection>, Arc<dyn TrackLocal>) {
         let (peer, state_rx, gather_complete) = build_peer().await;
+        let codec = RTCRtpCodec {
+            mime_type: mime_type.to_owned(),
+            clock_rate: 90000,
+            channels: 0,
+            sdp_fmtp_line: if mime_type.eq_ignore_ascii_case("video/H264") {
+                "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f".to_owned()
+            } else {
+                String::new()
+            },
+            rtcp_feedback: vec![],
+        };
+        let encodings = vec![RTCRtpEncodingParameters {
+            rtp_coding_parameters: RTCRtpCodingParameters {
+                ssrc: Some(0xca5cade0),
+                ..Default::default()
+            },
+            codec,
+            ..Default::default()
+        }];
         let track: Arc<dyn TrackLocal> = Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
             stream.to_string(),
             format!("{stream}-video"),
             stream.to_string(),
             RtpCodecKind::Video,
-            vec![RTCRtpEncodingParameters {
-                rtp_coding_parameters: RTCRtpCodingParameters {
-                    ssrc: Some(0xca5cade0),
-                    ..Default::default()
-                },
-                codec: RTCRtpCodec {
-                    mime_type: "video/VP8".to_owned(),
-                    clock_rate: 90000,
-                    channels: 0,
-                    sdp_fmtp_line: String::new(),
-                    rtcp_feedback: vec![],
-                },
-                ..Default::default()
-            }],
+            encodings,
         )));
         peer.add_track(track.clone()).await.unwrap();
         let offer = peer.create_offer(None).await.unwrap();
         peer.set_local_description(offer).await.unwrap();
         gather_fully(&gather_complete).await;
-        let offer_sdp = peer.local_description().await.unwrap().sdp;
+        let mut offer_sdp = peer.local_description().await.unwrap().sdp;
+        if mime_type.eq_ignore_ascii_case("video/H264") {
+            offer_sdp = prefer_vp8_in_offer(&offer_sdp);
+        }
 
         let answer = post_sdp(
             &reqwest::Client::new(),
@@ -334,6 +576,7 @@ mod cascade_cluster {
                 api::path::whip_with_node(stream, alias)
             ),
             offer_sdp,
+            cluster.liveman_token.as_deref(),
         )
         .await;
         peer.set_remote_description(RTCSessionDescription::answer(answer).unwrap())
@@ -341,9 +584,42 @@ mod cascade_cluster {
             .unwrap();
         wait_connected(state_rx, "publisher").await;
 
-        // Pump dummy VP8 packets so codec-readiness checks (WHEP sources,
-        // subscriber answers) see real media. Stops on its own when the
-        // peer closes (writes start failing).
+        if start_pump_immediately {
+            spawn_packet_pump(
+                track.clone(),
+                if mime_type.eq_ignore_ascii_case("video/H264") {
+                    102
+                } else {
+                    96
+                },
+            );
+        }
+        (peer, track)
+    }
+
+    fn prefer_vp8_in_offer(sdp: &str) -> String {
+        let mut lines = Vec::new();
+        let has_vp8 = sdp
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case("a=rtpmap:96 VP8/90000"));
+        for line in sdp.lines() {
+            if let Some(rest) = line.strip_prefix("m=video ") {
+                let mut parts = rest.split_whitespace();
+                let port = parts.next().unwrap();
+                let proto = parts.next().unwrap();
+                let payloads = parts.filter(|pt| *pt != "96").collect::<Vec<_>>();
+                lines.push(format!("m=video {port} {proto} 96 {}", payloads.join(" ")));
+                if !has_vp8 {
+                    lines.push("a=rtpmap:96 VP8/90000".to_owned());
+                }
+            } else {
+                lines.push(line.to_owned());
+            }
+        }
+        lines.join("\r\n") + "\r\n"
+    }
+
+    fn spawn_packet_pump(track: Arc<dyn TrackLocal>, payload_type: u8) {
         tokio::spawn(async move {
             let mut sequence_number: u16 = 0;
             let mut timestamp: u32 = 0;
@@ -351,14 +627,14 @@ mod cascade_cluster {
                 let packet = Packet {
                     header: Header {
                         version: 2,
-                        payload_type: 96,
+                        payload_type,
                         sequence_number,
                         timestamp,
                         ssrc: 0xca5cade0,
                         ..Default::default()
                     },
-                    // Minimal VP8 payload descriptor + dummy picture data;
-                    // the SFU forwards RTP without parsing the payload.
+                    // Dummy media payload; the SFU forwards RTP without
+                    // parsing the codec payload.
                     payload: vec![0x10, 0x80, 0x01, 0x02, 0x03, 0x04].into(),
                 };
                 if track.write_rtp(packet).await.is_err() {
@@ -369,7 +645,10 @@ mod cascade_cluster {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         });
-        peer
+    }
+
+    async fn whip_publish(cluster: &Cluster, alias: &str, stream: &str) -> Arc<dyn PeerConnection> {
+        whip_publish_with_track(cluster, alias, stream).await.0
     }
 
     async fn streams_of(addr: SocketAddr) -> Vec<api::response::Stream> {
@@ -423,14 +702,15 @@ mod cascade_cluster {
     }
 
     async fn delete_viewer(cluster: &Cluster, stream: &str, session: &str) {
-        let res = reqwest::Client::new()
-            .delete(format!(
-                "http://{}/session/{}/{}",
-                cluster.liveman, stream, session
-            ))
-            .send()
-            .await
-            .unwrap();
+        let client = reqwest::Client::new();
+        let mut request = client.delete(format!(
+            "http://{}/session/{}/{}",
+            cluster.liveman, stream, session
+        ));
+        if let Some(token) = cluster.liveman_token.as_deref() {
+            request = request.bearer_auth(token);
+        }
+        let res = request.send().await.unwrap();
         assert_eq!(http::StatusCode::NO_CONTENT, res.status());
     }
 
@@ -440,13 +720,16 @@ mod cascade_cluster {
             "liveman sees the stream",
             Duration::from_secs(10),
             || async {
-                let res = reqwest::get(format!(
+                let client = reqwest::Client::new();
+                let mut request = client.get(format!(
                     "http://{}{}",
                     cluster.liveman,
                     api::path::streams("")
-                ))
-                .await
-                .unwrap();
+                ));
+                if let Some(token) = cluster.liveman_token.as_deref() {
+                    request = request.bearer_auth(token);
+                }
+                let res = request.send().await.unwrap();
                 let body: Vec<serde_json::Value> = res.json().await.unwrap();
                 body.iter().any(|s| s["id"] == stream)
             },
@@ -697,6 +980,289 @@ mod cascade_cluster {
         run_edge_cloud_loop(CascadeMode::Push).await;
     }
 
+    /// A push cascade re-enters liveman through its alias-pinned WHIP API.
+    /// When liveman protects that API, the cascade command must pass one of
+    /// liveman's own accepted tokens to the source node for the WHIP leg.
+    #[tokio::test]
+    async fn cascade_push_authenticates_the_liveman_whip_leg() {
+        init_test_environment();
+        let token = "cascade-service-token";
+        let cluster = boot_cluster_with_options(CascadeMode::Push, None, Some(token)).await;
+        let stream = "protected-cascade";
+
+        let publisher = whip_publish(&cluster, "edge0", stream).await;
+        wait_liveman_sees(&cluster, stream).await;
+        let (direct_viewer, _) = whep_viewer(&cluster, stream, "direct-viewer").await;
+        let (overflow_viewer, _) = whep_viewer(&cluster, stream, "overflow-viewer").await;
+
+        wait_until(
+            "authenticated push cascade publishes on the destination",
+            Duration::from_secs(15),
+            || async {
+                let streams = streams_of(cluster.cloud).await;
+                find_stream(&streams, stream).is_some_and(|stream| {
+                    stream.publish.sessions.iter().any(|publisher| {
+                        publisher.state == api::response::RTCPeerConnectionState::Connected
+                    })
+                })
+            },
+        )
+        .await;
+
+        for peer in [publisher, direct_viewer, overflow_viewer] {
+            let _ = peer.close().await;
+        }
+    }
+
+    /// Liveman replicas deliver cascade intents at least once. The source
+    /// live777 node owns idempotency: concurrent commands for the same
+    /// `(stream, target)` must converge on one outbound cascade session.
+    #[tokio::test]
+    async fn concurrent_identical_push_commands_create_one_cascade() {
+        init_test_environment();
+        let cluster = boot_cluster(CascadeMode::Push).await;
+        let stream = "idempotent-push";
+        let publisher = whip_publish(&cluster, "edge0", stream).await;
+        wait_liveman_sees(&cluster, stream).await;
+
+        let target_url = format!(
+            "http://{}{}",
+            cluster.liveman,
+            api::path::whip_with_node(stream, "cloud")
+        );
+        let source_url = format!("http://{}{}", cluster.edge0, api::path::cascade(stream));
+        let mut requests = tokio::task::JoinSet::new();
+        for _ in 0..20 {
+            let source_url = source_url.clone();
+            let target_url = target_url.clone();
+            requests.spawn(async move {
+                reqwest::Client::new()
+                    .post(source_url)
+                    .json(&api::request::Cascade {
+                        source_url: None,
+                        target_url: Some(target_url),
+                        token: None,
+                    })
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+            });
+        }
+        while let Some(result) = requests.join_next().await {
+            assert!(result.unwrap().is_success());
+        }
+
+        wait_until(
+            "one connected push cascade on the destination",
+            Duration::from_secs(15),
+            || async {
+                find_stream(&streams_of(cluster.cloud).await, stream).is_some_and(|stream| {
+                    stream.publish.sessions.iter().any(|publisher| {
+                        publisher.state == api::response::RTCPeerConnectionState::Connected
+                    })
+                })
+            },
+        )
+        .await;
+
+        let edge_streams = streams_of(cluster.edge0).await;
+        let edge_stream = find_stream(&edge_streams, stream).unwrap();
+        let active_matching = active_subs(edge_stream)
+            .into_iter()
+            .filter(|session| {
+                session
+                    .cascade
+                    .as_ref()
+                    .and_then(|cascade| cascade.target_url.as_deref())
+                    == Some(target_url.as_str())
+            })
+            .count();
+        assert_eq!(1, active_matching);
+
+        let _ = publisher.close().await;
+    }
+
+    #[tokio::test]
+    async fn push_idempotency_is_scoped_to_each_destination() {
+        init_test_environment();
+        let cluster = boot_cluster(CascadeMode::Push).await;
+        let stream = "two-push-targets";
+        let publisher = whip_publish(&cluster, "edge0", stream).await;
+        wait_liveman_sees(&cluster, stream).await;
+
+        let targets = [
+            format!(
+                "http://{}{}",
+                cluster.liveman,
+                api::path::whip_with_node(stream, "edge1")
+            ),
+            format!(
+                "http://{}{}",
+                cluster.liveman,
+                api::path::whip_with_node(stream, "cloud")
+            ),
+        ];
+        let source_url = format!("http://{}{}", cluster.edge0, api::path::cascade(stream));
+        let mut requests = tokio::task::JoinSet::new();
+        for target_url in targets.clone() {
+            let source_url = source_url.clone();
+            requests.spawn(async move {
+                reqwest::Client::new()
+                    .post(source_url)
+                    .json(&api::request::Cascade {
+                        source_url: None,
+                        target_url: Some(target_url),
+                        token: None,
+                    })
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+            });
+        }
+        while let Some(result) = requests.join_next().await {
+            assert!(result.unwrap().is_success());
+        }
+
+        for (address, target_url) in [cluster.edge1, cluster.cloud]
+            .into_iter()
+            .zip(targets.iter())
+        {
+            wait_until(
+                "each push destination has a connected publisher",
+                Duration::from_secs(15),
+                || async {
+                    find_stream(&streams_of(address).await, stream).is_some_and(|stream| {
+                        stream.publish.sessions.iter().any(|publisher| {
+                            publisher.state == api::response::RTCPeerConnectionState::Connected
+                        })
+                    })
+                },
+            )
+            .await;
+
+            let edge_streams = streams_of(cluster.edge0).await;
+            let edge_stream = find_stream(&edge_streams, stream).unwrap();
+            let matching = active_subs(edge_stream)
+                .into_iter()
+                .filter(|session| {
+                    session
+                        .cascade
+                        .as_ref()
+                        .and_then(|cascade| cascade.target_url.as_deref())
+                        == Some(target_url.as_str())
+                })
+                .count();
+            assert_eq!(1, matching);
+        }
+
+        let _ = publisher.close().await;
+    }
+
+    /// A viewer that joins the cascade destination after the source node's
+    /// startup PLI burst still needs a fresh keyframe. Its PLI/FIR must cross
+    /// the cascade subscriber and reach the original WHIP publisher.
+    #[tokio::test]
+    async fn cascade_push_relays_late_viewer_keyframe_requests() {
+        init_test_environment();
+        let cluster = boot_cluster(CascadeMode::Push).await;
+        let stream = "late-viewer-keyframe";
+        let (publisher, publisher_track) = whip_publish_with_track(&cluster, "edge0", stream).await;
+        let keyframe_requests = Arc::new(AtomicU64::new(0));
+        let keyframe_requests_task = keyframe_requests.clone();
+        tokio::spawn(async move {
+            while let Some(event) = publisher_track.poll().await {
+                let TrackLocalEvent::OnRtcpPacket(packets) = event else {
+                    continue;
+                };
+                let count = packets
+                    .iter()
+                    .filter(|packet| {
+                        let any = packet.as_any();
+                        any.is::<PictureLossIndication>() || any.is::<FullIntraRequest>()
+                    })
+                    .count() as u64;
+                keyframe_requests_task.fetch_add(count, Ordering::Relaxed);
+            }
+        });
+
+        wait_liveman_sees(&cluster, stream).await;
+        let (direct_viewer, _) = whep_viewer(&cluster, stream, "direct-viewer").await;
+        let (overflow_viewer, _) = whep_viewer(&cluster, stream, "overflow-viewer").await;
+        wait_until(
+            "push cascade is connected before the late viewer",
+            Duration::from_secs(15),
+            || async {
+                find_stream(&streams_of(cluster.cloud).await, stream).is_some_and(|stream| {
+                    stream.publish.sessions.iter().any(|publisher| {
+                        publisher.state == api::response::RTCPeerConnectionState::Connected
+                    })
+                })
+            },
+        )
+        .await;
+
+        // The source subscriber's startup requests end after 7.5 seconds.
+        // Reset after that window so the assertion can only be satisfied by
+        // feedback caused by the newly attached destination viewer.
+        tokio::time::sleep(Duration::from_secs(9)).await;
+        keyframe_requests.store(0, Ordering::Relaxed);
+        let (late_viewer, _) = whep_viewer(&cluster, stream, "late-viewer").await;
+        wait_until(
+            "late destination viewer keyframe request reaches original publisher",
+            Duration::from_secs(5),
+            || async { keyframe_requests.load(Ordering::Relaxed) > 0 },
+        )
+        .await;
+
+        for peer in [publisher, direct_viewer, overflow_viewer, late_viewer] {
+            let _ = peer.close().await;
+        }
+    }
+
+    /// A push cascade can be requested as soon as the WHIP session is
+    /// connected, before the publisher's first RTP packet exposes the real
+    /// codec. The cascade offer must wait for that track instead of falling
+    /// back to VP8: otherwise an H264 publisher produces a Connected
+    /// destination peer that receives no RTP.
+    #[tokio::test]
+    async fn cascade_push_waits_for_h264_track_before_offering() {
+        init_test_environment();
+        let cluster = boot_cluster(CascadeMode::Push).await;
+        let stream = "delayed-h264-cascade";
+        let (publisher, publisher_track) =
+            whip_publish_with_codec(&cluster, "edge0", stream, "video/H264", false).await;
+        wait_liveman_sees(&cluster, stream).await;
+
+        // Fill the source node's direct-viewer slot without sending media.
+        let (direct_viewer, _) = whep_viewer(&cluster, stream, "direct-viewer").await;
+
+        // Let the overflow request start the cascade before exposing the
+        // H264 track. One second is intentionally much longer than the
+        // in-process cascade-control path and still keeps the test bounded.
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            spawn_packet_pump(publisher_track, 102);
+        });
+        let (overflow_viewer, packets) =
+            whep_viewer_with_packet_count(&cluster, stream, "overflow-viewer").await;
+
+        wait_until(
+            "H264 RTP crosses the cascade",
+            Duration::from_secs(10),
+            || {
+                let packets = packets.clone();
+                async move { packets.load(Ordering::Relaxed) > 0 }
+            },
+        )
+        .await;
+
+        for peer in [publisher, direct_viewer, overflow_viewer] {
+            let _ = peer.close().await;
+        }
+    }
+
     /// Cluster operators manage per-node sources through liveman only
     /// (alias-pinned proxy of liveion's `/api/sources/...`): create a WHEP
     /// source on the cloud pulling from the edge, watch the bridge come up,
@@ -877,6 +1443,7 @@ mod cascade_cluster {
         let (liveman, shutdown) = boot_liveman(CascadeMode::Push, edge0, edge1, cloud).await;
         let cluster1 = Cluster {
             liveman,
+            liveman_token: None,
             edge0,
             edge1,
             cloud,
@@ -923,6 +1490,7 @@ mod cascade_cluster {
         let (liveman, shutdown) = boot_liveman(CascadeMode::Push, edge0, edge1, cloud).await;
         let _cluster2 = Cluster {
             liveman,
+            liveman_token: None,
             edge0,
             edge1,
             cloud,
@@ -956,7 +1524,144 @@ mod cascade_cluster {
         let _ = v1.close().await;
     }
 
-    /// Cascade intents are keyed by stream: two streams on two edges
+    /// A designated recording node is an independent consumer of a cascade.
+    /// Losing the last WHEP viewer must not reap that hop until the control plane
+    /// releases the durable recording lease.
+    #[tokio::test]
+    async fn recording_lease_keeps_a_viewerless_cascade_alive() {
+        init_test_environment();
+        let cluster = boot_cluster(CascadeMode::Push).await;
+        let stream = "recorded-cam";
+        let publisher = whip_publish(&cluster, "edge0", stream).await;
+        wait_liveman_sees(&cluster, stream).await;
+        let (viewer1, _) = whep_viewer(&cluster, stream, "record-viewer1").await;
+        let (viewer2, _) = whep_viewer(&cluster, stream, "record-viewer2").await;
+
+        let destinations = [("edge1", cluster.edge1), ("cloud", cluster.cloud)];
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let destination = loop {
+            let mut found = None;
+            for (alias, address) in destinations {
+                if find_stream(&streams_of(address).await, stream).is_some_and(|info| {
+                    info.publish.sessions.iter().any(|session| {
+                        session.state == api::response::RTCPeerConnectionState::Connected
+                    })
+                }) {
+                    found = Some((alias, address));
+                    break;
+                }
+            }
+            if let Some(destination) = found {
+                break destination;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for recording cascade destination"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+
+        let client = reqwest::Client::new();
+        let retained = client
+            .put(format!(
+                "http://{}/api/cascades/{stream}/{}",
+                cluster.liveman, destination.0
+            ))
+            .json(&serde_json::json!({
+                "sourceNode": "edge0",
+                "recordingRequired": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(retained.status(), http::StatusCode::NO_CONTENT);
+
+        let _ = viewer1.close().await;
+        let _ = viewer2.close().await;
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(
+            find_stream(&streams_of(destination.1).await, stream).is_some_and(|info| {
+                info.publish.sessions.iter().any(|session| {
+                    session.state == api::response::RTCPeerConnectionState::Connected
+                })
+            }),
+            "recording lease must outlive the one-second viewer idle timeout"
+        );
+
+        let released = client
+            .delete(format!(
+                "http://{}/api/cascades/{stream}/{}/recording",
+                cluster.liveman, destination.0
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(released.status(), http::StatusCode::NO_CONTENT);
+        wait_until(
+            "released recording cascade is reaped",
+            Duration::from_secs(20),
+            || async {
+                find_stream(&streams_of(destination.1).await, stream).is_none_or(|info| {
+                    !info.publish.sessions.iter().any(|session| {
+                        session.state != api::response::RTCPeerConnectionState::Closed
+                    })
+                })
+            },
+        )
+        .await;
+        let _ = publisher.close().await;
+    }
+
+    /// A single stream may fan out to more than one destination. Every node
+    /// is capped at one viewer so the third viewer must create a second hop
+    /// instead of being returned to the already-full first destination.
+    #[tokio::test]
+    async fn one_stream_cascades_to_two_destinations() {
+        init_test_environment();
+        let cluster = boot_cluster_with_cloud_limit(CascadeMode::Pull, Some(1)).await;
+        let stream = "large-meeting";
+        let publisher = whip_publish(&cluster, "edge0", stream).await;
+        wait_liveman_sees(&cluster, stream).await;
+
+        let (viewer1, _) = whep_viewer(&cluster, stream, "viewer1").await;
+        let (viewer2, _) = whep_viewer(&cluster, stream, "viewer2").await;
+        let (viewer3, _) = whep_viewer(&cluster, stream, "viewer3").await;
+
+        for (address, destination) in [(cluster.edge1, "edge1"), (cluster.cloud, "cloud")] {
+            wait_until(
+                "destination has a connected cascade publisher and viewer",
+                Duration::from_secs(20),
+                || async {
+                    let streams = streams_of(address).await;
+                    find_stream(&streams, stream).is_some_and(|info| {
+                        info.publish.sessions.iter().any(|session| {
+                            session.state == api::response::RTCPeerConnectionState::Connected
+                        }) && active_subs(info).len() == 1
+                    })
+                },
+            )
+            .await;
+            assert!(
+                find_stream(&streams_of(address).await, stream).is_some(),
+                "{destination} must host the cascaded stream"
+            );
+        }
+        wait_until(
+            "anchor preserves both outbound cascade hops",
+            Duration::from_secs(20),
+            || async {
+                find_stream(&streams_of(cluster.edge0).await, stream)
+                    .is_some_and(|info| active_subs(info).len() == 2)
+            },
+        )
+        .await;
+
+        for peer in [publisher, viewer1, viewer2, viewer3] {
+            let _ = peer.close().await;
+        }
+    }
+
+    /// Cascade intents are keyed by stream and destination: two streams on two edges
     /// overflow independently, each cascades to the cloud, and neither
     /// edge ever carries the other's stream.
     #[tokio::test]

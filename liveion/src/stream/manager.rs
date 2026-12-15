@@ -1647,7 +1647,10 @@ impl Manager {
         &self,
         streams: Vec<String>,
     ) -> Result<tokio::sync::mpsc::Receiver<Vec<api::response::Stream>>> {
-        let (send, recv) = tokio::sync::mpsc::channel(64);
+        // A stream snapshot supersedes every older snapshot. Keep a single
+        // item of backpressure so a slow Liveman/dashboard cannot accumulate
+        // a long queue of obsolete, increasingly large full snapshots.
+        let (send, recv) = tokio::sync::mpsc::channel(1);
         let mut event_recv = self.event_sender.subscribe();
         let stream_map = self.stream_map.clone();
         let stream_cfg = self.config.stream.clone();
@@ -1703,17 +1706,41 @@ impl Manager {
             loop {
                 tokio::select! {
                     event = event_recv.recv() => {
-                        match event {
+                        let mut relevant = match event {
                             Ok(event) => {
-                                if !(streams.is_empty() || streams.iter().any(|s| s == event.stream())) {
-                                    continue;
-                                }
+                                streams.is_empty() || streams.iter().any(|s| s == event.stream())
                             }
                             // Re-sync unconditionally after dropping events.
-                            Err(broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(broadcast::error::RecvError::Lagged(_)) => true,
                             Err(broadcast::error::RecvError::Closed) => break,
+                        };
+
+                        // Lifecycle bursts (one publisher causes many WHEP
+                        // transitions) are level-triggered for a snapshot
+                        // consumer: drain the burst and serialize only the
+                        // newest state. A lagged receiver also forces a full
+                        // re-sync, regardless of the optional stream filter.
+                        let mut events_closed = false;
+                        loop {
+                            match event_recv.try_recv() {
+                                Ok(event) => {
+                                    relevant |= streams.is_empty()
+                                        || streams.iter().any(|s| s == event.stream());
+                                }
+                                Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                                    relevant = true;
+                                }
+                                Err(broadcast::error::TryRecvError::Empty) => break,
+                                Err(broadcast::error::TryRecvError::Closed) => {
+                                    events_closed = true;
+                                    break;
+                                }
+                            }
                         }
-                        if !send_snapshot(&stream_map, &stream_cfg, &virtual_subscribers, &streams, &mut last_payload, &send).await {
+                        if relevant && !send_snapshot(&stream_map, &stream_cfg, &virtual_subscribers, &streams, &mut last_payload, &send).await {
+                            break;
+                        }
+                        if events_closed {
                             break;
                         }
                     }
@@ -2493,6 +2520,43 @@ mod tests {
         }
 
         assert_eq!(created_events, 1);
+    }
+
+    #[tokio::test]
+    async fn slow_sse_consumer_converges_to_latest_snapshot_after_event_burst() {
+        let cancel = CancellationToken::new();
+        let manager = Manager::new(Config::default(), cancel.clone()).await;
+        let mut snapshots = manager.sse_handler(vec![]).await.unwrap();
+
+        // Leave the initial snapshot unread while lifecycle changes arrive.
+        // A dashboard or Liveman replica can be slow for a short period; it
+        // must not then replay a long queue of obsolete full snapshots.
+        for index in 0..80 {
+            manager
+                .stream_create(format!("burst-{index:03}"))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let mut latest_seen = false;
+        for _ in 0..3 {
+            let snapshot = timeout(Duration::from_secs(1), snapshots.recv())
+                .await
+                .expect("SSE snapshot stalled")
+                .expect("SSE producer stopped");
+            if snapshot.iter().any(|stream| stream.id == "burst-079") {
+                latest_seen = true;
+                break;
+            }
+        }
+
+        assert!(
+            latest_seen,
+            "slow SSE consumer replayed obsolete snapshots instead of converging"
+        );
+        cancel.cancel();
     }
 
     #[tokio::test]

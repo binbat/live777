@@ -1,5 +1,8 @@
 use anyhow::{Context, Result};
-use sea_orm::{ConnectOptions, Database, DatabaseConnection};
+use sea_orm::{
+    ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbBackend, Statement,
+    TransactionTrait,
+};
 use std::{path::PathBuf, time::Duration};
 use tracing::info;
 
@@ -27,8 +30,22 @@ impl DatabaseService {
         info!("Connecting to database: {}", connection_url);
         let connection = Database::connect(opt).await?;
 
-        // Run migrations to ensure tables exist
-        Migrator::up(&connection, None).await?;
+        // PostgreSQL DDL is not safe when two replicas run the same migration
+        // concurrently. Serialize startup migrations inside one transaction;
+        // the xact lock releases on commit or rollback, including failures.
+        if connection.get_database_backend() == DbBackend::Postgres {
+            let transaction = connection.begin().await?;
+            transaction
+                .execute(Statement::from_string(
+                    DbBackend::Postgres,
+                    "SELECT pg_advisory_xact_lock(7778890)".to_string(),
+                ))
+                .await?;
+            Migrator::up(&transaction, None).await?;
+            transaction.commit().await?;
+        } else {
+            Migrator::up(&connection, None).await?;
+        }
 
         info!("Database connection established and migrations completed");
 

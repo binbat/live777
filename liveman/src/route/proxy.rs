@@ -2,7 +2,7 @@ use axum::{
     Router,
     extract::{Path, Request, State},
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
 };
 // https://docs.rs/axum/latest/axum/extract/struct.Query.html
 // For handling multiple values for the same query parameter, in a ?foo=1&foo=2&foo=3 fashion, use axum_extra::extract::Query instead.
@@ -50,6 +50,16 @@ pub fn route() -> Router<AppState> {
             post(api_whep),
         )
         .route("/api/nodes/", get(node::index))
+        .route("/api/cluster-state", get(node::cluster_state))
+        .route("/api/nodes/{alias}/state", put(node::update_state))
+        .route(
+            "/api/cascades/{stream}/{destination}",
+            put(cascade::put_intent),
+        )
+        .route(
+            "/api/cascades/{stream}/{destination}/recording",
+            delete(cascade::release_recording),
+        )
         .route("/api/streams/", get(stream::index))
         .route("/api/streams/{stream}", get(stream::show))
         .route("/api/streams/{stream}", post(stream::create))
@@ -61,40 +71,53 @@ pub fn route() -> Router<AppState> {
 }
 
 async fn api_whip(
-    State(state): State<AppState>,
+    State(mut state): State<AppState>,
     Path((alias, stream)): Path<(String, String)>,
     mut req: Request,
 ) -> Result<Response> {
     let uri = format!("/whip/{stream}");
     *req.uri_mut() = Uri::try_from(uri).unwrap();
 
-    match state.storage.get_map_server().get(&alias).cloned() {
-        Some(server) => {
-            let res = request_proxy(state.clone(), req, &server).await?;
-            let location = session_location_of(&res, "WHIP");
-            record_session_location(&state, location, &stream, &server.alias, "WHIP").await;
-            Ok(res)
-        }
-        None => Err(AppError::NoAvailableNode),
-    }
+    let server = pinned_server(&mut state, &alias).await?;
+    let res = request_proxy(state.clone(), req, &server).await?;
+    let location = session_location_of(&res, "WHIP");
+    record_session_location(&state, location, &stream, &server.alias, "WHIP").await?;
+    Ok(res)
 }
 
 async fn api_whep(
-    State(state): State<AppState>,
+    State(mut state): State<AppState>,
     Path((alias, stream)): Path<(String, String)>,
     mut req: Request,
 ) -> Result<Response> {
     let uri = format!("/whep/{stream}");
     *req.uri_mut() = Uri::try_from(uri).unwrap();
 
-    match state.storage.get_map_server().get(&alias).cloned() {
-        Some(server) => {
-            let res = request_proxy(state.clone(), req, &server).await?;
-            let location = session_location_of(&res, "WHEP");
-            record_session_location(&state, location, &stream, &server.alias, "WHEP").await;
-            Ok(res)
+    let server = pinned_server(&mut state, &alias).await?;
+    cascade::wait_for_destination_stream(&mut state, &stream, &alias).await;
+    let res = request_proxy(state.clone(), req, &server).await?;
+    let location = session_location_of(&res, "WHEP");
+    record_session_location(&state, location, &stream, &server.alias, "WHEP").await?;
+    Ok(res)
+}
+
+async fn pinned_server(state: &mut AppState, alias: &str) -> Result<Server> {
+    state.storage.nodes().await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+    loop {
+        let nodes = state.storage.get_map_nodes();
+        let node = nodes.get(alias).ok_or(AppError::UnknownNode)?;
+        if node.online {
+            return Ok((alias.to_string(), node.clone()).into());
         }
-        None => Err(AppError::NoAvailableNode),
+        if tokio::time::Instant::now() >= deadline {
+            return Err(AppError::NodeUnhealthy);
+        }
+        // SSE-mode nodes start offline and flip online as soon as their
+        // initial stream subscription is established. Preserve strict
+        // health routing while avoiding a startup race for the first pinned
+        // publisher after liveman itself has begun accepting requests.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 }
 
@@ -109,10 +132,10 @@ async fn record_session_location(
     stream: &str,
     alias: &str,
     op: &str,
-) {
+) -> Result<()> {
     let Some(location) = location else {
         error!("{op} Error: Location not found");
-        return;
+        return Ok(());
     };
     state
         .storage
@@ -124,6 +147,7 @@ async fn record_session_location(
         .session_put(location.clone(), alias.to_string())
         .await
         .unwrap();
+    state.cluster.put_session(&location, alias, stream).await?;
     // Overlay the session on capacity accounting until the next snapshot
     // makes it authoritative (publishers don't consume subscriber capacity).
     if op == "WHEP" {
@@ -131,6 +155,7 @@ async fn record_session_location(
             .storage
             .pending_sub_add(location, alias.to_string(), stream.to_string());
     }
+    Ok(())
 }
 
 /// Pull the fields `record_session_location` needs out of a proxied
@@ -200,6 +225,8 @@ async fn whip(
             debug!(nodes = nodes.len(), "available routing candidates");
             if !query_extract.nodes.is_empty() {
                 nodes.retain(|x| query_extract.nodes.contains(&x.alias));
+            } else {
+                state.storage.filter_accepting(&mut nodes);
             }
             maximum_idle_node(state.clone(), nodes, stream.clone()).await
         }
@@ -218,7 +245,8 @@ async fn whip(
             match resp {
                 Ok(mut res) => {
                     let location = session_location_of(&res, "WHIP");
-                    record_session_location(&state, location, &stream, &server.alias, "WHIP").await;
+                    record_session_location(&state, location, &stream, &server.alias, "WHIP")
+                        .await?;
                     extra_ice(res.headers_mut(), state.config.extra_ice).await?;
                     Ok(res)
                 }
@@ -251,6 +279,7 @@ async fn whep(
 
     let target = match maximum_idle_node {
         Some(server) => Some(server),
+        None if !query_extract.nodes.is_empty() => return Err(AppError::NoAvailableNode),
         None => {
             match cascade::cascade_new_node(state.clone(), servers.clone(), stream.clone()).await {
                 Ok(server) => Some(server),
@@ -266,7 +295,8 @@ async fn whep(
             match resp {
                 Ok(mut res) => {
                     let location = session_location_of(&res, "WHEP");
-                    record_session_location(&state, location, &stream, &server.alias, "WHEP").await;
+                    record_session_location(&state, location, &stream, &server.alias, "WHEP")
+                        .await?;
                     extra_ice(res.headers_mut(), state.config.extra_ice).await?;
                     Ok(res)
                 }
@@ -278,23 +308,47 @@ async fn whep(
 }
 
 async fn session(
-    State(mut state): State<AppState>,
+    State(state): State<AppState>,
     Path((stream, session)): Path<(String, String)>,
     req: Request,
 ) -> Result<Response> {
     let session_path = api::path::session(&stream, &session);
     let is_delete = req.method() == http::Method::DELETE;
-    match state.storage.session_get(session_path.clone()).await {
-        Ok(server) => {
+    // Replicated cluster state is authoritative in HA mode. A process-local
+    // storage snapshot can outlive a DELETE handled by another replica and
+    // must never resurrect that route.
+    let route = if is_delete {
+        state.cluster.session_node_readonly(&session_path).await?
+    } else {
+        state.cluster.session_node(&session_path).await?
+    };
+    let server = match route {
+        Some(alias) => Some(
+            state
+                .storage
+                .server_by_alias(&alias)
+                .map_err(|_| AppError::UnknownNode)?,
+        ),
+        None => None,
+    };
+    match server {
+        Some(server) => {
             let res = request_proxy(state.clone(), req, &server).await?;
             // A deleted session leaves the routing table immediately; the
             // node snapshot (SSE or poll) only converges later.
             if is_delete && res.status().is_success() {
-                state.storage.session_remove(&session_path).await?;
+                state.cluster.remove_session(&session_path).await?;
+                if let Err(error) = state.storage.session_remove(&session_path).await {
+                    tracing::debug!(
+                        ?error,
+                        session_path,
+                        "local session snapshot was already absent after cluster delete"
+                    );
+                }
             }
             Ok(res)
         }
-        Err(_) => Err(AppError::ResourceNotFound),
+        None => Err(AppError::ResourceNotFound),
     }
 }
 
@@ -304,21 +358,7 @@ pub(crate) async fn request_proxy(
     target: &Server,
 ) -> Result<Response> {
     Span::current().record("target_addr", target.url.clone());
-    let path = req.uri().path();
-    let path_query = req
-        .uri()
-        .path_and_query()
-        .map(|v| v.as_str())
-        .unwrap_or(path);
-    let uri = format!("{}{}", target.url, path_query);
-    *req.uri_mut() = Uri::try_from(uri).unwrap();
-    req.headers_mut().remove("Authorization");
-    if !target.token.is_empty() {
-        req.headers_mut().insert(
-            &header::AUTHORIZATION,
-            HeaderValue::from_str(&format!("Bearer {}", target.token))?,
-        );
-    };
+    retarget_request(&mut req, target)?;
 
     let (headers, body) = req.into_parts();
     use http_body_util::BodyExt;
@@ -333,6 +373,29 @@ pub(crate) async fn request_proxy(
         .map_err(|_| AppError::RequestProxyError)?;
     let res = http::Response::from(res);
     Ok(res.into_response())
+}
+
+fn retarget_request(req: &mut Request, target: &Server) -> Result<()> {
+    let path = req.uri().path();
+    let path_query = req
+        .uri()
+        .path_and_query()
+        .map(|v| v.as_str())
+        .unwrap_or(path);
+    let uri = format!("{}{}", target.url, path_query);
+    *req.uri_mut() = Uri::try_from(uri).unwrap();
+    // The incoming Host belongs to a reverse proxy or Liveman. Keeping it while
+    // dialing a remote HTTPS node breaks virtual-host routing at the node's reverse
+    // proxy. Let reqwest derive Host from the rewritten absolute URI.
+    req.headers_mut().remove(header::HOST);
+    req.headers_mut().remove("Authorization");
+    if !target.token.is_empty() {
+        req.headers_mut().insert(
+            &header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {}", target.token))?,
+        );
+    };
+    Ok(())
 }
 
 async fn maximum_idle_node(
@@ -407,4 +470,36 @@ async fn maximum_idle_node(
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retargeting_removes_the_original_virtual_host() {
+        let mut request = Request::builder()
+            .uri("https://meet.example/whip/stream-1?nodes=media-cd")
+            .header(header::HOST, "meet.example")
+            .header(header::AUTHORIZATION, "Bearer browser-token")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let target = Server {
+            url: "https://media-cd.example:10443/live777".into(),
+            token: "node-token".into(),
+            ..Default::default()
+        };
+
+        retarget_request(&mut request, &target).unwrap();
+
+        assert_eq!(
+            request.uri(),
+            "https://media-cd.example:10443/live777/whip/stream-1?nodes=media-cd"
+        );
+        assert!(!request.headers().contains_key(header::HOST));
+        assert_eq!(
+            request.headers().get(header::AUTHORIZATION).unwrap(),
+            "Bearer node-token"
+        );
+    }
 }
