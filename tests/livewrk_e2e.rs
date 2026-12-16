@@ -212,11 +212,10 @@ fn parse_json_report(stdout: &str, stderr: &str) -> serde_json::Value {
     let report = serde_json::from_str::<serde_json::Value>(stdout.trim()).unwrap_or_else(|e| {
         panic!("livewrk stdout is not pure JSON: {e}\nstdout:\n{stdout}\nstderr:\n{stderr}")
     });
-    assert_eq!(report["schema_version"], 1, "report:\n{stdout}");
     for key in ["stats", "verification", "failures", "warnings", "success"] {
         assert!(report.get(key).is_some(), "missing {key}:\n{stdout}");
     }
-    assert_eq!(report.as_object().unwrap().len(), 6, "report:\n{stdout}");
+    assert_eq!(report.as_object().unwrap().len(), 5, "report:\n{stdout}");
     report
 }
 

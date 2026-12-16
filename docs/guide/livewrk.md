@@ -130,12 +130,11 @@ Media write errors and RTCP feedback (NACK/PLI) are shown when non-zero;
 `whip` runs report sent packets, `whep` runs received ones.
 
 With `--output json`, stdout contains only one JSON report and logs go to
-stderr. Schema version 1 has the following top-level fields (the same fields
+stderr. The report has the following top-level fields (the same fields
 are emitted for successful and failed runs):
 
 ```json
 {
-  "schema_version": 1,
   "stats": {
     "sessions_total": 2,
     "sessions_connected": 2,

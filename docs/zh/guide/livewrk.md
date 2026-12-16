@@ -119,12 +119,11 @@ just livewrk-whep 100 60 load-0
 媒体写入错误和 RTCP 反馈（NACK/PLI）在非零时显示；`whip` 运行统计发送的包数，
 `whep` 运行统计接收的包数。
 
-使用 `--output json` 时，stdout 只包含一个 JSON 报告，日志写入 stderr。schema
-第 1 版包含以下顶层字段（成功和失败的运行都会输出相同字段）：
+使用 `--output json` 时，stdout 只包含一个 JSON 报告，日志写入 stderr。报告包含以下
+顶层字段（成功和失败的运行都会输出相同字段）：
 
 ```json
 {
-  "schema_version": 1,
   "stats": {
     "sessions_total": 2,
     "sessions_connected": 2,

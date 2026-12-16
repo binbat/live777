@@ -3,8 +3,6 @@ use serde::Serialize;
 use super::LoadtestStats;
 use super::whep::VerifyStats;
 
-pub const SCHEMA_VERSION: u32 = 1;
-
 /// Warning/failure text for a verification run that ended before a single
 /// decode window completed. Shared with tests so the assertion cannot drift
 /// from the message producers emit.
@@ -23,7 +21,6 @@ pub struct AcceptanceCriteria {
 
 #[derive(Debug, Serialize)]
 pub struct RunReport {
-    pub schema_version: u32,
     pub stats: LoadtestStats,
     pub verification: Option<VerifyStats>,
     pub failures: Vec<String>,
@@ -34,7 +31,6 @@ pub struct RunReport {
 impl RunReport {
     pub fn operational_failure(message: String) -> Self {
         Self {
-            schema_version: SCHEMA_VERSION,
             stats: LoadtestStats::default(),
             verification: None,
             failures: vec![message],
@@ -142,7 +138,6 @@ impl RunReport {
 
         let success = failures.is_empty();
         Self {
-            schema_version: SCHEMA_VERSION,
             stats,
             verification,
             failures,
@@ -418,7 +413,6 @@ mod tests {
 
         for case in cases {
             let report = RunReport::new(case.stats, case.verification, case.criteria);
-            assert_eq!(report.schema_version, SCHEMA_VERSION, "{}", case.name);
             assert_eq!(report.success, case.success, "{}", case.name);
             assert_eq!(report.failures, case.failures, "{}", case.name);
             assert_eq!(report.warnings, case.warnings, "{}", case.name);
