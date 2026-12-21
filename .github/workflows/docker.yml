@@ -12,6 +12,7 @@ on:
       - '.dockerignore'
       - 'docker/**'
       - 'scripts/docker-smoke.sh'
+      - 'scripts/install-prebuilt-ffmpeg.sh'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'package.json'

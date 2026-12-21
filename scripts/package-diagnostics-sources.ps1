@@ -67,12 +67,15 @@ function New-SourcePackage {
     Add-Source -Kind project -Name live777 -SourceVersion $ProjectCommit -Path project
 
     $VcpkgRoot = if ($env:VCPKG_ROOT) { $env:VCPKG_ROOT } else { Join-Path $env:GITHUB_WORKSPACE "vcpkg" }
+    if (-not (Test-Path -LiteralPath (Join-Path $VcpkgRoot "vcpkg.exe") -PathType Leaf)) {
+        $env:FFMPEG_PLATFORM = "windows"
+        $env:FFMPEG_VCPKG = "1"
+        & bash scripts/install-prebuilt-ffmpeg.sh "${env:RUNNER_ARCH}" "$VcpkgRoot"
+        if ($LASTEXITCODE -ne 0) { throw "Unable to install the prebuilt vcpkg source archive" }
+    }
     $Downloads = Join-Path $VcpkgRoot "downloads"
     $Ports = Join-Path $VcpkgRoot "ports"
     $InstalledMetadata = Join-Path $VcpkgRoot "installed/vcpkg"
-    if (-not (Test-Path -LiteralPath (Join-Path $VcpkgRoot "vcpkg.exe") -PathType Leaf)) {
-        throw "vcpkg installation is missing: $VcpkgRoot"
-    }
     $ExpectedFfmpegVersion = "8.1.2"
     $StatusText = Get-Content -LiteralPath (Join-Path $VcpkgRoot "installed/vcpkg/status") -Raw
     $PackageBlock = [regex]::Match($StatusText, '(?ms)^Package:\s+ffmpeg\s*$(.*?)(?=^Package:|\z)')
@@ -127,7 +130,7 @@ function New-SourcePackage {
         "Clone https://github.com/microsoft/vcpkg and check out $VcpkgCommit.",
         "Restore vcpkg/downloads and vcpkg/ports over that checkout, apply vcpkg/tracked-changes.patch if non-empty,",
         "and use vcpkg/overlays as VCPKG_OVERLAY_PORTS. vcpkg/installed preserves the exact package versions and status.",
-        "Run the vcpkg install command from the included Live777 .github/actions/install-ffmpeg/action.yml,",
+        "Run vcpkg install 'ffmpeg[dav1d,opus,svt-av1,vpx,x264,x265]:x64-windows',",
         "pointing --downloads-root at the restored downloads so the cached source archives are used rather than",
         "silently selecting newer sources. Bootstrap vcpkg at the recorded revision before building.",
         "The downloads include the source archives for the copied FFmpeg, codec and other vcpkg DLLs.",

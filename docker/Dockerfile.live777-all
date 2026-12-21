@@ -3,59 +3,20 @@
 # whepprobe) + a `smoke-test` closed-loop media check. Default CMD is live777.
 FROM debian:trixie-slim AS common
 
-RUN apt update -y && apt install -y --no-install-recommends ca-certificates curl
+RUN apt update -y && apt install -y --no-install-recommends ca-certificates curl libgcc-s1
 
-# Codec runtime libraries, shared by the FFmpeg build below and the final image.
-RUN apt install -y --no-install-recommends libaom3 librav1e0.7 libsvtav1enc2 libvpx9 libx264-164 libx265-215 libopus0
+# The prebuilt upstream FFmpeg includes headers and shared libraries for
+# rsmpeg, with codec dependencies linked into the FFmpeg libraries.
+FROM debian:trixie-slim AS builder-ffmpeg
+ARG TARGETARCH
+ARG FFMPEG_VERSION=8.1.2
+ARG FFMPEG_RELEASE=1
+ARG FFMPEG_ARCHIVE_URL
 
-# FFmpeg is built with OpenSSL; the slim base does not carry its runtime.
-RUN apt install -y --no-install-recommends libssl3t64
-
-# Upstream FFmpeg 8.1 shared build. Debian's libav*-dev packages carry
-# field-privatization patches that rsmpeg 0.18 cannot compile against, so the
-# rust builder needs upstream headers + pkg-config + shared libs — and the
-# final image ships the same build so whepprobe/whipsynth find their runtime
-# libraries. Codec set mirrors docker/Dockerfile.live777-client, but the build
-# is shared and installed to /opt/ffmpeg (see .github/actions/install-ffmpeg).
-FROM rust:slim-trixie AS builder-ffmpeg
-ENV FFMPEG_VER=8.1
-
-# rust:slim already carries gcc and libc headers; install only the missing
-# build tools and codec development packages.
-RUN apt update -y && apt install -y --no-install-recommends \
-    g++ make pkg-config nasm \
-    libaom-dev librav1e-dev libsvtav1enc-dev libvpx-dev libx264-dev \
-    libx265-dev libopus-dev libssl-dev
-
-RUN apt install -y --no-install-recommends xz-utils
-
-WORKDIR /app
-
-ADD https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VER}.tar.xz ffmpeg.tar.xz
-RUN tar -xf ffmpeg.tar.xz --strip-components 1
-
-RUN ./configure \
-        --prefix=/opt/ffmpeg \
-        --disable-debug \
-        --disable-stripping \
-        --disable-doc \
-        --enable-gpl \
-        --enable-shared \
-        --disable-static \
-        --enable-libaom \
-        --enable-libopus \
-        --enable-librav1e \
-        --enable-libsvtav1 \
-        --enable-libvpx \
-        --enable-libx264 \
-        --enable-libx265 \
-        --enable-openssl \
-        --enable-version3 \
-        --enable-protocol=dtls \
-        --enable-muxer=whip
-
-RUN make -j"$(nproc)"
-RUN make install
+COPY scripts/install-prebuilt-ffmpeg.sh /tmp/install-prebuilt-ffmpeg.sh
+RUN apt update -y && apt install -y --no-install-recommends ca-certificates curl \
+    && bash /tmp/install-prebuilt-ffmpeg.sh "${TARGETARCH}" /opt/ffmpeg \
+    && rm /tmp/install-prebuilt-ffmpeg.sh
 
 # WebUI assets for live777/liveman (same as Dockerfile.live777-server).
 FROM node:trixie-slim AS builder-node
@@ -74,12 +35,8 @@ FROM rust:slim-trixie AS builder-rust
 
 # pkg-config: rusty_ffmpeg (rsmpeg's link_system_ffmpeg) locates FFmpeg through
 # it. libclang: rsmpeg's bindgen needs it; trixie's libclang (LLVM 19) predates
-# the LLVM 22 AST change that breaks bindgen 0.71. The codec development
-# packages also resolve the shared FFmpeg build's transitive link dependencies.
-RUN apt update -y && apt install -y --no-install-recommends \
-    pkg-config libclang-dev \
-    libaom-dev librav1e-dev libsvtav1enc-dev libvpx-dev libx264-dev \
-    libx265-dev libopus-dev libssl-dev
+# the LLVM 22 AST change that breaks bindgen 0.71.
+RUN apt update -y && apt install -y --no-install-recommends pkg-config libclang-dev
 
 WORKDIR /app
 
@@ -87,7 +44,7 @@ COPY . .
 
 COPY --from=builder-node /app/assets/ assets
 
-# Upstream FFmpeg headers and shared libraries for the rsmpeg build.
+# Prebuilt upstream FFmpeg headers and shared libraries for the rsmpeg build.
 COPY --from=builder-ffmpeg /opt/ffmpeg /opt/ffmpeg
 
 # Stamped into the binaries by libs/version; the build context has no .git.
@@ -97,6 +54,7 @@ ARG LIVE777_VERSION
 # .github/actions/install-ffmpeg); LD_LIBRARY_PATH covers the shared libs.
 ENV FFMPEG_PKG_CONFIG_PATH=/opt/ffmpeg/lib/pkgconfig
 ENV PKG_CONFIG_PATH=/opt/ffmpeg/lib/pkgconfig
+ENV FFMPEG_LINK_MODE=dynamic
 ENV LD_LIBRARY_PATH=/opt/ffmpeg/lib
 
 # crates.io can reset multiplexed HTTP/2 streams on slow or filtered networks.

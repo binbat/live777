@@ -26,7 +26,7 @@ function New-DiagnosticsPackage {
     $LicenseDir = Join-Path $StageDir "licenses"
     $CargoTargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "target" }
     $BuildDir = "$CargoTargetDir/$Target/release"
-    $DllDir = Join-Path $env:GITHUB_WORKSPACE "vcpkg/installed/x64-windows/bin"
+    $DllDir = Join-Path $env:GITHUB_WORKSPACE "ffmpeg-install/bin"
 
     Remove-Item -LiteralPath $StageDir -Recurse -Force -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Path $BinDir, $ThirdPartyDir, $LicenseDir -Force | Out-Null
@@ -64,7 +64,7 @@ function New-DiagnosticsPackage {
     }
     [System.IO.File]::WriteAllLines((Join-Path $ThirdPartyDir "copied-files.tsv"), $Provenance, [System.Text.UTF8Encoding]::new($false))
 
-    $ShareDir = Join-Path $env:GITHUB_WORKSPACE "vcpkg/installed/x64-windows/share"
+    $ShareDir = Join-Path $env:GITHUB_WORKSPACE "ffmpeg-install/share"
     $VcpkgNotices = @(Get-ChildItem -LiteralPath $ShareDir -Recurse -Filter "copyright" -File)
     if ($VcpkgNotices.Count -eq 0) {
         throw "No vcpkg copyright notices found in $ShareDir"
