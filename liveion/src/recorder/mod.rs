@@ -354,13 +354,13 @@ pub async fn start(
     )
     .await?;
     let info = task.info.clone();
+    update_index_on_start(&stream, &info).await;
     {
         let mut map = TASKS.write().await;
         map.insert(stream.clone(), task);
     }
 
     tracing::info!("[recorder] spawn recording task for {}", stream);
-    update_index_on_start(&stream, &info).await;
     Ok(info)
 }
 
