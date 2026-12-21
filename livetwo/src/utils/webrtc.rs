@@ -48,7 +48,9 @@ fn setting_engine_with_options(
     disable_mdns: bool,
     addrs: &api::webrtc::IceClientAddrs,
 ) -> SettingEngine {
-    let builder = SettingEngineBuilder::new();
+    let builder = SettingEngineBuilder::new()
+        .with_dtls_flight_interval(api::webrtc::WEBRTC_DTLS_FLIGHT_INTERVAL)
+        .with_dtls_maximum_retransmit_number(api::webrtc::WEBRTC_DTLS_MAX_RETRANSMITS);
     let builder = if disable_mdns {
         builder.with_multicast_dns_mode(MulticastDnsMode::Disabled)
     } else {

@@ -1045,7 +1045,9 @@ impl PeerForwardInternal {
     fn build_setting_engine(&self, direction: IceDirection) -> SettingEngine {
         let mut builder = SettingEngineBuilder::new()
             .with_multicast_dns_mode(MulticastDnsMode::Disabled)
-            .with_lite(self.ice.ice_lite);
+            .with_lite(self.ice.ice_lite)
+            .with_dtls_flight_interval(api::webrtc::WEBRTC_DTLS_FLIGHT_INTERVAL)
+            .with_dtls_maximum_retransmit_number(api::webrtc::WEBRTC_DTLS_MAX_RETRANSMITS);
         if let Some(provider) = &self.ice.crypto_provider {
             builder = builder.with_crypto_provider(provider.clone());
         }

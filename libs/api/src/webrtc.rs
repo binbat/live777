@@ -3,6 +3,20 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 pub const DEFAULT_WEBRTC_ICE_ADDR: &str = "udp://auto";
 const LOOPBACK_WEBRTC_ICE_ADDR: &str = "127.0.0.1:0";
 
+/// Initial DTLS handshake flight retransmission interval.
+///
+/// 500 ms stays above typical WAN RTT + certificate-signing latency while
+/// fitting 4 retransmissions (0.5 s, 1.5 s, 3.5 s, 7.5 s) inside liveion's
+/// 15 s connection-establishment watchdog under RFC 6347 §4.2.4.1 backoff.
+pub const WEBRTC_DTLS_FLIGHT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Maximum DTLS handshake flight retransmissions before failing.
+///
+/// With a 500 ms initial interval and RFC 6347 §4.2.4.1 exponential backoff
+/// (0.5 + 1 + 2 + 4 + 8 + 16 s), 5 retries bound a stalled handshake to
+/// 31.5 s instead of rtc-dtls's 183 s default (1 s × 7 retries).
+pub const WEBRTC_DTLS_MAX_RETRANSMITS: usize = 5;
+
 /// Resolved ICE transport configuration for one protocol (UDP or TCP).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IceTransportAddrs {
