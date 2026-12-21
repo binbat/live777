@@ -31,6 +31,10 @@ if [[ ${FFMPEG_VCPKG:-0} == 1 ]]; then
     [[ ${PLATFORM} == windows ]] || { echo "The vcpkg archive is only available for Windows" >&2; exit 1; }
     PACKAGE_ARCH+=-vcpkg
 fi
+if [[ ${FFMPEG_HOMEBREW:-0} == 1 ]]; then
+    [[ ${PLATFORM} == macos ]] || { echo "The Homebrew archive is only available for macOS" >&2; exit 1; }
+    PACKAGE_ARCH+=-homebrew
+fi
 ARCHIVE="ffmpeg-webrtc_${VERSION}-${RELEASE}_${PACKAGE_ARCH}.tar.gz"
 URL=${FFMPEG_ARCHIVE_URL:-"https://github.com/binbat/repo/releases/download/release-ffmpeg-webrtc-v${VERSION}/${ARCHIVE}"}
 DOWNLOAD_DIR=$(mktemp -d)

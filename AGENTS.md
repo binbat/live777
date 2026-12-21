@@ -339,9 +339,10 @@ Notes:
   plus Docker use prebuilt upstream FFmpeg 8.1.2 archives from `binbat/repo`,
   installed by `scripts/install-prebuilt-ffmpeg.sh` (`FFMPEG_PLATFORM` selects
   the archive). Set `FFMPEG_LINK_MODE=dynamic` and the platform library paths
-  shown in `.github/actions/install-ffmpeg/action.yml`. macOS installs codec
-  runtime libraries with Homebrew; Windows diagnostics downloads the separate
-  vcpkg source archive only when packaging corresponding sources.
+  shown in `.github/actions/install-ffmpeg/action.yml`. macOS archives include
+  codec dylibs and license metadata; macOS diagnostics downloads a separate
+  Homebrew source archive only when packaging corresponding sources. Windows
+  diagnostics similarly uses a separate vcpkg source archive.
 
 ## Security Considerations
 

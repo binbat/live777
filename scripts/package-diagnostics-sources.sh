@@ -131,77 +131,18 @@ collect_linux_sources() {
     [[ ${found} == true ]] || { echo "No Linux dependency source packages collected" >&2; return 1; }
 }
 
-homebrew_formula_for_file() {
-    local resolved cellar relative
-    resolved=$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$1")
-    cellar=$(brew --cellar)
-    [[ ${resolved} == "${cellar}/"* ]] || return 1
-    relative=${resolved#"${cellar}"/}
-    printf '%s\n' "${relative%%/*}"
-}
-
 collect_macos_sources() {
-    local origin formula prefix cache destination expected actual found=false
-    local seen=$'\n'
-    [[ -s ${PROVENANCE} ]] || { echo "Missing copied-library provenance: ${PROVENANCE}" >&2; return 1; }
-    mkdir -p "${SOURCE_DIR}/homebrew/downloads" "${SOURCE_DIR}/homebrew/formula"
-    while IFS=$'\t' read -r _ origin; do
-        [[ ${origin} == "${WORKSPACE}/ffmpeg-install/"* ]] && continue
-        formula=$(homebrew_formula_for_file "${origin}") || {
-            echo "Copied library is not from Homebrew: ${origin}" >&2
-            return 1
-        }
-        [[ ${seen} == *$'\n'"${formula}"$'\n'* ]] && continue
-        seen+="${formula}"$'\n'
-        # The freshness check below requires the installed keg to match the
-        # current formula (`brew fetch` only downloads the latest source), so
-        # upgrade outdated kegs first — the macOS runner image ships
-        # pre-installed formulae (e.g. libgit2) that fall behind homebrew-core
-        # revision bumps. No-op when the keg is already current; an upgrade
-        # failure still surfaces at the version check below.
-        brew upgrade --formula "${formula}" || true
-        prefix=$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$(brew --prefix "${formula}")")
-        cache=$(brew --cache --formula --build-from-source "${formula}")
-        if [[ ! -d ${cache} && ! -s ${cache} ]]; then
-            brew fetch --formula --build-from-source "${formula}"
-            cache=$(brew --cache --formula --build-from-source "${formula}")
-        fi
-        [[ -d ${cache} || -s ${cache} ]] || { echo "Homebrew source cache is missing for ${formula}: ${cache}" >&2; return 1; }
-        destination=${SOURCE_DIR}/homebrew/formula/${formula}
-        mkdir -p "${destination}"
-        # `brew cat` cannot read formula sources in Homebrew's API mode (the
-        # homebrew/core tap is not on disk and can no longer be tapped);
-        # every keg keeps the exact formula it was installed from in its
-        # .brew/ directory, which is also version-faithful for old kegs.
-        keg_formula=${prefix}/.brew/${formula}.rb
-        [[ -f ${keg_formula} ]] || {
-            echo "Missing formula source in keg for ${formula}: ${keg_formula}" >&2
-            return 1
-        }
-        cp "${keg_formula}" "${destination}/${formula}.rb"
-        brew info --json=v2 --formula "${formula}" > "${destination}/info.json"
-        [[ -f ${prefix}/INSTALL_RECEIPT.json ]] || { echo "Missing Homebrew install receipt for ${formula}" >&2; return 1; }
-        cp "${prefix}/INSTALL_RECEIPT.json" "${destination}/INSTALL_RECEIPT.json"
-        expected=$(python3 - "${destination}/info.json" <<'PY'
-import json, sys
-with open(sys.argv[1], encoding="utf-8") as handle:
-    formula = json.load(handle)["formulae"][0]
-version = formula["versions"]["stable"]
-revision = formula.get("revision", 0)
-print(version if not revision else f"{version}_{revision}")
-PY
-)
-        actual=${prefix##*/}
-        [[ ${actual} == "${expected}" ]] || {
-            echo "Homebrew formula ${formula} provides ${expected}, but copied libraries came from ${actual}" >&2
-            return 1
-        }
-        cp -R "${cache}" "${SOURCE_DIR}/homebrew/downloads/${cache##*/}"
-        add_source homebrew-formula "${formula}" "${actual}" "homebrew/formula/${formula}"
-        add_source homebrew-source "${formula}" "${actual}" "homebrew/downloads/${cache##*/}"
-        found=true
-    done < "${PROVENANCE}"
-    [[ ${found} == true ]] || { echo "No Homebrew source archives collected" >&2; return 1; }
+    local source_input kind name source_version path
+    source_input=${DIST}/source-input/homebrew
+    rm -rf "${source_input}"
+    mkdir -p "${source_input}"
+    FFMPEG_PLATFORM=macos FFMPEG_HOMEBREW=1 \
+        bash scripts/install-prebuilt-ffmpeg.sh "$(uname -m)" "${source_input}"
+    cp -R "${source_input}/homebrew" "${SOURCE_DIR}/"
+    while IFS=$'\t' read -r kind name source_version path; do
+        [[ ${kind} == kind ]] && continue
+        add_source "${kind}" "${name}" "${source_version}" "${path}"
+    done < "${source_input}/homebrew/SOURCES.tsv"
 }
 
 write_rebuild_instructions() {
@@ -249,8 +190,8 @@ REBUILD
 and install receipt. `homebrew/downloads/` contains the matching source cache,
 not a bottle. Restore those files to Homebrew's `downloads` cache, install the
 included formulas with `brew install --build-from-source`, and use the formula
-metadata to select the recorded version and revision. The source collection
-fails if the currently installed Cellar version differs from the formula.
+metadata to select the recorded version and revision. The prebuilt archive
+provides these files only for diagnostics source packaging.
 REBUILD
             ;;
     esac

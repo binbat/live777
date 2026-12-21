@@ -146,31 +146,9 @@ copy_macos_dependencies() {
 
 copy_macos_notices() {
     local stage_dir=$1
-    local copied origin resolved relative formula prefix candidate destination
-    local cellar found
-    local seen=$'\n'
-    cellar=$(brew --cellar)
-    while IFS=$'\t' read -r copied origin; do
-        [[ ${origin} == "${GITHUB_WORKSPACE:-$PWD}/ffmpeg-install/"* ]] && continue
-        resolved=$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "${origin}")
-        [[ ${resolved} == "${cellar}/"* ]] || { echo "Copied library is not from Homebrew: ${resolved}" >&2; return 1; }
-        relative=${resolved#"${cellar}"/}
-        formula=${relative%%/*}
-        [[ ${seen} == *$'\n'"${formula}"$'\n'* ]] && continue
-        seen+="${formula}"$'\n'
-        prefix=$(brew --prefix "${formula}")
-        found=false
-        while IFS= read -r candidate; do
-            destination=${stage_dir}/licenses/homebrew/${formula}/${candidate#"${prefix}"/}
-            mkdir -p "${destination%/*}"
-            cp -L "${candidate}" "${destination}"
-            found=true
-        done < <(find -L "${prefix}" -type f \( -iname 'COPYING*' -o -iname 'LICENSE*' -o -iname 'NOTICE*' \) -print)
-        [[ ${found} == true ]] || { echo "No license notice installed for Homebrew formula ${formula}" >&2; return 1; }
-        if [[ -f ${prefix}/INSTALL_RECEIPT.json ]]; then
-            cp "${prefix}/INSTALL_RECEIPT.json" "${stage_dir}/licenses/homebrew/${formula}/INSTALL_RECEIPT.json"
-        fi
-    done < "${stage_dir}/third-party/copied-files.tsv"
+    local source=${GITHUB_WORKSPACE:-$PWD}/ffmpeg-install/licenses/homebrew
+    [[ -n $(find "${source}" -type f -print -quit) ]] || { echo "No packaged Homebrew license notices found" >&2; return 1; }
+    cp -R "${source}" "${stage_dir}/licenses/"
 }
 
 sign_macos_bundle() {
