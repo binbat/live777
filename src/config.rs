@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::str::FromStr;
@@ -18,6 +19,114 @@ struct Override {
     value: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum StringArrayTarget {
+    HttpCors,
+    AuthTokens,
+    HooksOnStreamCreated,
+    HooksOnStreamDeleted,
+    HooksOnPublishStarted,
+    HooksOnPublishStopped,
+    HooksOnSourceChanged,
+    SdpVideoCodecs,
+    SdpAudioCodecs,
+    WebRtcIceAddrs,
+    #[cfg(feature = "recorder")]
+    RecorderAutoStreams,
+}
+
+impl StringArrayTarget {
+    fn path(self) -> &'static str {
+        match self {
+            Self::HttpCors => "http.cors",
+            Self::AuthTokens => "auth.tokens",
+            Self::HooksOnStreamCreated => "hooks.on_stream_created",
+            Self::HooksOnStreamDeleted => "hooks.on_stream_deleted",
+            Self::HooksOnPublishStarted => "hooks.on_publish_started",
+            Self::HooksOnPublishStopped => "hooks.on_publish_stopped",
+            Self::HooksOnSourceChanged => "hooks.on_source_changed",
+            Self::SdpVideoCodecs => "sdp.video_codecs",
+            Self::SdpAudioCodecs => "sdp.audio_codecs",
+            Self::WebRtcIceAddrs => "webrtc.ice_addrs",
+            #[cfg(feature = "recorder")]
+            Self::RecorderAutoStreams => "recorder.auto_streams",
+        }
+    }
+
+    fn vec_mut(self, cfg: &mut liveion::config::Config) -> &mut Vec<String> {
+        match self {
+            Self::HttpCors => &mut cfg.http.cors.0,
+            Self::AuthTokens => &mut cfg.auth.tokens,
+            Self::HooksOnStreamCreated => &mut cfg.hooks.hooks.on_stream_created,
+            Self::HooksOnStreamDeleted => &mut cfg.hooks.hooks.on_stream_deleted,
+            Self::HooksOnPublishStarted => &mut cfg.hooks.hooks.on_publish_started,
+            Self::HooksOnPublishStopped => &mut cfg.hooks.hooks.on_publish_stopped,
+            Self::HooksOnSourceChanged => &mut cfg.hooks.hooks.on_source_changed,
+            Self::SdpVideoCodecs => &mut cfg.sdp.video_codecs,
+            Self::SdpAudioCodecs => &mut cfg.sdp.audio_codecs,
+            Self::WebRtcIceAddrs => &mut cfg.webrtc.ice_addrs,
+            #[cfg(feature = "recorder")]
+            Self::RecorderAutoStreams => &mut cfg.recorder.auto_streams,
+        }
+    }
+}
+
+struct IceServerOverride {
+    first_key: String,
+    server: iceserver::IceServer,
+    indexed_urls: BTreeMap<usize, (String, String)>,
+}
+
+#[derive(Default)]
+struct IndexedOverrides {
+    string_arrays: BTreeMap<StringArrayTarget, BTreeMap<usize, (String, String)>>,
+    ice_servers: BTreeMap<usize, IceServerOverride>,
+}
+
+impl IndexedOverrides {
+    fn insert_string(&mut self, target: StringArrayTarget, index: usize, key: &str, value: &str) {
+        self.string_arrays
+            .entry(target)
+            .or_default()
+            .insert(index, (key.to_string(), value.to_string()));
+    }
+
+    fn ice_server_mut(&mut self, index: usize, key: &str) -> &mut IceServerOverride {
+        self.ice_servers
+            .entry(index)
+            .or_insert_with(|| IceServerOverride {
+                first_key: key.to_string(),
+                server: iceserver::IceServer::default(),
+                indexed_urls: BTreeMap::new(),
+            })
+    }
+
+    fn apply(self, cfg: &mut liveion::config::Config) -> Result<()> {
+        for (target, entries) in self.string_arrays {
+            *target.vec_mut(cfg) = finalize_contiguous(target.path(), entries)?;
+        }
+
+        if !self.ice_servers.is_empty() {
+            let entries = self
+                .ice_servers
+                .into_iter()
+                .map(|(index, entry)| (index, (entry.first_key.clone(), entry)))
+                .collect();
+            let items = finalize_contiguous("ice_servers", entries)?;
+            let mut servers = Vec::with_capacity(items.len());
+            for (index, mut item) in items.into_iter().enumerate() {
+                if !item.indexed_urls.is_empty() {
+                    let path = format!("ice_servers.{index}.urls");
+                    item.server.urls = finalize_contiguous(&path, item.indexed_urls)?;
+                }
+                servers.push(item.server);
+            }
+            cfg.ice_servers = servers;
+        }
+        Ok(())
+    }
+}
+
 fn apply_env_from<I>(
     mut config: liveion::config::Config,
     vars: I,
@@ -30,9 +139,11 @@ where
         return Ok(config);
     }
 
+    let mut indexed = IndexedOverrides::default();
     for item in &overrides {
-        apply_override(&mut config, item)?;
+        apply_override(&mut config, &mut indexed, item)?;
     }
+    indexed.apply(&mut config)?;
     Ok(config)
 }
 
@@ -104,7 +215,40 @@ fn is_path_prefix(prefix: &[String], path: &[String]) -> bool {
             .all(|(prefix, segment)| prefix == segment)
 }
 
-fn apply_override(cfg: &mut liveion::config::Config, item: &Override) -> Result<()> {
+fn parse_array_index(segment: &str) -> Result<usize> {
+    if (segment.len() > 1 && segment.starts_with('0'))
+        || segment.is_empty()
+        || !segment.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        bail!(
+            "invalid array index {segment:?} (expected a 0-based non-negative integer without leading zeros)"
+        );
+    }
+    segment.parse::<usize>().map_err(|_| {
+        anyhow!(
+            "invalid array index {segment:?} (expected a 0-based non-negative integer without leading zeros)"
+        )
+    })
+}
+
+fn finalize_contiguous<V>(path: &str, entries: BTreeMap<usize, (String, V)>) -> Result<Vec<V>> {
+    let mut values = Vec::with_capacity(entries.len());
+    for (expected_index, (actual_index, (key, value))) in entries.into_iter().enumerate() {
+        if actual_index != expected_index {
+            bail!(
+                "{key}: array indices for {path:?} must start at 0 and be contiguous (missing index {expected_index})"
+            );
+        }
+        values.push(value);
+    }
+    Ok(values)
+}
+
+fn apply_override(
+    cfg: &mut liveion::config::Config,
+    indexed: &mut IndexedOverrides,
+    item: &Override,
+) -> Result<()> {
     let key = item.key.as_str();
     let raw = item.value.as_str();
     let segments = item.path.iter().map(String::as_str).collect::<Vec<_>>();
@@ -117,8 +261,42 @@ fn apply_override(cfg: &mut liveion::config::Config, item: &Override) -> Result<
             Ok(())
         }
         ["http", "cors"] => replace_json_array(&mut cfg.http.cors, raw).map_err(with_key),
+        ["http", "cors", idx] => {
+            let index = parse_array_index(idx).map_err(with_key)?;
+            indexed.insert_string(StringArrayTarget::HttpCors, index, key, raw);
+            Ok(())
+        }
 
         ["ice_servers"] => replace_json_array(&mut cfg.ice_servers, raw).map_err(with_key),
+        ["ice_servers", idx] => {
+            let index = parse_array_index(idx).map_err(with_key)?;
+            let entry = indexed.ice_server_mut(index, key);
+            replace_json_object(&mut entry.server, raw).map_err(with_key)
+        }
+        ["ice_servers", idx, "urls"] => {
+            let index = parse_array_index(idx).map_err(with_key)?;
+            let entry = indexed.ice_server_mut(index, key);
+            replace_json_array(&mut entry.server.urls, raw).map_err(with_key)
+        }
+        ["ice_servers", idx, "urls", url_idx] => {
+            let index = parse_array_index(idx).map_err(with_key)?;
+            let url_index = parse_array_index(url_idx).map_err(with_key)?;
+            let entry = indexed.ice_server_mut(index, key);
+            entry
+                .indexed_urls
+                .insert(url_index, (key.to_string(), raw.to_string()));
+            Ok(())
+        }
+        ["ice_servers", idx, "username"] => {
+            let index = parse_array_index(idx).map_err(with_key)?;
+            indexed.ice_server_mut(index, key).server.username = raw.to_string();
+            Ok(())
+        }
+        ["ice_servers", idx, "credential"] => {
+            let index = parse_array_index(idx).map_err(with_key)?;
+            indexed.ice_server_mut(index, key).server.credential = raw.to_string();
+            Ok(())
+        }
 
         ["auth"] => replace_json_object(&mut cfg.auth, raw).map_err(with_key),
         ["auth", "secret"] => {
@@ -126,6 +304,11 @@ fn apply_override(cfg: &mut liveion::config::Config, item: &Override) -> Result<
             Ok(())
         }
         ["auth", "tokens"] => replace_json_array(&mut cfg.auth.tokens, raw).map_err(with_key),
+        ["auth", "tokens", idx] => {
+            let index = parse_array_index(idx).map_err(with_key)?;
+            indexed.insert_string(StringArrayTarget::AuthTokens, index, key, raw);
+            Ok(())
+        }
 
         ["log"] => replace_json_object(&mut cfg.log, raw).map_err(with_key),
         ["log", "level"] => {
@@ -165,17 +348,42 @@ fn apply_override(cfg: &mut liveion::config::Config, item: &Override) -> Result<
         ["hooks", "on_stream_created"] => {
             replace_json_array(&mut cfg.hooks.hooks.on_stream_created, raw).map_err(with_key)
         }
+        ["hooks", "on_stream_created", idx] => {
+            let index = parse_array_index(idx).map_err(with_key)?;
+            indexed.insert_string(StringArrayTarget::HooksOnStreamCreated, index, key, raw);
+            Ok(())
+        }
         ["hooks", "on_stream_deleted"] => {
             replace_json_array(&mut cfg.hooks.hooks.on_stream_deleted, raw).map_err(with_key)
+        }
+        ["hooks", "on_stream_deleted", idx] => {
+            let index = parse_array_index(idx).map_err(with_key)?;
+            indexed.insert_string(StringArrayTarget::HooksOnStreamDeleted, index, key, raw);
+            Ok(())
         }
         ["hooks", "on_publish_started"] => {
             replace_json_array(&mut cfg.hooks.hooks.on_publish_started, raw).map_err(with_key)
         }
+        ["hooks", "on_publish_started", idx] => {
+            let index = parse_array_index(idx).map_err(with_key)?;
+            indexed.insert_string(StringArrayTarget::HooksOnPublishStarted, index, key, raw);
+            Ok(())
+        }
         ["hooks", "on_publish_stopped"] => {
             replace_json_array(&mut cfg.hooks.hooks.on_publish_stopped, raw).map_err(with_key)
         }
+        ["hooks", "on_publish_stopped", idx] => {
+            let index = parse_array_index(idx).map_err(with_key)?;
+            indexed.insert_string(StringArrayTarget::HooksOnPublishStopped, index, key, raw);
+            Ok(())
+        }
         ["hooks", "on_source_changed"] => {
             replace_json_array(&mut cfg.hooks.hooks.on_source_changed, raw).map_err(with_key)
+        }
+        ["hooks", "on_source_changed", idx] => {
+            let index = parse_array_index(idx).map_err(with_key)?;
+            indexed.insert_string(StringArrayTarget::HooksOnSourceChanged, index, key, raw);
+            Ok(())
         }
         ["hooks", "timeout_ms"] => {
             cfg.hooks.timeout_ms = parse_int(raw).map_err(with_key)?;
@@ -190,13 +398,28 @@ fn apply_override(cfg: &mut liveion::config::Config, item: &Override) -> Result<
         ["sdp", "video_codecs"] => {
             replace_json_array(&mut cfg.sdp.video_codecs, raw).map_err(with_key)
         }
+        ["sdp", "video_codecs", idx] => {
+            let index = parse_array_index(idx).map_err(with_key)?;
+            indexed.insert_string(StringArrayTarget::SdpVideoCodecs, index, key, raw);
+            Ok(())
+        }
         ["sdp", "audio_codecs"] => {
             replace_json_array(&mut cfg.sdp.audio_codecs, raw).map_err(with_key)
+        }
+        ["sdp", "audio_codecs", idx] => {
+            let index = parse_array_index(idx).map_err(with_key)?;
+            indexed.insert_string(StringArrayTarget::SdpAudioCodecs, index, key, raw);
+            Ok(())
         }
 
         ["webrtc"] => replace_json_object(&mut cfg.webrtc, raw).map_err(with_key),
         ["webrtc", "ice_addrs"] => {
             replace_json_array(&mut cfg.webrtc.ice_addrs, raw).map_err(with_key)
+        }
+        ["webrtc", "ice_addrs", idx] => {
+            let index = parse_array_index(idx).map_err(with_key)?;
+            indexed.insert_string(StringArrayTarget::WebRtcIceAddrs, index, key, raw);
+            Ok(())
         }
         ["webrtc", "ice_lite"] => {
             cfg.webrtc.ice_lite = parse_bool(raw).map_err(with_key)?;
@@ -247,6 +470,12 @@ fn apply_override(cfg: &mut liveion::config::Config, item: &Override) -> Result<
         #[cfg(feature = "recorder")]
         ["recorder", "auto_streams"] => {
             replace_json_array(&mut cfg.recorder.auto_streams, raw).map_err(with_key)
+        }
+        #[cfg(feature = "recorder")]
+        ["recorder", "auto_streams", idx] => {
+            let index = parse_array_index(idx).map_err(with_key)?;
+            indexed.insert_string(StringArrayTarget::RecorderAutoStreams, index, key, raw);
+            Ok(())
         }
         #[cfg(feature = "recorder")]
         ["recorder", "storage"] => {
@@ -492,6 +721,23 @@ on_demand = false
             };
             let result = apply(liveion::config::Config::default(), &[(&key, &raw)]);
             assert!(result.is_ok(), "failed for {key}={raw}: {result:?}");
+
+            if value.is_array() {
+                let indexed_key = if path == ["ice_servers"] {
+                    format!("{key}__0__URLS__0")
+                } else {
+                    format!("{key}__0")
+                };
+                let indexed_value = "value";
+                let indexed_result = apply(
+                    liveion::config::Config::default(),
+                    &[(&indexed_key, indexed_value)],
+                );
+                assert!(
+                    indexed_result.is_ok(),
+                    "failed for {indexed_key}={indexed_value}: {indexed_result:?}"
+                );
+            }
         }
 
         if path == ["stream"] || path == ["recorder", "storage"] {
@@ -636,6 +882,213 @@ on_demand = false
         assert_eq!(cfg.ice_servers[0].username, "user");
         assert_eq!(cfg.ice_servers[0].credential, "1234");
         cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn indexed_string_arrays_replace_whole_toml_arrays_in_numeric_order() {
+        let mut base = base_config();
+        base.auth.tokens = vec!["old-0".to_string(), "old-1".to_string()];
+
+        // Setting only index 0 must replace the entire TOML array (no lingering old-1).
+        let cfg = apply(base.clone(), &[("LIVE777__AUTH__TOKENS__0", "only-one")]).unwrap();
+        assert_eq!(cfg.auth.tokens, ["only-one"]);
+
+        let cfg = apply(
+            base,
+            &[
+                ("LIVE777__AUTH__TOKENS__0", "1234"),
+                ("LIVE777__AUTH__TOKENS__1", "token,with,commas"),
+                ("LIVE777__WEBRTC__ICE_ADDRS__0", "udp://127.0.0.1:0"),
+                ("LIVE777__WEBRTC__ICE_ADDRS__1", "tcp://127.0.0.1:0"),
+                ("LIVE777__HTTP__CORS__0", "https://a.example.com"),
+                ("LIVE777__HTTP__CORS__1", "https://b.example.com"),
+                ("LIVE777__SDP__VIDEO_CODECS__0", "H264"),
+                ("LIVE777__HOOKS__ON_STREAM_CREATED__0", "/hook-0.sh"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(cfg.auth.tokens, ["1234", "token,with,commas"]);
+        assert_eq!(
+            cfg.webrtc.ice_addrs,
+            ["udp://127.0.0.1:0", "tcp://127.0.0.1:0"]
+        );
+        assert_eq!(
+            cfg.http.cors.0,
+            ["https://a.example.com", "https://b.example.com"]
+        );
+        assert_eq!(cfg.sdp.video_codecs, ["H264"]);
+        assert_eq!(cfg.hooks.hooks.on_stream_created, ["/hook-0.sh"]);
+        cfg.validate().unwrap();
+
+        // Numeric ordering beyond index 9 ("10" sorts after "9", not after "1").
+        let keys: Vec<String> = (0..=10)
+            .map(|i| format!("LIVE777__AUTH__TOKENS__{i}"))
+            .collect();
+        let vals: Vec<String> = (0..=10).map(|i| format!("tok-{i}")).collect();
+        let entries: Vec<(&str, &str)> = keys
+            .iter()
+            .zip(&vals)
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let cfg = apply(base_config(), &entries).unwrap();
+        assert_eq!(cfg.auth.tokens, vals);
+    }
+
+    #[cfg(feature = "recorder")]
+    #[test]
+    fn indexed_recorder_auto_streams_replaces_array() {
+        let mut base = liveion::config::Config::default();
+        base.recorder.auto_streams = vec!["old-a".to_string(), "old-b".to_string()];
+        let cfg = apply(base, &[("LIVE777__RECORDER__AUTO_STREAMS__0", "cam-*")]).unwrap();
+        assert_eq!(cfg.recorder.auto_streams, ["cam-*"]);
+    }
+
+    #[test]
+    fn indexed_ice_servers_support_nested_fields_and_mixed_element_forms() {
+        let mut base = base_config();
+        base.ice_servers = vec![
+            iceserver::IceServer {
+                urls: vec!["stun:old-0.example.com:3478".to_string()],
+                username: "old-u".to_string(),
+                credential: "old-p".to_string(),
+            },
+            iceserver::IceServer {
+                urls: vec!["stun:old-1.example.com:3478".to_string()],
+                username: String::new(),
+                credential: String::new(),
+            },
+        ];
+
+        let cfg = apply(
+            base,
+            &[
+                (
+                    "LIVE777__ICE_SERVERS__0__URLS__0",
+                    "turn:turn0.example.com:3478",
+                ),
+                (
+                    "LIVE777__ICE_SERVERS__0__URLS__1",
+                    "turns:turn0.example.com:5349",
+                ),
+                ("LIVE777__ICE_SERVERS__0__USERNAME", "user"),
+                ("LIVE777__ICE_SERVERS__0__CREDENTIAL", "1234"),
+                (
+                    "LIVE777__ICE_SERVERS__1__URLS",
+                    r#"["stun:stun1.example.com:3478"]"#,
+                ),
+                (
+                    "LIVE777__ICE_SERVERS__2",
+                    r#"{"urls":["stun:stun2.example.com:3478"]}"#,
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(cfg.ice_servers.len(), 3);
+        assert_eq!(
+            cfg.ice_servers[0].urls,
+            [
+                "turn:turn0.example.com:3478",
+                "turns:turn0.example.com:5349"
+            ]
+        );
+        assert_eq!(cfg.ice_servers[0].username, "user");
+        assert_eq!(cfg.ice_servers[0].credential, "1234");
+        assert_eq!(cfg.ice_servers[1].urls, ["stun:stun1.example.com:3478"]);
+        assert_eq!(cfg.ice_servers[2].urls, ["stun:stun2.example.com:3478"]);
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn rejects_sparse_leading_zero_invalid_and_conflicting_array_indices() {
+        // 1-based start without index 0.
+        let error = apply(base_config(), &[("LIVE777__AUTH__TOKENS__1", "a")])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("LIVE777__AUTH__TOKENS__1"), "{error}");
+        assert!(error.contains("missing index 0"), "{error}");
+
+        // Sparse gap between 0 and 2.
+        let error = apply(
+            base_config(),
+            &[
+                ("LIVE777__AUTH__TOKENS__0", "a"),
+                ("LIVE777__AUTH__TOKENS__2", "c"),
+            ],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("LIVE777__AUTH__TOKENS__2"), "{error}");
+        assert!(error.contains("missing index 1"), "{error}");
+
+        // Huge index fails fast without huge allocation.
+        let error = apply(base_config(), &[("LIVE777__AUTH__TOKENS__999999999", "a")])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("missing index 0"), "{error}");
+
+        // Sparse gap in ice_servers and ice_servers.0.urls.
+        let error = apply(base_config(), &[("LIVE777__ICE_SERVERS__1__USERNAME", "u")])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("LIVE777__ICE_SERVERS__1__USERNAME"),
+            "{error}"
+        );
+        assert!(error.contains("missing index 0"), "{error}");
+
+        let error = apply(
+            base_config(),
+            &[("LIVE777__ICE_SERVERS__0__URLS__1", "stun:a")],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("LIVE777__ICE_SERVERS__0__URLS__1"),
+            "{error}"
+        );
+        assert!(error.contains("missing index 0"), "{error}");
+
+        // Leading zeros and non-numeric indices.
+        for bad_key in [
+            "LIVE777__AUTH__TOKENS__00",
+            "LIVE777__AUTH__TOKENS__01",
+            "LIVE777__AUTH__TOKENS__foo",
+        ] {
+            let error = apply(base_config(), &[(bad_key, "a")])
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(bad_key), "{error}");
+            assert!(error.contains("invalid array index"), "{error}");
+        }
+
+        // Trailing segment after string array element.
+        let error = apply(base_config(), &[("LIVE777__AUTH__TOKENS__0__EXTRA", "a")])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unknown config path"), "{error}");
+
+        // Mixing whole JSON and indexed forms is rejected as a parent/child conflict.
+        for pair in [
+            [
+                ("LIVE777__AUTH__TOKENS", r#"["a"]"#),
+                ("LIVE777__AUTH__TOKENS__0", "b"),
+            ],
+            [
+                ("LIVE777__ICE_SERVERS", r#"[{"urls":["stun:a"]}]"#),
+                ("LIVE777__ICE_SERVERS__0__USERNAME", "u"),
+            ],
+            [
+                ("LIVE777__ICE_SERVERS__0", r#"{"urls":["stun:a"]}"#),
+                ("LIVE777__ICE_SERVERS__0__USERNAME", "u"),
+            ],
+            [
+                ("LIVE777__ICE_SERVERS__0__URLS", r#"["stun:a"]"#),
+                ("LIVE777__ICE_SERVERS__0__URLS__0", "stun:b"),
+            ],
+        ] {
+            let error = apply(base_config(), &pair).unwrap_err().to_string();
+            assert!(error.contains("conflicts"), "{error}");
+        }
     }
 
     #[test]
@@ -830,7 +1283,7 @@ mqtt_url = "mqtt://file-broker:1883"
                 &[(
                     "LIVE777__NET4MQTT",
                     r#"{"alias":"obj","mqtt_url":"mqtt://obj:1883"}"#,
-                ),],
+                )],
             )
             .unwrap()
             .net4mqtt

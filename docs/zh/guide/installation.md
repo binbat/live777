@@ -126,13 +126,32 @@ live777 --config live777.toml
 的影响。布尔值使用 `true` 或 `false`，数字字段使用严格整数语法。数组和对象
 使用 JSON，并整体替换对应配置值：
 
+数组既支持整体 JSON，也支持从 `0` 开始连续递增的索引写法
+（`__0`、`__1`、...），两种写法都会整体替换对应配置数组（不与 TOML 按元素
+合并）：
+
 ```bash
+# JSON 写法（使用 [] 清空数组）
 export LIVE777__AUTH__TOKENS='["token-a","token-b"]'
 export LIVE777__WEBRTC__ICE_ADDRS='["udp://0.0.0.0:8189","tcp://0.0.0.0:8189"]'
 export LIVE777__ICE_SERVERS='[{"urls":["stun:stun.example.com:3478"]}]'
+
+# 索引写法（0-based、必须连续，不能与父级 JSON 变量混用）
+export LIVE777__AUTH__TOKENS__0=token-a
+export LIVE777__AUTH__TOKENS__1=token-b
+export LIVE777__WEBRTC__ICE_ADDRS__0=udp://0.0.0.0:8189
+export LIVE777__WEBRTC__ICE_ADDRS__1=tcp://0.0.0.0:8189
+export LIVE777__ICE_SERVERS__0__URLS__0=turn:turn.example.com:3478
+export LIVE777__ICE_SERVERS__0__USERNAME=user
+export LIVE777__ICE_SERVERS__0__CREDENTIAL=secret
 ```
 
-使用 `[]` 清空数组。可选配置段 `net4mqtt` 既支持嵌套字段覆盖
+清空数组请使用 JSON 形式的 `[]`。跳号、缺少 `__0` 直接从 `__1` 开始、
+以及 `__01` 这类前导零索引都会导致启动失败。`ice_servers` 同样支持单元素
+JSON（`LIVE777__ICE_SERVERS__0='{...}'`）和 `URLS` JSON
+（`LIVE777__ICE_SERVERS__0__URLS='[...]'`），但父子变量不能混用。
+
+可选配置段 `net4mqtt` 既支持嵌套字段覆盖
 （`LIVE777__NET4MQTT__ALIAS`、`LIVE777__NET4MQTT__MQTT_URL`，即使 TOML 中
 未写 `[net4mqtt]`），也支持通过 `LIVE777__NET4MQTT` 传入完整 JSON 对象（或
 `null`/`""` 禁用）。带标签的 `recorder.storage` 必须通过

@@ -2,9 +2,13 @@
 # Double underscores separate nested fields:
 #   LIVE777__HTTP__LISTEN=127.0.0.1:7777
 #   LIVE777__WEBRTC__ICE_LITE=false
-# Arrays and objects use JSON and replace the whole value:
+# Arrays and objects use JSON and replace the whole value; arrays also accept
+# 0-based contiguous indexed variables (mutually exclusive with JSON):
 #   LIVE777__AUTH__TOKENS='["token-a","token-b"]'
+#   LIVE777__AUTH__TOKENS__0=token-a
+#   LIVE777__AUTH__TOKENS__1=token-b
 #   LIVE777__ICE_SERVERS='[{"urls":["stun:stun.example.com:3478"]}]'
+#   LIVE777__ICE_SERVERS__0__URLS__0=stun:stun.example.com:3478
 # LIVE777__STREAM replaces the entire stream map with a JSON object and
 # preserves stream-name case. LIVE777__RECORDER__STORAGE also takes a whole
 # JSON object. PORT and LOG_LEVEL remain default-only.

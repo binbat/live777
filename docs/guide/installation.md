@@ -133,13 +133,33 @@ and clear to unset when set to `""` or `null` regardless of what the TOML file
 contains. Booleans are `true` or `false`, and numeric fields use strict integer
 syntax. Arrays and objects use JSON and replace the whole configured value:
 
+Arrays accept either whole-value JSON or 0-based contiguous indexed variables
+(`__0`, `__1`, ...), and both forms replace the entire configured array (no
+element-wise merge with TOML):
+
 ```bash
+# JSON form (use [] to clear an array)
 export LIVE777__AUTH__TOKENS='["token-a","token-b"]'
 export LIVE777__WEBRTC__ICE_ADDRS='["udp://0.0.0.0:8189","tcp://0.0.0.0:8189"]'
 export LIVE777__ICE_SERVERS='[{"urls":["stun:stun.example.com:3478"]}]'
+
+# Indexed form (0-based, contiguous, cannot be mixed with the JSON parent)
+export LIVE777__AUTH__TOKENS__0=token-a
+export LIVE777__AUTH__TOKENS__1=token-b
+export LIVE777__WEBRTC__ICE_ADDRS__0=udp://0.0.0.0:8189
+export LIVE777__WEBRTC__ICE_ADDRS__1=tcp://0.0.0.0:8189
+export LIVE777__ICE_SERVERS__0__URLS__0=turn:turn.example.com:3478
+export LIVE777__ICE_SERVERS__0__USERNAME=user
+export LIVE777__ICE_SERVERS__0__CREDENTIAL=secret
 ```
 
-Use `[]` to clear an array. The optional `net4mqtt` section supports both
+Use `[]` in the JSON form to clear an array. Sparse gaps, starting at `__1`
+without `__0`, and leading zeros such as `__01` are rejected at startup.
+`ice_servers` also accepts per-element JSON (`LIVE777__ICE_SERVERS__0='{...}'`)
+and per-element `URLS` JSON (`LIVE777__ICE_SERVERS__0__URLS='[...]'`), but
+parent and child variables cannot be mixed.
+
+The optional `net4mqtt` section supports both
 nested overrides (`LIVE777__NET4MQTT__ALIAS`, `LIVE777__NET4MQTT__MQTT_URL`),
 even when `[net4mqtt]` is omitted from TOML, and whole-object JSON via
 `LIVE777__NET4MQTT` (use `null` or `""` to disable it). Tagged

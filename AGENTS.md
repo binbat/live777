@@ -212,7 +212,10 @@ schema rather than inspecting serialized runtime JSON values. Double underscores
 separate nested fields; strings (including optional strings) stay strings and
 optional strings clear on `""` or `null`, booleans are `true`/`false`, numeric
 fields require strict integers, and arrays/objects use JSON and replace the
-whole value. `LIVE777__NET4MQTT__*` initializes `net4mqtt` even when omitted in
+whole value. Arrays also accept 0-based contiguous indexed variables (`__0`,
+`__1`, ..., rejecting gaps, leading zeros, and parent/child mixing with JSON)
+that replace the whole array — including nested `LIVE777__ICE_SERVERS__0__*`.
+`LIVE777__NET4MQTT__*` initializes `net4mqtt` even when omitted in
 TOML (`LIVE777__NET4MQTT=null`/`""` disables it). `LIVE777__STREAM` and
 `LIVE777__RECORDER__STORAGE` replace the whole map/tagged object through JSON
 (preserving stream-name case); nested paths under either are rejected.

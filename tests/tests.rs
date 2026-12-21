@@ -168,8 +168,9 @@ async fn test_live777_env_config_binary_no_file_and_error_exit() {
     command
         .env("LIVE777__HTTP__LISTEN", addr.to_string())
         .env("LIVE777__LOG__LEVEL", "off")
-        .env("LIVE777__AUTH__TOKENS", r#"["env-only-token"]"#)
-        .env("LIVE777__WEBRTC__ICE_ADDRS", r#"["udp://127.0.0.1:0"]"#);
+        .env("LIVE777__AUTH__TOKENS__0", "env-token-0")
+        .env("LIVE777__AUTH__TOKENS__1", "env-token-1")
+        .env("LIVE777__WEBRTC__ICE_ADDRS__0", "udp://127.0.0.1:0");
     #[cfg(feature = "rtsp")]
     command.env("LIVE777__RTSP__LISTEN", "127.0.0.1:0");
     let mut child = command.spawn().unwrap();
@@ -194,15 +195,12 @@ async fn test_live777_env_config_binary_no_file_and_error_exit() {
     .unwrap();
     assert_eq!(response.status(), http::StatusCode::UNAUTHORIZED);
 
-    let response = client
-        .get(&url)
-        .bearer_auth("env-only-token")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), http::StatusCode::OK);
-    let streams = response.json::<Vec<api::response::Stream>>().await.unwrap();
-    assert!(streams.is_empty());
+    for token in ["env-token-0", "env-token-1"] {
+        let response = client.get(&url).bearer_auth(token).send().await.unwrap();
+        assert_eq!(response.status(), http::StatusCode::OK);
+        let streams = response.json::<Vec<api::response::Stream>>().await.unwrap();
+        assert!(streams.is_empty());
+    }
 
     child.kill().await.unwrap();
     child.wait().await.unwrap();
