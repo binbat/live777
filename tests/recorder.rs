@@ -154,6 +154,8 @@ async fn publish_media_with_audio_gate(
     let audio_payload_type = with_audio
         .then(|| audio_payload_type.expect("negotiated audio payload type when audio is enabled"));
 
+    let is_h264 = codec_mime.eq_ignore_ascii_case("video/H264");
+
     // Pump synthetic RTP so the server-side tracks fire on_track.
     tokio::spawn(async move {
         let mut video_seq: u16 = 0;
@@ -163,22 +165,53 @@ async fn publish_media_with_audio_gate(
         let mut interval = tokio::time::interval(Duration::from_millis(20));
         loop {
             interval.tick().await;
-            let packet = rtc::rtp::packet::Packet {
-                header: rtc::rtp::header::Header {
-                    version: 2,
-                    marker: true,
-                    payload_type: video_payload_type,
-                    sequence_number: video_seq,
-                    timestamp: video_timestamp,
-                    ssrc: video_ssrc,
-                    ..Default::default()
-                },
-                payload: vec![0u8; 1000].into(),
-            };
-            if video_track.write_rtp(packet).await.is_err() {
-                break;
+            if is_h264 {
+                let nalus: &[(&[u8], bool)] = &[
+                    (&[0x67, 0x42, 0xE0, 0x1E, 0x8D, 0x68, 0x50], false),
+                    (&[0x68, 0xCE, 0x06, 0xE2], false),
+                    (&[0x65, 0x88, 0x84, 0x00], true),
+                ];
+                let mut write_failed = false;
+                for &(nalu, marker) in nalus {
+                    let packet = rtc::rtp::packet::Packet {
+                        header: rtc::rtp::header::Header {
+                            version: 2,
+                            marker,
+                            payload_type: video_payload_type,
+                            sequence_number: video_seq,
+                            timestamp: video_timestamp,
+                            ssrc: video_ssrc,
+                            ..Default::default()
+                        },
+                        payload: nalu.to_vec().into(),
+                    };
+                    if video_track.write_rtp(packet).await.is_err() {
+                        write_failed = true;
+                        break;
+                    }
+                    video_seq = video_seq.wrapping_add(1);
+                }
+                if write_failed {
+                    break;
+                }
+            } else {
+                let packet = rtc::rtp::packet::Packet {
+                    header: rtc::rtp::header::Header {
+                        version: 2,
+                        marker: true,
+                        payload_type: video_payload_type,
+                        sequence_number: video_seq,
+                        timestamp: video_timestamp,
+                        ssrc: video_ssrc,
+                        ..Default::default()
+                    },
+                    payload: vec![0u8; 1000].into(),
+                };
+                if video_track.write_rtp(packet).await.is_err() {
+                    break;
+                }
+                video_seq = video_seq.wrapping_add(1);
             }
-            video_seq = video_seq.wrapping_add(1);
             video_timestamp = video_timestamp.wrapping_add(3000);
             if let (Some(track), Some(payload_type)) = (&audio_track, audio_payload_type)
                 && audio_enabled
@@ -215,6 +248,14 @@ async fn publish_video(addr: &SocketAddr, codec_mime: &str) -> Arc<dyn PeerConne
 
 /// Start liveion with the recorder writing into a temporary directory.
 async fn start_recorder_liveion() -> (SocketAddr, tempfile::TempDir) {
+    start_recorder_liveion_with(|_| {}).await
+}
+
+/// Start liveion with the recorder writing into a temporary directory and custom config.
+async fn start_recorder_liveion_with<F>(configure: F) -> (SocketAddr, tempfile::TempDir)
+where
+    F: FnOnce(&mut liveion::config::Config),
+{
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().to_str().expect("utf8 tempdir").to_string();
     let index = dir
@@ -226,9 +267,22 @@ async fn start_recorder_liveion() -> (SocketAddr, tempfile::TempDir) {
     let addr = common::start_liveion_with(None, |cfg| {
         cfg.recorder.storage = storage::StorageConfig::Fs { root };
         cfg.recorder.index_path = Some(index);
+        configure(cfg);
     })
     .await;
     (addr, dir)
+}
+
+async fn wait_for_path(path: &std::path::Path, timeout: Duration) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while !path.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {}",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 #[tokio::test]
@@ -470,7 +524,8 @@ async fn test_record_audio_only_skips_video_and_writes_audio_dash() {
     assert_eq!(status["audio"], true);
     assert_eq!(status["video"], false);
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let record_dir = dir.path().join(&recording.record_dir);
+    wait_for_path(&record_dir.join("a_init.m4s"), Duration::from_secs(5)).await;
     let res = client.delete(&url).send().await.expect("record DELETE");
     assert_eq!(http::StatusCode::OK, res.status());
 
@@ -486,12 +541,131 @@ async fn test_record_audio_only_skips_video_and_writes_audio_dash() {
     assert!(status.get("audio").is_none());
     assert!(status.get("video").is_none());
 
-    let record_dir = dir.path().join(&recording.record_dir);
     let manifest = std::fs::read_to_string(record_dir.join("manifest.mpd")).unwrap();
     assert!(manifest.contains("contentType=\"audio\""));
     assert!(!manifest.contains("contentType=\"video\""));
     assert!(record_dir.join("a_init.m4s").exists());
+    assert!(record_dir.join("a_seg_0001.m4s").exists());
     assert!(!record_dir.join("v_init.m4s").exists());
+
+    peer.close().await.expect("close publish peer");
+}
+
+#[tokio::test]
+async fn test_record_video_only_skips_audio_and_writes_video_dash() {
+    let (addr, dir) = start_recorder_liveion().await;
+    let peer = publish_media(&addr, "video/H264", true).await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .unwrap();
+
+    let url = format!("http://{addr}{}", api::path::record("-"));
+    let res = client
+        .post(&url)
+        .json(&serde_json::json!({ "audio": false, "video": true }))
+        .send()
+        .await
+        .expect("record POST video-only");
+    assert_eq!(http::StatusCode::OK, res.status());
+    let recording: api::recorder::StartRecordResponse = res.json().await.unwrap();
+    assert!(!recording.audio);
+    assert!(recording.video);
+
+    let status: serde_json::Value = client
+        .get(&url)
+        .send()
+        .await
+        .expect("record status GET while recording")
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["recording"], true);
+    assert_eq!(status["audio"], false);
+    assert_eq!(status["video"], true);
+
+    let record_dir = dir.path().join(&recording.record_dir);
+    wait_for_path(&record_dir.join("v_init.m4s"), Duration::from_secs(5)).await;
+    let res = client.delete(&url).send().await.expect("record DELETE");
+    assert_eq!(http::StatusCode::OK, res.status());
+
+    let manifest = std::fs::read_to_string(record_dir.join("manifest.mpd")).unwrap();
+    assert!(manifest.contains("contentType=\"video\""));
+    assert!(!manifest.contains("contentType=\"audio\""));
+    assert!(record_dir.join("v_init.m4s").exists());
+    assert!(record_dir.join("v_seg_0001.m4s").exists());
+    assert!(!record_dir.join("a_init.m4s").exists());
+    assert!(!record_dir.join("a_seg_0001.m4s").exists());
+
+    peer.close().await.expect("close publish peer");
+}
+
+#[tokio::test]
+async fn test_record_rotation_preserves_track_selection() {
+    let (addr, dir) = start_recorder_liveion_with(|cfg| {
+        cfg.recorder.max_recording_seconds = 1;
+    })
+    .await;
+    let peer = publish_media(&addr, "video/VP8", true).await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .unwrap();
+
+    let url = format!("http://{addr}{}", api::path::record("-"));
+    let res = client
+        .post(&url)
+        .json(&serde_json::json!({ "audio": true, "video": false }))
+        .send()
+        .await
+        .expect("record POST audio-only");
+    assert_eq!(http::StatusCode::OK, res.status());
+
+    let stream_dir = dir.path().join("-");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    let audio_session_dirs = |root: &std::path::Path| -> Vec<std::path::PathBuf> {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            return Vec::new();
+        };
+        entries
+            .filter_map(|e| e.ok().map(|entry| entry.path()))
+            .filter(|p| p.is_dir() && p.join("a_init.m4s").exists())
+            .collect()
+    };
+    while audio_session_dirs(&stream_dir).len() < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for rotated audio-only recording under {}",
+            stream_dir.display()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let status: serde_json::Value = client
+        .get(&url)
+        .send()
+        .await
+        .expect("record status GET after rotation")
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["recording"], true);
+    assert_eq!(status["audio"], true);
+    assert_eq!(status["video"], false);
+
+    let res = client.delete(&url).send().await.expect("record DELETE");
+    assert_eq!(http::StatusCode::OK, res.status());
+
+    let dirs = audio_session_dirs(&stream_dir);
+    assert!(dirs.len() >= 2);
+    for session_dir in dirs {
+        let manifest = std::fs::read_to_string(session_dir.join("manifest.mpd")).unwrap();
+        assert!(manifest.contains("contentType=\"audio\""));
+        assert!(!manifest.contains("contentType=\"video\""));
+        assert!(session_dir.join("a_init.m4s").exists());
+        assert!(session_dir.join("a_seg_0001.m4s").exists());
+        assert!(!session_dir.join("v_init.m4s").exists());
+    }
 
     peer.close().await.expect("close publish peer");
 }
