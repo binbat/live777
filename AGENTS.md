@@ -33,7 +33,9 @@ provides the embedded WebUIs.
 
 - **Rust** — edition 2024, workspace version `0.9.0`; Tokio async runtime.
 - **HTTP/API layer** — Axum, `tower-http` (CORS, tracing).
-- **WebRTC stack** — `webrtc`/`rtc-*` crates, release `0.21.4` from crates.io.
+- **WebRTC stack** — `webrtc`/`rtc-*` crates, release `0.21.4`; all are
+  pinned to `webrtc-rs/webrtc` revision `becba1fd`, whose `rtc` submodule
+  points to `webrtc-rs/rtc` revision `321f5ac3`.
 - **Web UI** — Vite, Vue 3, Tailwind CSS, DaisyUI, TypeScript.
 - **Package manager** — pnpm 12.16.1 (workspace covers `web/*`).
 - **Storage** — OpenDAL for object/FS storage; Sea-ORM + SQLite (or Postgres)

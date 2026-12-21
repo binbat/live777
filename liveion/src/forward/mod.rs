@@ -1821,10 +1821,12 @@ a=end-of-candidates";
         let offer = offer_peer.create_offer(None).await?;
         offer_peer.set_local_description(offer).await?;
 
+        let mut answer_media_engine = MediaEngine::default();
+        answer_media_engine.register_default_codecs()?;
         let gather_complete = std::sync::Arc::new(tokio::sync::Notify::new());
         let answer_peer: std::sync::Arc<dyn PeerConnection> = std::sync::Arc::new(
             PeerConnectionBuilder::<std::net::SocketAddr>::new()
-                .with_media_engine(MediaEngine::default())
+                .with_media_engine(answer_media_engine)
                 .with_handler(std::sync::Arc::new(GatherCompleteHandler(
                     gather_complete.clone(),
                 )))
@@ -2243,10 +2245,12 @@ a=end-of-candidates";
             .with_lite(false)
             .build();
 
+        let mut answer_media_engine = MediaEngine::default();
+        answer_media_engine.register_default_codecs()?;
         let gather_complete = std::sync::Arc::new(tokio::sync::Notify::new());
         let answer_peer: std::sync::Arc<dyn PeerConnection> = std::sync::Arc::new(
             PeerConnectionBuilder::<std::net::SocketAddr>::new()
-                .with_media_engine(MediaEngine::default())
+                .with_media_engine(answer_media_engine)
                 .with_setting_engine(setting_engine)
                 .with_handler(std::sync::Arc::new(GatherCompleteHandler(
                     gather_complete.clone(),
@@ -2313,10 +2317,12 @@ a=end-of-candidates";
             .with_lite(false)
             .build();
 
+        let mut answer_media_engine = MediaEngine::default();
+        answer_media_engine.register_default_codecs()?;
         let gather_complete = std::sync::Arc::new(tokio::sync::Notify::new());
         let answer_peer: std::sync::Arc<dyn PeerConnection> = std::sync::Arc::new(
             PeerConnectionBuilder::<std::net::SocketAddr>::new()
-                .with_media_engine(MediaEngine::default())
+                .with_media_engine(answer_media_engine)
                 .with_setting_engine(setting_engine)
                 .with_handler(std::sync::Arc::new(GatherCompleteHandler(
                     gather_complete.clone(),
