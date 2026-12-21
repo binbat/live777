@@ -19,111 +19,385 @@ struct Override {
     value: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum StringArrayTarget {
-    HttpCors,
-    AuthTokens,
-    HooksOnStreamCreated,
-    HooksOnStreamDeleted,
-    HooksOnPublishStarted,
-    HooksOnPublishStopped,
-    HooksOnSourceChanged,
-    SdpVideoCodecs,
-    SdpAudioCodecs,
-    WebRtcIceAddrs,
-    #[cfg(feature = "recorder")]
-    RecorderAutoStreams,
+#[derive(Clone, Copy)]
+struct Entry<'a> {
+    key: &'a str,
+    path: &'a [&'a str],
+    value: &'a str,
 }
 
-impl StringArrayTarget {
-    fn path(self) -> &'static str {
-        match self {
-            Self::HttpCors => "http.cors",
-            Self::AuthTokens => "auth.tokens",
-            Self::HooksOnStreamCreated => "hooks.on_stream_created",
-            Self::HooksOnStreamDeleted => "hooks.on_stream_deleted",
-            Self::HooksOnPublishStarted => "hooks.on_publish_started",
-            Self::HooksOnPublishStopped => "hooks.on_publish_stopped",
-            Self::HooksOnSourceChanged => "hooks.on_source_changed",
-            Self::SdpVideoCodecs => "sdp.video_codecs",
-            Self::SdpAudioCodecs => "sdp.audio_codecs",
-            Self::WebRtcIceAddrs => "webrtc.ice_addrs",
-            #[cfg(feature = "recorder")]
-            Self::RecorderAutoStreams => "recorder.auto_streams",
-        }
-    }
+trait EnvNode {
+    fn apply(&mut self, prefix: &str, entries: &[Entry<'_>]) -> Result<()>;
+}
 
-    fn vec_mut(self, cfg: &mut liveion::config::Config) -> &mut Vec<String> {
-        match self {
-            Self::HttpCors => &mut cfg.http.cors.0,
-            Self::AuthTokens => &mut cfg.auth.tokens,
-            Self::HooksOnStreamCreated => &mut cfg.hooks.hooks.on_stream_created,
-            Self::HooksOnStreamDeleted => &mut cfg.hooks.hooks.on_stream_deleted,
-            Self::HooksOnPublishStarted => &mut cfg.hooks.hooks.on_publish_started,
-            Self::HooksOnPublishStopped => &mut cfg.hooks.hooks.on_publish_stopped,
-            Self::HooksOnSourceChanged => &mut cfg.hooks.hooks.on_source_changed,
-            Self::SdpVideoCodecs => &mut cfg.sdp.video_codecs,
-            Self::SdpAudioCodecs => &mut cfg.sdp.audio_codecs,
-            Self::WebRtcIceAddrs => &mut cfg.webrtc.ice_addrs,
-            #[cfg(feature = "recorder")]
-            Self::RecorderAutoStreams => &mut cfg.recorder.auto_streams,
-        }
+fn bail_unknown_path(prefix: &str, entries: &[Entry<'_>]) -> Result<()> {
+    let entry = entries[0];
+    let suffix = entry.path.join(".");
+    let full_path = match (prefix.is_empty(), suffix.is_empty()) {
+        (true, _) => suffix,
+        (false, true) => prefix.to_string(),
+        (false, false) => format!("{prefix}.{suffix}"),
+    };
+    bail!("{}: unknown config path {full_path:?}", entry.key)
+}
+
+fn apply_scalar<T>(
+    target: &mut T,
+    prefix: &str,
+    entries: &[Entry<'_>],
+    parse: impl FnOnce(&str) -> Result<T>,
+) -> Result<()> {
+    let [entry] = entries else {
+        return bail_unknown_path(prefix, entries);
+    };
+    if !entry.path.is_empty() {
+        return bail_unknown_path(prefix, entries);
+    }
+    *target = parse(entry.value).map_err(|error| anyhow!("{}: {error}", entry.key))?;
+    Ok(())
+}
+
+fn dispatch_struct_fields<T>(
+    target: &mut T,
+    prefix: &str,
+    entries: &[Entry<'_>],
+    mut dispatch: impl FnMut(&mut T, &str, &str, &[Entry<'_>]) -> Result<()>,
+) -> Result<()> {
+    let mut grouped: BTreeMap<&str, Vec<Entry<'_>>> = BTreeMap::new();
+    for entry in entries {
+        let Some((head, tail)) = entry.path.split_first() else {
+            return bail_unknown_path(prefix, &[*entry]);
+        };
+        grouped.entry(*head).or_default().push(Entry {
+            key: entry.key,
+            path: tail,
+            value: entry.value,
+        });
+    }
+    for (field, child_entries) in grouped {
+        let child_prefix = if prefix.is_empty() {
+            field.to_string()
+        } else {
+            format!("{prefix}.{field}")
+        };
+        dispatch(target, field, &child_prefix, &child_entries)?;
+    }
+    Ok(())
+}
+
+fn apply_struct<T: DeserializeOwned>(
+    target: &mut T,
+    prefix: &str,
+    entries: &[Entry<'_>],
+    dispatch: impl FnMut(&mut T, &str, &str, &[Entry<'_>]) -> Result<()>,
+) -> Result<()> {
+    if let [entry] = entries
+        && entry.path.is_empty()
+    {
+        return replace_json_object(target, entry.value)
+            .map_err(|error| anyhow!("{}: {error}", entry.key));
+    }
+    dispatch_struct_fields(target, prefix, entries, dispatch)
+}
+
+impl EnvNode for String {
+    fn apply(&mut self, prefix: &str, entries: &[Entry<'_>]) -> Result<()> {
+        apply_scalar(self, prefix, entries, |raw| Ok(raw.to_string()))
     }
 }
 
-struct IceServerOverride {
-    first_key: String,
-    server: iceserver::IceServer,
-    indexed_urls: BTreeMap<usize, (String, String)>,
+impl EnvNode for bool {
+    fn apply(&mut self, prefix: &str, entries: &[Entry<'_>]) -> Result<()> {
+        apply_scalar(self, prefix, entries, parse_bool)
+    }
 }
 
-#[derive(Default)]
-struct IndexedOverrides {
-    string_arrays: BTreeMap<StringArrayTarget, BTreeMap<usize, (String, String)>>,
-    ice_servers: BTreeMap<usize, IceServerOverride>,
+impl EnvNode for u64 {
+    fn apply(&mut self, prefix: &str, entries: &[Entry<'_>]) -> Result<()> {
+        apply_scalar(self, prefix, entries, parse_int)
+    }
 }
 
-impl IndexedOverrides {
-    fn insert_string(&mut self, target: StringArrayTarget, index: usize, key: &str, value: &str) {
-        self.string_arrays
-            .entry(target)
-            .or_default()
-            .insert(index, (key.to_string(), value.to_string()));
+impl EnvNode for i64 {
+    fn apply(&mut self, prefix: &str, entries: &[Entry<'_>]) -> Result<()> {
+        apply_scalar(self, prefix, entries, parse_int)
     }
+}
 
-    fn ice_server_mut(&mut self, index: usize, key: &str) -> &mut IceServerOverride {
-        self.ice_servers
-            .entry(index)
-            .or_insert_with(|| IceServerOverride {
-                first_key: key.to_string(),
-                server: iceserver::IceServer::default(),
-                indexed_urls: BTreeMap::new(),
-            })
+impl EnvNode for usize {
+    fn apply(&mut self, prefix: &str, entries: &[Entry<'_>]) -> Result<()> {
+        apply_scalar(self, prefix, entries, parse_int)
     }
+}
 
-    fn apply(self, cfg: &mut liveion::config::Config) -> Result<()> {
-        for (target, entries) in self.string_arrays {
-            *target.vec_mut(cfg) = finalize_contiguous(target.path(), entries)?;
+impl EnvNode for SocketAddr {
+    fn apply(&mut self, prefix: &str, entries: &[Entry<'_>]) -> Result<()> {
+        apply_scalar(self, prefix, entries, parse_socket_addr)
+    }
+}
+
+impl EnvNode for liveion::config::OnError {
+    fn apply(&mut self, prefix: &str, entries: &[Entry<'_>]) -> Result<()> {
+        apply_scalar(self, prefix, entries, parse_on_error)
+    }
+}
+
+impl EnvNode for api::cors::Cors {
+    fn apply(&mut self, prefix: &str, entries: &[Entry<'_>]) -> Result<()> {
+        self.0.apply(prefix, entries)
+    }
+}
+
+impl EnvNode for api::strategy::AutoDestrayTime {
+    fn apply(&mut self, prefix: &str, entries: &[Entry<'_>]) -> Result<()> {
+        self.0.apply(prefix, entries)
+    }
+}
+
+impl<T: EnvNode + Default> EnvNode for Option<T> {
+    fn apply(&mut self, prefix: &str, entries: &[Entry<'_>]) -> Result<()> {
+        if let [entry] = entries
+            && entry.path.is_empty()
+            && (entry.value.is_empty() || entry.value == "null")
+        {
+            *self = None;
+            return Ok(());
+        }
+        self.get_or_insert_with(Default::default)
+            .apply(prefix, entries)
+    }
+}
+
+impl<T: EnvNode + Default + DeserializeOwned> EnvNode for Vec<T> {
+    fn apply(&mut self, prefix: &str, entries: &[Entry<'_>]) -> Result<()> {
+        if let [entry] = entries
+            && entry.path.is_empty()
+        {
+            return replace_json_array(self, entry.value)
+                .map_err(|error| anyhow!("{}: {error}", entry.key));
         }
 
-        if !self.ice_servers.is_empty() {
-            let entries = self
-                .ice_servers
-                .into_iter()
-                .map(|(index, entry)| (index, (entry.first_key.clone(), entry)))
-                .collect();
-            let items = finalize_contiguous("ice_servers", entries)?;
-            let mut servers = Vec::with_capacity(items.len());
-            for (index, mut item) in items.into_iter().enumerate() {
-                if !item.indexed_urls.is_empty() {
-                    let path = format!("ice_servers.{index}.urls");
-                    item.server.urls = finalize_contiguous(&path, item.indexed_urls)?;
-                }
-                servers.push(item.server);
-            }
-            cfg.ice_servers = servers;
+        let mut grouped: BTreeMap<usize, (&str, Vec<Entry<'_>>)> = BTreeMap::new();
+        for entry in entries {
+            let Some((head, tail)) = entry.path.split_first() else {
+                return bail_unknown_path(prefix, &[*entry]);
+            };
+            let index =
+                parse_array_index(head).map_err(|error| anyhow!("{}: {error}", entry.key))?;
+            let (_, child_entries) = grouped
+                .entry(index)
+                .or_insert_with(|| (entry.key, Vec::new()));
+            child_entries.push(Entry {
+                key: entry.key,
+                path: tail,
+                value: entry.value,
+            });
         }
+
+        let items = finalize_contiguous(prefix, grouped)?;
+        let mut next = Vec::with_capacity(items.len());
+        for (index, child_entries) in items.into_iter().enumerate() {
+            let mut item = T::default();
+            let item_prefix = format!("{prefix}.{index}");
+            item.apply(&item_prefix, &child_entries)?;
+            next.push(item);
+        }
+        *self = next;
         Ok(())
+    }
+}
+
+impl EnvNode for liveion::config::StreamConfig {
+    fn apply(&mut self, _prefix: &str, entries: &[Entry<'_>]) -> Result<()> {
+        if let [entry] = entries
+            && entry.path.is_empty()
+        {
+            return replace_json_object(self, entry.value)
+                .map_err(|error| anyhow!("{}: {error}", entry.key));
+        }
+        bail!(
+            "{}: per-stream paths are not supported; set LIVE777__STREAM to a JSON object",
+            entries[0].key
+        )
+    }
+}
+
+#[cfg(feature = "recorder")]
+impl EnvNode for storage::StorageConfig {
+    fn apply(&mut self, _prefix: &str, entries: &[Entry<'_>]) -> Result<()> {
+        if let [entry] = entries
+            && entry.path.is_empty()
+        {
+            return replace_json_object(self, entry.value)
+                .map_err(|error| anyhow!("{}: {error}", entry.key));
+        }
+        bail!(
+            "{}: nested recorder.storage paths are not supported; set LIVE777__RECORDER__STORAGE to a JSON object",
+            entries[0].key
+        )
+    }
+}
+
+macro_rules! impl_env_struct {
+    ($ty:ty { $($field:ident),+ $(,)? }) => {
+        impl EnvNode for $ty {
+            fn apply(&mut self, prefix: &str, entries: &[Entry<'_>]) -> Result<()> {
+                apply_struct(self, prefix, entries, |this, field, child_prefix, child_entries| {
+                    match field {
+                        $(stringify!($field) => this.$field.apply(child_prefix, child_entries),)+
+                        _ => bail_unknown_path(prefix, child_entries),
+                    }
+                })
+            }
+        }
+    };
+}
+
+impl_env_struct!(liveion::config::Http { listen, cors });
+impl_env_struct!(iceserver::IceServer {
+    urls,
+    username,
+    credential,
+});
+impl_env_struct!(liveion::config::Auth { secret, tokens });
+impl_env_struct!(liveion::config::Log { level });
+impl_env_struct!(api::strategy::Strategy {
+    cascade_push_close_sub,
+    auto_create_whip,
+    auto_create_whep,
+    override_publisher,
+    auto_delete_whip,
+    auto_delete_whep,
+});
+impl_env_struct!(liveion::config::Sdp {
+    video_codecs,
+    audio_codecs,
+});
+impl_env_struct!(liveion::config::WebRtc {
+    ice_addrs,
+    ice_lite,
+});
+#[cfg(feature = "net4mqtt")]
+impl_env_struct!(liveion::config::Net4mqtt { mqtt_url, alias });
+#[cfg(feature = "recorder")]
+impl_env_struct!(liveion::config::RecorderConfig {
+    auto_streams,
+    storage,
+    node_alias,
+    index_path,
+    max_recording_seconds,
+    upload,
+});
+#[cfg(feature = "recorder")]
+impl_env_struct!(liveion::config::UploadConfig {
+    enabled,
+    liveman_url,
+    liveman_token,
+    queue_path,
+    local_dir,
+    presign_ttl_seconds,
+    interval_ms,
+    concurrency,
+});
+#[cfg(feature = "rtsp")]
+impl_env_struct!(liveion::config::RtspConfig {
+    listen,
+    max_connections,
+    session_timeout,
+    realm,
+});
+
+impl EnvNode for liveion::config::HooksConfig {
+    fn apply(&mut self, prefix: &str, entries: &[Entry<'_>]) -> Result<()> {
+        apply_struct(
+            self,
+            prefix,
+            entries,
+            |this, field, child_prefix, child_entries| match field {
+                "on_stream_created" => this
+                    .hooks
+                    .on_stream_created
+                    .apply(child_prefix, child_entries),
+                "on_stream_deleted" => this
+                    .hooks
+                    .on_stream_deleted
+                    .apply(child_prefix, child_entries),
+                "on_publish_started" => this
+                    .hooks
+                    .on_publish_started
+                    .apply(child_prefix, child_entries),
+                "on_publish_stopped" => this
+                    .hooks
+                    .on_publish_stopped
+                    .apply(child_prefix, child_entries),
+                "on_source_changed" => this
+                    .hooks
+                    .on_source_changed
+                    .apply(child_prefix, child_entries),
+                "timeout_ms" => this.timeout_ms.apply(child_prefix, child_entries),
+                "on_error" => this.on_error.apply(child_prefix, child_entries),
+                _ => bail_unknown_path(child_prefix, child_entries),
+            },
+        )
+    }
+}
+
+impl EnvNode for liveion::config::Config {
+    fn apply(&mut self, prefix: &str, entries: &[Entry<'_>]) -> Result<()> {
+        dispatch_struct_fields(
+            self,
+            prefix,
+            entries,
+            |this, field, child_prefix, child_entries| match field {
+                "http" => this.http.apply(child_prefix, child_entries),
+                "ice_servers" => this.ice_servers.apply(child_prefix, child_entries),
+                "auth" => this.auth.apply(child_prefix, child_entries),
+                "log" => this.log.apply(child_prefix, child_entries),
+                "strategy" => this.strategy.apply(child_prefix, child_entries),
+                "hooks" => this.hooks.apply(child_prefix, child_entries),
+                "sdp" => this.sdp.apply(child_prefix, child_entries),
+                "webrtc" => this.webrtc.apply(child_prefix, child_entries),
+                "stream" => this.stream.apply(child_prefix, child_entries),
+                #[cfg(feature = "usage")]
+                "usage" => apply_struct(
+                    &mut this.usage,
+                    child_prefix,
+                    child_entries,
+                    |usage, usage_field, usage_prefix, usage_entries| match usage_field {
+                        "database" => usage.database.apply(usage_prefix, usage_entries),
+                        "node_id" => usage.node_id.apply(usage_prefix, usage_entries),
+                        _ => bail_unknown_path(usage_prefix, usage_entries),
+                    },
+                ),
+                #[cfg(not(feature = "usage"))]
+                "usage" => bail!(
+                    "{}: config section \"usage\" requires the \"usage\" feature",
+                    child_entries[0].key
+                ),
+                #[cfg(feature = "net4mqtt")]
+                "net4mqtt" => this.net4mqtt.apply(child_prefix, child_entries),
+                #[cfg(not(feature = "net4mqtt"))]
+                "net4mqtt" => bail!(
+                    "{}: config section \"net4mqtt\" requires the \"net4mqtt\" feature",
+                    child_entries[0].key
+                ),
+                #[cfg(feature = "recorder")]
+                "recorder" => this.recorder.apply(child_prefix, child_entries),
+                #[cfg(not(feature = "recorder"))]
+                "recorder" => bail!(
+                    "{}: config section \"recorder\" requires the \"recorder\" feature",
+                    child_entries[0].key
+                ),
+                #[cfg(feature = "rtsp")]
+                "rtsp" => this.rtsp.apply(child_prefix, child_entries),
+                #[cfg(not(feature = "rtsp"))]
+                "rtsp" => bail!(
+                    "{}: config section \"rtsp\" requires the \"rtsp\" feature",
+                    child_entries[0].key
+                ),
+                _ => bail_unknown_path(child_prefix, child_entries),
+            },
+        )
     }
 }
 
@@ -139,11 +413,20 @@ where
         return Ok(config);
     }
 
-    let mut indexed = IndexedOverrides::default();
-    for item in &overrides {
-        apply_override(&mut config, &mut indexed, item)?;
-    }
-    indexed.apply(&mut config)?;
+    let path_slices: Vec<Vec<&str>> = overrides
+        .iter()
+        .map(|item| item.path.iter().map(String::as_str).collect())
+        .collect();
+    let entries: Vec<Entry<'_>> = overrides
+        .iter()
+        .zip(&path_slices)
+        .map(|(item, path)| Entry {
+            key: item.key.as_str(),
+            path: path.as_slice(),
+            value: item.value.as_str(),
+        })
+        .collect();
+    config.apply("", &entries)?;
     Ok(config)
 }
 
@@ -231,7 +514,7 @@ fn parse_array_index(segment: &str) -> Result<usize> {
     })
 }
 
-fn finalize_contiguous<V>(path: &str, entries: BTreeMap<usize, (String, V)>) -> Result<Vec<V>> {
+fn finalize_contiguous<V>(path: &str, entries: BTreeMap<usize, (&str, V)>) -> Result<Vec<V>> {
     let mut values = Vec::with_capacity(entries.len());
     for (expected_index, (actual_index, (key, value))) in entries.into_iter().enumerate() {
         if actual_index != expected_index {
@@ -242,344 +525,6 @@ fn finalize_contiguous<V>(path: &str, entries: BTreeMap<usize, (String, V)>) -> 
         values.push(value);
     }
     Ok(values)
-}
-
-fn apply_override(
-    cfg: &mut liveion::config::Config,
-    indexed: &mut IndexedOverrides,
-    item: &Override,
-) -> Result<()> {
-    let key = item.key.as_str();
-    let raw = item.value.as_str();
-    let segments = item.path.iter().map(String::as_str).collect::<Vec<_>>();
-    let with_key = |error: anyhow::Error| anyhow!("{key}: {error}");
-
-    match segments.as_slice() {
-        ["http"] => replace_json_object(&mut cfg.http, raw).map_err(with_key),
-        ["http", "listen"] => {
-            cfg.http.listen = parse_socket_addr(raw).map_err(with_key)?;
-            Ok(())
-        }
-        ["http", "cors"] => replace_json_array(&mut cfg.http.cors, raw).map_err(with_key),
-        ["http", "cors", idx] => {
-            let index = parse_array_index(idx).map_err(with_key)?;
-            indexed.insert_string(StringArrayTarget::HttpCors, index, key, raw);
-            Ok(())
-        }
-
-        ["ice_servers"] => replace_json_array(&mut cfg.ice_servers, raw).map_err(with_key),
-        ["ice_servers", idx] => {
-            let index = parse_array_index(idx).map_err(with_key)?;
-            let entry = indexed.ice_server_mut(index, key);
-            replace_json_object(&mut entry.server, raw).map_err(with_key)
-        }
-        ["ice_servers", idx, "urls"] => {
-            let index = parse_array_index(idx).map_err(with_key)?;
-            let entry = indexed.ice_server_mut(index, key);
-            replace_json_array(&mut entry.server.urls, raw).map_err(with_key)
-        }
-        ["ice_servers", idx, "urls", url_idx] => {
-            let index = parse_array_index(idx).map_err(with_key)?;
-            let url_index = parse_array_index(url_idx).map_err(with_key)?;
-            let entry = indexed.ice_server_mut(index, key);
-            entry
-                .indexed_urls
-                .insert(url_index, (key.to_string(), raw.to_string()));
-            Ok(())
-        }
-        ["ice_servers", idx, "username"] => {
-            let index = parse_array_index(idx).map_err(with_key)?;
-            indexed.ice_server_mut(index, key).server.username = raw.to_string();
-            Ok(())
-        }
-        ["ice_servers", idx, "credential"] => {
-            let index = parse_array_index(idx).map_err(with_key)?;
-            indexed.ice_server_mut(index, key).server.credential = raw.to_string();
-            Ok(())
-        }
-
-        ["auth"] => replace_json_object(&mut cfg.auth, raw).map_err(with_key),
-        ["auth", "secret"] => {
-            cfg.auth.secret = raw.to_string();
-            Ok(())
-        }
-        ["auth", "tokens"] => replace_json_array(&mut cfg.auth.tokens, raw).map_err(with_key),
-        ["auth", "tokens", idx] => {
-            let index = parse_array_index(idx).map_err(with_key)?;
-            indexed.insert_string(StringArrayTarget::AuthTokens, index, key, raw);
-            Ok(())
-        }
-
-        ["log"] => replace_json_object(&mut cfg.log, raw).map_err(with_key),
-        ["log", "level"] => {
-            cfg.log.level = raw.to_string();
-            Ok(())
-        }
-
-        ["strategy"] => replace_json_object(&mut cfg.strategy, raw).map_err(with_key),
-        ["strategy", "cascade_push_close_sub"] => {
-            cfg.strategy.cascade_push_close_sub = parse_bool(raw).map_err(with_key)?;
-            Ok(())
-        }
-        ["strategy", "auto_create_whip"] => {
-            cfg.strategy.auto_create_whip = parse_bool(raw).map_err(with_key)?;
-            Ok(())
-        }
-        ["strategy", "auto_create_whep"] => {
-            cfg.strategy.auto_create_whep = parse_bool(raw).map_err(with_key)?;
-            Ok(())
-        }
-        ["strategy", "override_publisher"] => {
-            cfg.strategy.override_publisher = parse_bool(raw).map_err(with_key)?;
-            Ok(())
-        }
-        ["strategy", "auto_delete_whip"] => {
-            cfg.strategy.auto_delete_whip =
-                api::strategy::AutoDestrayTime(parse_int(raw).map_err(with_key)?);
-            Ok(())
-        }
-        ["strategy", "auto_delete_whep"] => {
-            cfg.strategy.auto_delete_whep =
-                api::strategy::AutoDestrayTime(parse_int(raw).map_err(with_key)?);
-            Ok(())
-        }
-
-        ["hooks"] => replace_json_object(&mut cfg.hooks, raw).map_err(with_key),
-        ["hooks", "on_stream_created"] => {
-            replace_json_array(&mut cfg.hooks.hooks.on_stream_created, raw).map_err(with_key)
-        }
-        ["hooks", "on_stream_created", idx] => {
-            let index = parse_array_index(idx).map_err(with_key)?;
-            indexed.insert_string(StringArrayTarget::HooksOnStreamCreated, index, key, raw);
-            Ok(())
-        }
-        ["hooks", "on_stream_deleted"] => {
-            replace_json_array(&mut cfg.hooks.hooks.on_stream_deleted, raw).map_err(with_key)
-        }
-        ["hooks", "on_stream_deleted", idx] => {
-            let index = parse_array_index(idx).map_err(with_key)?;
-            indexed.insert_string(StringArrayTarget::HooksOnStreamDeleted, index, key, raw);
-            Ok(())
-        }
-        ["hooks", "on_publish_started"] => {
-            replace_json_array(&mut cfg.hooks.hooks.on_publish_started, raw).map_err(with_key)
-        }
-        ["hooks", "on_publish_started", idx] => {
-            let index = parse_array_index(idx).map_err(with_key)?;
-            indexed.insert_string(StringArrayTarget::HooksOnPublishStarted, index, key, raw);
-            Ok(())
-        }
-        ["hooks", "on_publish_stopped"] => {
-            replace_json_array(&mut cfg.hooks.hooks.on_publish_stopped, raw).map_err(with_key)
-        }
-        ["hooks", "on_publish_stopped", idx] => {
-            let index = parse_array_index(idx).map_err(with_key)?;
-            indexed.insert_string(StringArrayTarget::HooksOnPublishStopped, index, key, raw);
-            Ok(())
-        }
-        ["hooks", "on_source_changed"] => {
-            replace_json_array(&mut cfg.hooks.hooks.on_source_changed, raw).map_err(with_key)
-        }
-        ["hooks", "on_source_changed", idx] => {
-            let index = parse_array_index(idx).map_err(with_key)?;
-            indexed.insert_string(StringArrayTarget::HooksOnSourceChanged, index, key, raw);
-            Ok(())
-        }
-        ["hooks", "timeout_ms"] => {
-            cfg.hooks.timeout_ms = parse_int(raw).map_err(with_key)?;
-            Ok(())
-        }
-        ["hooks", "on_error"] => {
-            cfg.hooks.on_error = parse_on_error(raw).map_err(with_key)?;
-            Ok(())
-        }
-
-        ["sdp"] => replace_json_object(&mut cfg.sdp, raw).map_err(with_key),
-        ["sdp", "video_codecs"] => {
-            replace_json_array(&mut cfg.sdp.video_codecs, raw).map_err(with_key)
-        }
-        ["sdp", "video_codecs", idx] => {
-            let index = parse_array_index(idx).map_err(with_key)?;
-            indexed.insert_string(StringArrayTarget::SdpVideoCodecs, index, key, raw);
-            Ok(())
-        }
-        ["sdp", "audio_codecs"] => {
-            replace_json_array(&mut cfg.sdp.audio_codecs, raw).map_err(with_key)
-        }
-        ["sdp", "audio_codecs", idx] => {
-            let index = parse_array_index(idx).map_err(with_key)?;
-            indexed.insert_string(StringArrayTarget::SdpAudioCodecs, index, key, raw);
-            Ok(())
-        }
-
-        ["webrtc"] => replace_json_object(&mut cfg.webrtc, raw).map_err(with_key),
-        ["webrtc", "ice_addrs"] => {
-            replace_json_array(&mut cfg.webrtc.ice_addrs, raw).map_err(with_key)
-        }
-        ["webrtc", "ice_addrs", idx] => {
-            let index = parse_array_index(idx).map_err(with_key)?;
-            indexed.insert_string(StringArrayTarget::WebRtcIceAddrs, index, key, raw);
-            Ok(())
-        }
-        ["webrtc", "ice_lite"] => {
-            cfg.webrtc.ice_lite = parse_bool(raw).map_err(with_key)?;
-            Ok(())
-        }
-
-        ["stream"] => replace_json_object(&mut cfg.stream, raw).map_err(with_key),
-        ["stream", ..] => {
-            bail!("{key}: per-stream paths are not supported; set LIVE777__STREAM to a JSON object")
-        }
-
-        #[cfg(feature = "usage")]
-        ["usage"] => replace_json_object(&mut cfg.usage, raw).map_err(with_key),
-        #[cfg(feature = "usage")]
-        ["usage", "database"] => {
-            cfg.usage.database = parse_opt_string(raw);
-            Ok(())
-        }
-        #[cfg(feature = "usage")]
-        ["usage", "node_id"] => {
-            cfg.usage.node_id = raw.to_string();
-            Ok(())
-        }
-        #[cfg(not(feature = "usage"))]
-        ["usage", ..] => {
-            bail!("{key}: config section \"usage\" requires the \"usage\" feature")
-        }
-
-        #[cfg(feature = "net4mqtt")]
-        ["net4mqtt"] => replace_opt_json_object(&mut cfg.net4mqtt, raw).map_err(with_key),
-        #[cfg(feature = "net4mqtt")]
-        ["net4mqtt", "mqtt_url"] => {
-            cfg.net4mqtt.get_or_insert_with(Default::default).mqtt_url = raw.to_string();
-            Ok(())
-        }
-        #[cfg(feature = "net4mqtt")]
-        ["net4mqtt", "alias"] => {
-            cfg.net4mqtt.get_or_insert_with(Default::default).alias = raw.to_string();
-            Ok(())
-        }
-        #[cfg(not(feature = "net4mqtt"))]
-        ["net4mqtt", ..] => {
-            bail!("{key}: config section \"net4mqtt\" requires the \"net4mqtt\" feature")
-        }
-
-        #[cfg(feature = "recorder")]
-        ["recorder"] => replace_json_object(&mut cfg.recorder, raw).map_err(with_key),
-        #[cfg(feature = "recorder")]
-        ["recorder", "auto_streams"] => {
-            replace_json_array(&mut cfg.recorder.auto_streams, raw).map_err(with_key)
-        }
-        #[cfg(feature = "recorder")]
-        ["recorder", "auto_streams", idx] => {
-            let index = parse_array_index(idx).map_err(with_key)?;
-            indexed.insert_string(StringArrayTarget::RecorderAutoStreams, index, key, raw);
-            Ok(())
-        }
-        #[cfg(feature = "recorder")]
-        ["recorder", "storage"] => {
-            replace_json_object(&mut cfg.recorder.storage, raw).map_err(with_key)
-        }
-        #[cfg(feature = "recorder")]
-        ["recorder", "storage", ..] => {
-            bail!(
-                "{key}: nested recorder.storage paths are not supported; set LIVE777__RECORDER__STORAGE to a JSON object"
-            )
-        }
-        #[cfg(feature = "recorder")]
-        ["recorder", "node_alias"] => {
-            cfg.recorder.node_alias = parse_opt_string(raw);
-            Ok(())
-        }
-        #[cfg(feature = "recorder")]
-        ["recorder", "index_path"] => {
-            cfg.recorder.index_path = parse_opt_string(raw);
-            Ok(())
-        }
-        #[cfg(feature = "recorder")]
-        ["recorder", "max_recording_seconds"] => {
-            cfg.recorder.max_recording_seconds = parse_int(raw).map_err(with_key)?;
-            Ok(())
-        }
-        #[cfg(feature = "recorder")]
-        ["recorder", "upload"] => {
-            replace_json_object(&mut cfg.recorder.upload, raw).map_err(with_key)
-        }
-        #[cfg(feature = "recorder")]
-        ["recorder", "upload", "enabled"] => {
-            cfg.recorder.upload.enabled = parse_bool(raw).map_err(with_key)?;
-            Ok(())
-        }
-        #[cfg(feature = "recorder")]
-        ["recorder", "upload", "liveman_url"] => {
-            cfg.recorder.upload.liveman_url = raw.to_string();
-            Ok(())
-        }
-        #[cfg(feature = "recorder")]
-        ["recorder", "upload", "liveman_token"] => {
-            cfg.recorder.upload.liveman_token = raw.to_string();
-            Ok(())
-        }
-        #[cfg(feature = "recorder")]
-        ["recorder", "upload", "queue_path"] => {
-            cfg.recorder.upload.queue_path = raw.to_string();
-            Ok(())
-        }
-        #[cfg(feature = "recorder")]
-        ["recorder", "upload", "local_dir"] => {
-            cfg.recorder.upload.local_dir = raw.to_string();
-            Ok(())
-        }
-        #[cfg(feature = "recorder")]
-        ["recorder", "upload", "presign_ttl_seconds"] => {
-            cfg.recorder.upload.presign_ttl_seconds = parse_int(raw).map_err(with_key)?;
-            Ok(())
-        }
-        #[cfg(feature = "recorder")]
-        ["recorder", "upload", "interval_ms"] => {
-            cfg.recorder.upload.interval_ms = parse_int(raw).map_err(with_key)?;
-            Ok(())
-        }
-        #[cfg(feature = "recorder")]
-        ["recorder", "upload", "concurrency"] => {
-            cfg.recorder.upload.concurrency = parse_int(raw).map_err(with_key)?;
-            Ok(())
-        }
-        #[cfg(not(feature = "recorder"))]
-        ["recorder", ..] => {
-            bail!("{key}: config section \"recorder\" requires the \"recorder\" feature")
-        }
-
-        #[cfg(feature = "rtsp")]
-        ["rtsp"] => replace_json_object(&mut cfg.rtsp, raw).map_err(with_key),
-        #[cfg(feature = "rtsp")]
-        ["rtsp", "listen"] => {
-            cfg.rtsp.listen = raw.to_string();
-            Ok(())
-        }
-        #[cfg(feature = "rtsp")]
-        ["rtsp", "max_connections"] => {
-            cfg.rtsp.max_connections = parse_int(raw).map_err(with_key)?;
-            Ok(())
-        }
-        #[cfg(feature = "rtsp")]
-        ["rtsp", "session_timeout"] => {
-            cfg.rtsp.session_timeout = parse_int(raw).map_err(with_key)?;
-            Ok(())
-        }
-        #[cfg(feature = "rtsp")]
-        ["rtsp", "realm"] => {
-            cfg.rtsp.realm = raw.to_string();
-            Ok(())
-        }
-        #[cfg(not(feature = "rtsp"))]
-        ["rtsp", ..] => {
-            bail!("{key}: config section \"rtsp\" requires the \"rtsp\" feature")
-        }
-
-        _ => bail!("{key}: unknown config path {:?}", item.path.join(".")),
-    }
 }
 
 fn parse_bool(raw: &str) -> Result<bool> {
@@ -607,15 +552,6 @@ fn parse_on_error(raw: &str) -> Result<liveion::config::OnError> {
     }
 }
 
-#[cfg(any(feature = "usage", feature = "recorder"))]
-fn parse_opt_string(raw: &str) -> Option<String> {
-    if raw.is_empty() || raw == "null" {
-        None
-    } else {
-        Some(raw.to_string())
-    }
-}
-
 fn replace_json_array<T: DeserializeOwned>(target: &mut T, raw: &str) -> Result<()> {
     let value = parse_json(raw)?;
     if !value.is_array() {
@@ -631,20 +567,6 @@ fn replace_json_object<T: DeserializeOwned>(target: &mut T, raw: &str) -> Result
         bail!("expected a JSON object");
     }
     *target = deserialize_value(value)?;
-    Ok(())
-}
-
-#[cfg(feature = "net4mqtt")]
-fn replace_opt_json_object<T: DeserializeOwned>(target: &mut Option<T>, raw: &str) -> Result<()> {
-    if raw.is_empty() || raw == "null" {
-        *target = None;
-        return Ok(());
-    }
-    let value = parse_json(raw)?;
-    if !value.is_object() {
-        bail!("expected a JSON object or null");
-    }
-    *target = Some(deserialize_value(value)?);
     Ok(())
 }
 
@@ -1229,12 +1151,17 @@ on_demand = false
                 .is_none()
         );
         assert!(
-            apply(with_db, &[("LIVE777__USAGE__DATABASE", "null")])
+            apply(with_db.clone(), &[("LIVE777__USAGE__DATABASE", "null")])
                 .unwrap()
                 .usage
                 .database
                 .is_none()
         );
+        let error = apply(with_db, &[("LIVE777__USAGE__DATABASE__EXTRA", "x")])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("LIVE777__USAGE__DATABASE__EXTRA"), "{error}");
+        assert!(error.contains("unknown config path"), "{error}");
     }
 
     #[cfg(not(feature = "usage"))]
