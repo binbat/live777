@@ -107,6 +107,44 @@ cp conf/live777.toml live777.toml
 live777 --config live777.toml
 ```
 
+### 环境变量覆盖
+
+`live777` 进程会在读取 TOML 之后、配置校验之前应用 `LIVE777__` 环境变量。
+双下划线用于分隔嵌套字段：
+
+```bash
+export LIVE777__HTTP__LISTEN=127.0.0.1:7777
+export LIVE777__LOG__LEVEL=debug
+export LIVE777__AUTH__SECRET=secret
+export LIVE777__WEBRTC__ICE_LITE=false
+live777 --config live777.toml
+```
+
+字符串按原值使用，包括数字形态的凭据。布尔值使用 `true` 或 `false`，
+数字使用 JSON 数字语法。数组和对象使用 JSON，并整体替换对应配置值：
+
+```bash
+export LIVE777__AUTH__TOKENS='["token-a","token-b"]'
+export LIVE777__WEBRTC__ICE_ADDRS='["udp://0.0.0.0:8189","tcp://0.0.0.0:8189"]'
+export LIVE777__ICE_SERVERS='[{"urls":["stun:stun.example.com:3478"]}]'
+```
+
+使用 `[]` 清空数组。`net4mqtt` 等可选配置段应使用完整 JSON 对象设置。
+`LIVE777__STREAM` 会替换整组静态 stream 配置；stream 名作为 JSON 键，
+大小写保持不变：
+
+```bash
+export LIVE777__STREAM='{"CameraA":{"on_demand":true}}'
+```
+
+不支持 `LIVE777__STREAM__CAMERAA__ON_DEMAND` 这类单 stream 变量路径。
+未知路径、父子变量冲突、JSON 格式错误和类型错误都会导致启动失败，
+错误信息会指出相关变量名。
+
+新环境变量的优先级高于 TOML。现有 `PORT` 和 `LOG_LEVEL` 仍只提供默认值：
+TOML 显式配置优先于它们。`-v/-vv/-vvv` 继续覆盖 `log.level`，`RUST_LOG`
+继续覆盖最终生成的 tracing 过滤器。
+
 ## Docker
 
 快速上手推荐 all-in-one 镜像——它打包了 `live777`、`liveman`、FFmpeg、

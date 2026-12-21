@@ -113,6 +113,46 @@ cp conf/live777.toml live777.toml
 live777 --config live777.toml
 ```
 
+### Environment overrides
+
+The `live777` process applies `LIVE777__` environment variables after the TOML
+file and before validation. A double underscore separates nested fields:
+
+```bash
+export LIVE777__HTTP__LISTEN=127.0.0.1:7777
+export LIVE777__LOG__LEVEL=debug
+export LIVE777__AUTH__SECRET=secret
+export LIVE777__WEBRTC__ICE_LITE=false
+live777 --config live777.toml
+```
+
+Strings are used as written, including numeric-looking credentials. Booleans
+are `true` or `false`, and numbers use JSON number syntax. Arrays and objects
+use JSON and replace the whole configured value:
+
+```bash
+export LIVE777__AUTH__TOKENS='["token-a","token-b"]'
+export LIVE777__WEBRTC__ICE_ADDRS='["udp://0.0.0.0:8189","tcp://0.0.0.0:8189"]'
+export LIVE777__ICE_SERVERS='[{"urls":["stun:stun.example.com:3478"]}]'
+```
+
+Use `[]` to clear an array. Set optional sections such as `net4mqtt` with a
+complete JSON object. `LIVE777__STREAM` replaces the entire static stream map;
+stream names are JSON keys, so their case is preserved:
+
+```bash
+export LIVE777__STREAM='{"CameraA":{"on_demand":true}}'
+```
+
+Per-stream variable paths such as `LIVE777__STREAM__CAMERAA__ON_DEMAND` are
+rejected. Unknown paths, conflicting parent/child variables, malformed JSON,
+and type errors fail startup with the variable name.
+
+New environment overrides take precedence over TOML. The existing `PORT` and
+`LOG_LEVEL` variables remain default-only: an explicit TOML value still wins
+over them. `-v/-vv/-vvv` continues to override `log.level`, and `RUST_LOG`
+continues to override the resulting tracing filter.
+
 ## Docker
 
 For a quick start, use the all-in-one image — it bundles `live777`,

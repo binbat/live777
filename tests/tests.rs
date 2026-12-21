@@ -1,4 +1,5 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::PathBuf;
 #[cfg(any(feature = "metrics", feature = "usage"))]
 use std::sync::Arc;
 #[cfg(feature = "metrics")]
@@ -54,6 +55,93 @@ async fn test_liveion_simple() {
     let body = res.json::<Vec<api::response::Stream>>().await.unwrap();
 
     assert!(body.is_empty());
+}
+
+#[tokio::test]
+async fn test_live777_env_config_binary() {
+    let port = portpicker::pick_unused_port().unwrap();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let temp = tempfile::tempdir().unwrap();
+    let config_path = temp.path().join("live777.toml");
+    std::fs::write(
+        &config_path,
+        r#"
+[http]
+listen = "127.0.0.1:1"
+[auth]
+tokens = ["file-token"]
+[log]
+level = "off"
+[webrtc]
+ice_addrs = ["udp://auto"]
+[stream.FileStream]
+on_demand = false
+"#,
+    )
+    .unwrap();
+
+    let mut command = tokio::process::Command::new(crate::bin_path!("live777"));
+    command
+        .arg("--config")
+        .arg(&config_path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::inherit())
+        .kill_on_drop(true);
+    for (key, _) in std::env::vars_os() {
+        if key.to_str().is_some_and(|key| key.starts_with("LIVE777__")) {
+            command.env_remove(key);
+        }
+    }
+    command
+        .env("LIVE777__HTTP__LISTEN", addr.to_string())
+        .env("LIVE777__AUTH__TOKENS", r#"["env-token"]"#)
+        .env("LIVE777__WEBRTC__ICE_ADDRS", r#"["udp://127.0.0.1:0"]"#)
+        .env("LIVE777__STREAM", r#"{"CameraA":{"on_demand":true}}"#);
+    let mut child = command.spawn().unwrap();
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(200))
+        .build()
+        .unwrap();
+    let url = format!("http://{addr}{}", api::path::streams(""));
+    let response = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("live777 exited before serving HTTP: {status}");
+            }
+            if let Ok(response) = client.get(&url).send().await {
+                break response;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(response.status(), http::StatusCode::UNAUTHORIZED);
+
+    let response = client
+        .get(&url)
+        .bearer_auth("file-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), http::StatusCode::UNAUTHORIZED);
+
+    let response = client
+        .get(&url)
+        .bearer_auth("env-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), http::StatusCode::OK);
+    let streams = response.json::<Vec<api::response::Stream>>().await.unwrap();
+    assert_eq!(streams.len(), 1);
+    assert_eq!(streams[0].id, "CameraA");
+    assert!(streams[0].on_demand);
+    assert!(streams[0].provisioned);
+
+    child.kill().await.unwrap();
+    child.wait().await.unwrap();
 }
 
 #[tokio::test]

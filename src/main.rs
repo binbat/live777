@@ -4,6 +4,7 @@ use anyhow::Result;
 use clap::{ArgAction, Parser};
 use tracing::{Level, debug, info, warn};
 
+mod config;
 mod log;
 mod utils;
 
@@ -53,6 +54,7 @@ async fn main() -> Result<()> {
         eprintln!("=== No any config file, use default config ===");
         Default::default()
     };
+    let cfg = config::apply_env(cfg)?;
 
     cfg.validate()?;
 
@@ -72,7 +74,7 @@ async fn main() -> Result<()> {
         log_level, log_level, log_level, log_level
     ));
     warn!("set log level: [{}]", log_level);
-    debug!("config : {:?}", cfg);
+    debug!("config loaded");
     let listener = tokio::net::TcpListener::bind(&cfg.http.listen)
         .await
         .unwrap();

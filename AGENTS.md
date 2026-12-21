@@ -206,6 +206,17 @@ Configuration files: `conf/live777.toml` / `live777.toml` (main SFU),
 Important config sections: `http`, `stream`, `webrtc`, `ice_servers`, `auth`,
 `recorder.storage`, `strategy`, `net4mqtt`.
 
+The `live777` binary applies `LIVE777__` environment overrides after TOML and
+before validation (`src/config.rs`). Double underscores separate nested fields;
+strings stay strings, booleans/numbers are typed, and arrays/objects use JSON
+and replace the whole value. `LIVE777__STREAM` replaces the entire stream map
+through a JSON object, preserving case-sensitive stream names; per-stream
+environment paths are rejected. New overrides beat TOML, while legacy `PORT`
+and `LOG_LEVEL` remain default-only. `-v` and `RUST_LOG` retain their existing
+logging precedence. `tests/tests.rs::test_live777_env_config_binary` exercises
+the real binary with environment-selected listen address, tokens, ICE addrs
+and a case-sensitive provisioned stream.
+
 There are no default ICE servers anywhere: liveion's `ice_servers` and
 liveman's `extra_ice` are empty unless configured, so an out-of-the-box
 deployment is LAN-only (host candidates only, no STUN/TURN advertised to
