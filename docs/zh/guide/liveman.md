@@ -9,7 +9,9 @@ Live777 集群管理器.
 Liveman 将录制索引（stream + 日期 → mpd_path 的映射）存储在数据库中。程序启动时会自动执行迁移。
 
 - 默认驱动：SQLite（嵌入式）
-- 支持驱动：SQLite、PostgreSQL（通过 SeaORM `DATABASE_URL`）
+- 支持驱动：SQLite、PostgreSQL（可通过 `LIVEMAN__DATABASE__URL` 覆盖；原有 `DATABASE_URL` 仅作默认值）
+
+完整的 `LIVEMAN__` 环境变量规则见[安装 → 环境变量覆盖](/zh/guide/installation#环境变量覆盖)。
 
 ```toml
 [database]

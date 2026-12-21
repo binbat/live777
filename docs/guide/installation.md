@@ -183,6 +183,21 @@ New environment overrides take precedence over TOML. The existing `PORT` and
 over them. `-v/-vv/-vvv` continues to override `log.level`, and `RUST_LOG`
 continues to override the resulting tracing filter.
 
+`liveman` supports the same override mechanism with the `LIVEMAN__` prefix:
+
+```bash
+export LIVEMAN__HTTP__LISTEN=127.0.0.1:8888
+export LIVEMAN__DATABASE__URL=sqlite://./liveman.db?mode=rwc
+export LIVEMAN__NODES__0__ALIAS=edge-0
+export LIVEMAN__NODES__0__URL=http://127.0.0.1:7777
+liveman --config liveman.toml
+```
+
+For `liveman`, `LIVEMAN__RECORDER__STORAGE` must be a complete JSON object and
+`LIVEMAN__USAGE__TURNS` must be a complete JSON array (nested paths under
+either are rejected). Legacy `PORT`, `LOG_LEVEL`, and `DATABASE_URL` remain
+default-only.
+
 ## Docker
 
 For a quick start, use the all-in-one image — it bundles `live777`,

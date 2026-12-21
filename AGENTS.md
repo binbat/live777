@@ -206,25 +206,27 @@ Configuration files: `conf/live777.toml` / `live777.toml` (main SFU),
 Important config sections: `http`, `stream`, `webrtc`, `ice_servers`, `auth`,
 `recorder.storage`, `strategy`, `net4mqtt`.
 
-The `live777` binary applies `LIVE777__` environment overrides after TOML and
-before validation (`src/config.rs`) via a generic type-directed
-`serde::Deserializer` overlay — no manual per-field schema list is needed. Double underscores
-separate nested fields; strings (including optional strings) stay strings and
-optional strings clear on `""` or `null`, booleans are `true`/`false`, numeric
-fields require strict integers, and arrays/objects use JSON and replace the
-whole value. Arrays also accept 0-based contiguous indexed variables (`__0`,
-`__1`, ..., rejecting gaps, leading zeros, and parent/child mixing with JSON)
-that replace the whole array — including nested `LIVE777__ICE_SERVERS__0__*`.
-`LIVE777__NET4MQTT__*` initializes `net4mqtt` even when omitted in
-TOML (`LIVE777__NET4MQTT=null`/`""` disables it). `LIVE777__STREAM` and
-`LIVE777__RECORDER__STORAGE` replace the whole map/tagged object through JSON
-(preserving stream-name case); nested paths under either are rejected.
-Feature-gated sections report the missing feature when compiled out, and errors
-name only the offending variable without echoing raw secret values. New
-overrides beat TOML, while legacy `PORT` and `LOG_LEVEL` remain default-only.
-`-v` and `RUST_LOG` retain their existing logging precedence.
-`tests/tests.rs::test_live777_env_config_binary*` exercise the real binary
-with and without a TOML file and verify failing startup errors.
+The `live777` and `liveman` binaries apply `LIVE777__` / `LIVEMAN__`
+environment overrides after TOML and before validation (`src/config.rs`) via a
+generic type-directed `serde::Deserializer` overlay — no manual per-field schema
+list is needed. Double underscores separate nested fields; strings (including
+optional strings) stay strings and optional strings clear on `""` or `null`,
+booleans are `true`/`false`, numeric fields require strict integers, and
+arrays/objects use JSON and replace the whole value. Arrays also accept 0-based
+contiguous indexed variables (`__0`, `__1`, ..., rejecting gaps, leading zeros,
+and parent/child mixing with JSON) that replace the whole array — including
+nested `LIVE777__ICE_SERVERS__0__*` and `LIVEMAN__NODES__0__*`. Optional
+sections such as `net4mqtt` / `extra_ice.coturn` initialize even when omitted in
+TOML (`null`/`""` disables them). Whole-value-only JSON paths reject nested
+env keys: `LIVE777__STREAM`, `LIVE777__RECORDER__STORAGE`,
+`LIVEMAN__RECORDER__STORAGE`, and `LIVEMAN__USAGE__TURNS`. Feature-gated
+sections report the missing feature when compiled out, and errors name only the
+offending variable without echoing raw secret values. New overrides beat TOML,
+while legacy `PORT`, `LOG_LEVEL`, and liveman's `DATABASE_URL` remain
+default-only. `-v` and `RUST_LOG` retain their existing logging precedence.
+`tests/tests.rs::test_live777_env_config_binary*` and
+`test_liveman_env_config_binary` exercise the real binaries with and without a
+TOML file and verify failing startup errors.
 
 There are no default ICE servers anywhere: liveion's `ice_servers` and
 liveman's `extra_ice` are empty unless configured, so an out-of-the-box

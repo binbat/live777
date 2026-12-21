@@ -10,38 +10,85 @@ use serde::de::{
 };
 use serde_json::Value;
 
-const ENV_PREFIX: &str = "LIVE777__";
-
-pub fn apply_env(config: liveion::config::Config) -> Result<liveion::config::Config> {
-    apply_env_from(config, std::env::vars_os())
+pub struct EnvSpec {
+    pub prefix: &'static str,
+    pub whole_value_only: &'static [(&'static str, &'static str)],
+    pub disabled_features: &'static [&'static str],
 }
 
-fn whole_object_only_message(path: &str) -> Option<&'static str> {
-    match path {
-        "stream" => {
-            Some("per-stream paths are not supported; set LIVE777__STREAM to a JSON object")
-        }
+impl EnvSpec {
+    fn whole_value_only_message(&self, path: &str) -> Option<&'static str> {
+        self.whole_value_only
+            .iter()
+            .find(|(candidate, _)| *candidate == path)
+            .map(|(_, message)| *message)
+    }
+
+    fn disabled_feature_section(&self, path: &str) -> Option<&'static str> {
+        let section = path.split('.').next()?;
+        self.disabled_features
+            .iter()
+            .copied()
+            .find(|feature| *feature == section)
+    }
+}
+
+#[allow(dead_code)]
+pub const LIVE777_SPEC: EnvSpec = EnvSpec {
+    prefix: "LIVE777__",
+    whole_value_only: &[
+        (
+            "stream",
+            "per-stream paths are not supported; set LIVE777__STREAM to a JSON object",
+        ),
         #[cfg(feature = "recorder")]
-        "recorder.storage" => Some(
+        (
+            "recorder.storage",
             "nested recorder.storage paths are not supported; set LIVE777__RECORDER__STORAGE to a JSON object",
         ),
-        _ => None,
-    }
-}
-
-fn disabled_feature_section(path: &str) -> Option<&'static str> {
-    let section = path.split('.').next()?;
-    match section {
+    ],
+    disabled_features: &[
         #[cfg(not(feature = "usage"))]
-        "usage" => Some("usage"),
+        "usage",
         #[cfg(not(feature = "net4mqtt"))]
-        "net4mqtt" => Some("net4mqtt"),
+        "net4mqtt",
         #[cfg(not(feature = "recorder"))]
-        "recorder" => Some("recorder"),
+        "recorder",
         #[cfg(not(feature = "rtsp"))]
-        "rtsp" => Some("rtsp"),
-        _ => None,
-    }
+        "rtsp",
+    ],
+};
+
+#[allow(dead_code)]
+pub const LIVEMAN_SPEC: EnvSpec = EnvSpec {
+    prefix: "LIVEMAN__",
+    whole_value_only: &[
+        #[cfg(feature = "recorder")]
+        (
+            "recorder.storage",
+            "nested recorder.storage paths are not supported; set LIVEMAN__RECORDER__STORAGE to a JSON object",
+        ),
+        #[cfg(feature = "usage")]
+        (
+            "usage.turns",
+            "nested usage.turns paths are not supported; set LIVEMAN__USAGE__TURNS to a JSON array",
+        ),
+    ],
+    disabled_features: &[
+        #[cfg(not(feature = "usage"))]
+        "usage",
+        #[cfg(not(feature = "net4mqtt"))]
+        "net4mqtt",
+        #[cfg(not(feature = "recorder"))]
+        "recorder",
+    ],
+};
+
+pub fn apply_env<T>(config: T, spec: &'static EnvSpec) -> Result<T>
+where
+    T: Serialize + DeserializeOwned,
+{
+    apply_env_from(config, std::env::vars_os(), spec)
 }
 
 struct Override {
@@ -54,8 +101,8 @@ struct Override {
 struct EnvError(String);
 
 impl EnvError {
-    fn with_key(self, key: &str) -> Self {
-        if self.0.starts_with(ENV_PREFIX) {
+    fn with_key(self, prefix: &str, key: &str) -> Self {
+        if self.0.starts_with(prefix) {
             self
         } else {
             Self(format!("{key}: {}", self.0))
@@ -171,8 +218,8 @@ fn join_path(prefix: &str, segment: &str) -> String {
     }
 }
 
-fn path_error(key: &str, full_path: &str) -> EnvError {
-    if let Some(feature) = disabled_feature_section(full_path) {
+fn path_error(spec: &EnvSpec, key: &str, full_path: &str) -> EnvError {
+    if let Some(feature) = spec.disabled_feature_section(full_path) {
         EnvError(format!(
             "{key}: config section \"{feature}\" requires the \"{feature}\" feature"
         ))
@@ -182,6 +229,7 @@ fn path_error(key: &str, full_path: &str) -> EnvError {
 }
 
 struct OverlayDeserializer<'a> {
+    spec: &'static EnvSpec,
     base: Option<&'a Value>,
     env: Option<&'a EnvTree<'a>>,
     path: String,
@@ -190,7 +238,7 @@ struct OverlayDeserializer<'a> {
 impl<'a> OverlayDeserializer<'a> {
     fn unknown_path_error(&self, env: &'a EnvTree<'a>) -> EnvError {
         let (key, full_path) = env.first_leaf_path(&self.path);
-        path_error(key, &full_path)
+        path_error(self.spec, key, &full_path)
     }
 
     fn require_leaf(
@@ -225,7 +273,7 @@ macro_rules! forward_int {
                 parse_int::<$ty>(raw).map_err(|error| EnvError(format!("{key}: {error}")))?;
             visitor
                 .$visit(parsed)
-                .map_err(|error: EnvError| error.with_key(key))
+                .map_err(|error: EnvError| error.with_key(self.spec.prefix, key))
         }
     };
 }
@@ -244,7 +292,7 @@ impl<'de> Deserializer<'de> for OverlayDeserializer<'de> {
                 .map_err(EnvError::from_base);
         };
         if matches!(env, EnvTree::Branch { .. })
-            && let Some(message) = whole_object_only_message(&self.path)
+            && let Some(message) = self.spec.whole_value_only_message(&self.path)
         {
             return Err(EnvError(format!("{}: {message}", env.first_key())));
         }
@@ -280,7 +328,7 @@ impl<'de> Deserializer<'de> for OverlayDeserializer<'de> {
         let parsed = parse_bool(raw).map_err(|error| EnvError(format!("{key}: {error}")))?;
         visitor
             .visit_bool(parsed)
-            .map_err(|error: EnvError| error.with_key(key))
+            .map_err(|error: EnvError| error.with_key(self.spec.prefix, key))
     }
 
     forward_int!(deserialize_i8, visit_i8, i8);
@@ -308,7 +356,7 @@ impl<'de> Deserializer<'de> for OverlayDeserializer<'de> {
             .map_err(|_| EnvError(format!("{key}: expected a number")))?;
         visitor
             .visit_f32(parsed)
-            .map_err(|error: EnvError| error.with_key(key))
+            .map_err(|error: EnvError| error.with_key(self.spec.prefix, key))
     }
 
     fn deserialize_f64<V: Visitor<'de>>(
@@ -327,7 +375,7 @@ impl<'de> Deserializer<'de> for OverlayDeserializer<'de> {
             .map_err(|_| EnvError(format!("{key}: expected a number")))?;
         visitor
             .visit_f64(parsed)
-            .map_err(|error: EnvError| error.with_key(key))
+            .map_err(|error: EnvError| error.with_key(self.spec.prefix, key))
     }
 
     fn deserialize_char<V: Visitor<'de>>(
@@ -350,7 +398,7 @@ impl<'de> Deserializer<'de> for OverlayDeserializer<'de> {
         let (key, raw) = self.require_leaf(env)?;
         visitor
             .visit_str(raw)
-            .map_err(|error: EnvError| error.with_key(key))
+            .map_err(|error: EnvError| error.with_key(self.spec.prefix, key))
     }
 
     fn deserialize_string<V: Visitor<'de>>(
@@ -438,6 +486,11 @@ impl<'de> Deserializer<'de> for OverlayDeserializer<'de> {
                 .deserialize_seq(visitor)
                 .map_err(EnvError::from_base);
         };
+        if matches!(env, EnvTree::Branch { .. })
+            && let Some(message) = self.spec.whole_value_only_message(&self.path)
+        {
+            return Err(EnvError(format!("{}: {message}", env.first_key())));
+        }
         match env {
             EnvTree::Leaf { key, value } => {
                 let json =
@@ -459,6 +512,7 @@ impl<'de> Deserializer<'de> for OverlayDeserializer<'de> {
                 let items = finalize_contiguous(&self.path, indexed)
                     .map_err(|error| EnvError(error.to_string()))?;
                 visitor.visit_seq(OverlaySeqAccess {
+                    spec: self.spec,
                     items: items.into_iter().enumerate(),
                     path: self.path,
                 })
@@ -494,7 +548,7 @@ impl<'de> Deserializer<'de> for OverlayDeserializer<'de> {
                 .map_err(EnvError::from_base);
         };
         if matches!(env, EnvTree::Branch { .. })
-            && let Some(message) = whole_object_only_message(&self.path)
+            && let Some(message) = self.spec.whole_value_only_message(&self.path)
         {
             return Err(EnvError(format!("{}: {message}", env.first_key())));
         }
@@ -514,14 +568,17 @@ impl<'de> Deserializer<'de> for OverlayDeserializer<'de> {
                     for (field, child) in children {
                         if !base_map.contains_key(*field) {
                             let child_path = join_path(&self.path, field);
-                            return Err(path_error(child.first_key(), &child_path));
+                            return Err(path_error(self.spec, child.first_key(), &child_path));
                         }
                     }
                 }
+                let prefix = self.spec.prefix;
                 visitor
-                    .visit_map(OverlayMapAccess::new(base_map, children, self.path))
+                    .visit_map(OverlayMapAccess::new(
+                        self.spec, base_map, children, self.path,
+                    ))
                     .map_err(|error| {
-                        if error.0.starts_with(ENV_PREFIX) {
+                        if error.0.starts_with(prefix) {
                             error
                         } else {
                             let mut keys = Vec::new();
@@ -546,7 +603,7 @@ impl<'de> Deserializer<'de> for OverlayDeserializer<'de> {
                 .map_err(EnvError::from_base);
         };
         if matches!(env, EnvTree::Branch { .. })
-            && let Some(message) = whole_object_only_message(&self.path)
+            && let Some(message) = self.spec.whole_value_only_message(&self.path)
         {
             return Err(EnvError(format!("{}: {message}", env.first_key())));
         }
@@ -564,11 +621,13 @@ impl<'de> Deserializer<'de> for OverlayDeserializer<'de> {
                 for (field, child) in children {
                     if !fields.contains(field) {
                         let child_path = join_path(&self.path, field);
-                        return Err(path_error(child.first_key(), &child_path));
+                        return Err(path_error(self.spec, child.first_key(), &child_path));
                     }
                 }
                 let base_map = self.base.and_then(Value::as_object);
-                visitor.visit_map(OverlayMapAccess::new(base_map, children, self.path))
+                visitor.visit_map(OverlayMapAccess::new(
+                    self.spec, base_map, children, self.path,
+                ))
             }
         }
     }
@@ -588,7 +647,7 @@ impl<'de> Deserializer<'de> for OverlayDeserializer<'de> {
         let (key, raw) = self.require_leaf(env)?;
         visitor
             .visit_enum(raw.into_deserializer())
-            .map_err(|error: EnvError| error.with_key(key))
+            .map_err(|error: EnvError| error.with_key(self.spec.prefix, key))
     }
 
     fn deserialize_identifier<V: Visitor<'de>>(
@@ -610,6 +669,7 @@ impl<'de> Deserializer<'de> for OverlayDeserializer<'de> {
 }
 
 struct OverlaySeqAccess<'a> {
+    spec: &'static EnvSpec,
     items: std::iter::Enumerate<std::vec::IntoIter<&'a EnvTree<'a>>>,
     path: String,
 }
@@ -626,6 +686,7 @@ impl<'de> SeqAccess<'de> for OverlaySeqAccess<'de> {
         };
         let child_path = format!("{}.{index}", self.path);
         seed.deserialize(OverlayDeserializer {
+            spec: self.spec,
             base: None,
             env: Some(env),
             path: child_path,
@@ -635,6 +696,7 @@ impl<'de> SeqAccess<'de> for OverlaySeqAccess<'de> {
 }
 
 struct OverlayMapAccess<'a> {
+    spec: &'static EnvSpec,
     base_map: Option<&'a serde_json::Map<String, Value>>,
     base_iter: Option<serde_json::map::Iter<'a>>,
     env_children: &'a BTreeMap<&'a str, EnvTree<'a>>,
@@ -646,11 +708,13 @@ struct OverlayMapAccess<'a> {
 
 impl<'a> OverlayMapAccess<'a> {
     fn new(
+        spec: &'static EnvSpec,
         base_map: Option<&'a serde_json::Map<String, Value>>,
         env_children: &'a BTreeMap<&'a str, EnvTree<'a>>,
         path: String,
     ) -> Self {
         Self {
+            spec,
             base_map,
             base_iter: base_map.map(|map| map.iter()),
             env_children,
@@ -693,6 +757,7 @@ impl<'de> MapAccess<'de> for OverlayMapAccess<'de> {
         if let Some((key, env)) = self.pending_env.take() {
             let base = self.base_map.and_then(|map| map.get(key));
             return seed.deserialize(OverlayDeserializer {
+                spec: self.spec,
                 base,
                 env: Some(env),
                 path: join_path(&self.path, key),
@@ -703,6 +768,7 @@ impl<'de> MapAccess<'de> for OverlayMapAccess<'de> {
             .take()
             .expect("next_value_seed called after next_key_seed");
         seed.deserialize(OverlayDeserializer {
+            spec: self.spec,
             base: Some(base),
             env: None,
             path: self.path.to_string(),
@@ -710,12 +776,12 @@ impl<'de> MapAccess<'de> for OverlayMapAccess<'de> {
     }
 }
 
-fn apply_env_from<T, I>(config: T, vars: I) -> Result<T>
+fn apply_env_from<T, I>(config: T, vars: I, spec: &'static EnvSpec) -> Result<T>
 where
     T: Serialize + DeserializeOwned,
     I: IntoIterator<Item = (OsString, OsString)>,
 {
-    let overrides = collect_overrides(vars)?;
+    let overrides = collect_overrides(vars, spec.prefix)?;
     if overrides.is_empty() {
         return Ok(config);
     }
@@ -724,6 +790,7 @@ where
         .context("failed to serialize config before applying environment overrides")?;
     let env_tree = build_env_tree(&overrides);
     T::deserialize(OverlayDeserializer {
+        spec,
         base: Some(&base),
         env: Some(&env_tree),
         path: String::new(),
@@ -731,7 +798,7 @@ where
     .map_err(|error| anyhow!("{error}"))
 }
 
-fn collect_overrides<I>(vars: I) -> Result<Vec<Override>>
+fn collect_overrides<I>(vars: I, prefix: &str) -> Result<Vec<Override>>
 where
     I: IntoIterator<Item = (OsString, OsString)>,
 {
@@ -740,7 +807,7 @@ where
         let Some(key) = key.to_str() else {
             continue;
         };
-        let Some(raw_path) = key.strip_prefix(ENV_PREFIX) else {
+        let Some(raw_path) = key.strip_prefix(prefix) else {
             continue;
         };
         let value = value
@@ -892,12 +959,23 @@ on_demand = false
         config: liveion::config::Config,
         entries: &[(&str, &str)],
     ) -> Result<liveion::config::Config> {
-        apply_env_from(config, vars(entries))
+        apply_env_from(config, vars(entries), &LIVE777_SPEC)
+    }
+
+    fn apply_liveman(
+        config: liveman::config::Config,
+        entries: &[(&str, &str)],
+    ) -> Result<liveman::config::Config> {
+        apply_env_from(config, vars(entries), &LIVEMAN_SPEC)
     }
 
     fn assert_all_value_paths_supported(path: &[String], value: &Value) {
         if !path.is_empty() {
-            let key = format!("{ENV_PREFIX}{}", path.join("__").to_ascii_uppercase());
+            let key = format!(
+                "{}{}",
+                LIVE777_SPEC.prefix,
+                path.join("__").to_ascii_uppercase()
+            );
             let raw = match value {
                 Value::String(text) => text.clone(),
                 Value::Bool(flag) => flag.to_string(),
@@ -1620,5 +1698,246 @@ mqtt_url = "mqtt://file-broker:1883"
     fn rtsp_section_reports_missing_feature() {
         let error = apply(base_config(), &[("LIVE777__RTSP__LISTEN", "127.0.0.1:0")]).unwrap_err();
         assert!(error.to_string().contains("rtsp"));
+    }
+
+    fn assert_all_liveman_value_paths_supported(path: &[String], value: &Value) {
+        if !path.is_empty() {
+            let key = format!(
+                "{}{}",
+                LIVEMAN_SPEC.prefix,
+                path.join("__").to_ascii_uppercase()
+            );
+            let raw = match value {
+                Value::String(text) => text.clone(),
+                Value::Bool(flag) => flag.to_string(),
+                Value::Number(number) => number.to_string(),
+                Value::Null => "null".to_string(),
+                Value::Array(_) | Value::Object(_) => serde_json::to_string(value).unwrap(),
+            };
+            let result = apply_liveman(liveman::config::Config::default(), &[(&key, &raw)]);
+            assert!(result.is_ok(), "failed for {key}={raw}: {result:?}");
+
+            if value.is_array() && path != ["usage", "turns"] {
+                let path_refs: Vec<&str> = path.iter().map(String::as_str).collect();
+                let indexed_entries: Vec<(String, &'static str)> = match path_refs.as_slice() {
+                    ["liveion"] | ["nodes"] => vec![(format!("{key}__0__ALIAS"), "node-0")],
+                    ["node_rules"] => vec![(format!("{key}__0__PATTERN"), "edge-*")],
+                    ["auth", "accounts"] => vec![(format!("{key}__0__USERNAME"), "admin")],
+                    ["extra_ice", "ice_servers"] => {
+                        vec![(format!("{key}__0__URLS__0"), "stun:stun.example.com:3478")]
+                    }
+                    _ => vec![(format!("{key}__0"), "value")],
+                };
+                let borrowed: Vec<(&str, &str)> = indexed_entries
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), *v))
+                    .collect();
+                let indexed_result = apply_liveman(liveman::config::Config::default(), &borrowed);
+                assert!(
+                    indexed_result.is_ok(),
+                    "failed for {indexed_entries:?}: {indexed_result:?}"
+                );
+            }
+        }
+
+        if path == ["recorder", "storage"] || path == ["usage", "turns"] {
+            return;
+        }
+
+        if let Value::Object(map) = value {
+            for (field, child) in map {
+                let mut child_path = path.to_vec();
+                child_path.push(field.clone());
+                assert_all_liveman_value_paths_supported(&child_path, child);
+            }
+        }
+    }
+
+    #[test]
+    fn all_liveman_config_fields_are_covered_by_env_paths() {
+        #[cfg_attr(not(feature = "net4mqtt"), allow(unused_mut))]
+        let mut cfg = liveman::config::Config::default();
+        cfg.extra_ice.coturn = Some(Default::default());
+        cfg.extra_ice.cloudflare = Some(Default::default());
+        #[cfg(feature = "net4mqtt")]
+        {
+            cfg.net4mqtt = Some(Default::default());
+        }
+        let value = serde_json::to_value(cfg).unwrap();
+        assert_all_liveman_value_paths_supported(&[], &value);
+    }
+
+    #[test]
+    fn liveman_overrides_scalars_arrays_nodes_and_optional_sections() {
+        let mut base = liveman::config::Config::default();
+        base.auth.tokens = vec!["old-0".to_string(), "old-1".to_string()];
+        base.extra_ice.cloudflare = Some(liveman::config::Cloudflare {
+            key_id: "old-id".to_string(),
+            api_token: "old-token".to_string(),
+            ttl: 60,
+        });
+
+        let cfg = apply_liveman(
+            base,
+            &[
+                ("LIVEMAN__HTTP__LISTEN", "127.0.0.1:0"),
+                ("LIVEMAN__HTTP__PUBLIC", "https://live.example.com"),
+                ("LIVEMAN__DATABASE__URL", "sqlite://./env.db?mode=rwc"),
+                ("LIVEMAN__CASCADE__MODE", "pull"),
+                ("LIVEMAN__CASCADE__CHECK_TICK_TIME", "30000"),
+                ("LIVEMAN__AUTH__TOKENS__0", "only-token"),
+                ("LIVEMAN__AUTH__ACCOUNTS__0__USERNAME", "admin"),
+                ("LIVEMAN__AUTH__ACCOUNTS__0__PASSWORD", "1234"),
+                ("LIVEMAN__NODES__0__ALIAS", "edge-0"),
+                ("LIVEMAN__NODES__0__URL", "http://127.0.0.1:17777"),
+                ("LIVEMAN__NODES__0__TOKEN", "5678"),
+                ("LIVEMAN__NODES__0__MODE", "sse"),
+                ("LIVEMAN__NODES__0__SUB_MAX", "2"),
+                ("LIVEMAN__NODE_RULES__0__PATTERN", "edge-*"),
+                ("LIVEMAN__NODE_RULES__0__SUB_MAX", "4"),
+                (
+                    "LIVEMAN__EXTRA_ICE__COTURN__URLS__0",
+                    "turn:turn.example.com:3478",
+                ),
+                ("LIVEMAN__EXTRA_ICE__COTURN__SECRET", "9999"),
+                ("LIVEMAN__EXTRA_ICE__CLOUDFLARE", "null"),
+                ("LIVEMAN__AUTO_RECORD__AUTO_STREAMS__0", "cam-*"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(cfg.http.listen.to_string(), "127.0.0.1:0");
+        assert_eq!(cfg.http.public, "https://live.example.com");
+        assert_eq!(cfg.database.url, "sqlite://./env.db?mode=rwc");
+        assert!(matches!(
+            cfg.cascade.mode,
+            liveman::config::CascadeMode::Pull
+        ));
+        assert_eq!(cfg.cascade.check_tick_time.0, 30_000);
+        assert_eq!(cfg.auth.tokens, ["only-token"]);
+        assert_eq!(cfg.auth.accounts.len(), 1);
+        assert_eq!(cfg.auth.accounts[0].username, "admin");
+        assert_eq!(cfg.auth.accounts[0].password, "1234");
+        assert_eq!(cfg.nodes.len(), 1);
+        assert_eq!(cfg.nodes[0].alias, "edge-0");
+        assert_eq!(cfg.nodes[0].token, "5678");
+        assert_eq!(cfg.nodes[0].mode, liveman::config::UpdateMode::Sse);
+        assert_eq!(cfg.nodes[0].sub_max, Some(2));
+        assert_eq!(cfg.node_rules.len(), 1);
+        assert_eq!(cfg.node_rules[0].pattern, "edge-*");
+        assert_eq!(cfg.node_rules[0].sub_max, Some(4));
+        let coturn = cfg.extra_ice.coturn.as_ref().unwrap();
+        assert_eq!(coturn.urls, ["turn:turn.example.com:3478"]);
+        assert_eq!(coturn.secret, "9999");
+        assert!(cfg.extra_ice.cloudflare.is_none());
+        assert_eq!(cfg.auto_record.auto_streams, ["cam-*"]);
+        let mut cfg = cfg;
+        cfg.validate().unwrap();
+    }
+
+    #[cfg(feature = "usage")]
+    #[test]
+    fn liveman_usage_turns_require_whole_json_array() {
+        let cfg = apply_liveman(
+            liveman::config::Config::default(),
+            &[(
+                "LIVEMAN__USAGE__TURNS",
+                r#"[{"kind":"coturn","id":"turn-1","urls":["turn:turn.example.com:3478"],"secret":"1234"}]"#,
+            )],
+        )
+        .unwrap();
+        assert_eq!(cfg.usage.turns.len(), 1);
+
+        let error = apply_liveman(
+            liveman::config::Config::default(),
+            &[("LIVEMAN__USAGE__TURNS__0__ID", "turn-1")],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("LIVEMAN__USAGE__TURNS"), "{error}");
+    }
+
+    #[cfg(not(feature = "usage"))]
+    #[test]
+    fn liveman_usage_section_reports_missing_feature() {
+        let error = apply_liveman(
+            liveman::config::Config::default(),
+            &[("LIVEMAN__USAGE__TURNS", "[]")],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("usage"));
+    }
+
+    #[cfg(feature = "recorder")]
+    #[test]
+    fn liveman_recorder_storage_requires_whole_json_object() {
+        let cfg = apply_liveman(
+            liveman::config::Config::default(),
+            &[(
+                "LIVEMAN__RECORDER__STORAGE",
+                r#"{"type":"s3","bucket":"b","root":"/","secret_access_key":"1234"}"#,
+            )],
+        )
+        .unwrap();
+        assert!(matches!(
+            cfg.recorder.storage,
+            storage::StorageConfig::S3 { .. }
+        ));
+
+        let error = apply_liveman(
+            liveman::config::Config::default(),
+            &[("LIVEMAN__RECORDER__STORAGE__BUCKET", "b")],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("LIVEMAN__RECORDER__STORAGE"), "{error}");
+    }
+
+    #[cfg(not(feature = "recorder"))]
+    #[test]
+    fn liveman_recorder_section_reports_missing_feature() {
+        let error = apply_liveman(
+            liveman::config::Config::default(),
+            &[("LIVEMAN__RECORDER__STORAGE", "{}")],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("recorder"));
+    }
+
+    #[cfg(feature = "net4mqtt")]
+    #[test]
+    fn liveman_net4mqtt_overrides_and_disables() {
+        let cfg = apply_liveman(
+            liveman::config::Config::default(),
+            &[
+                ("LIVEMAN__NET4MQTT__ALIAS", "mgr-0"),
+                ("LIVEMAN__NET4MQTT__LISTEN", "127.0.0.1:1077"),
+            ],
+        )
+        .unwrap();
+        let net4mqtt = cfg.net4mqtt.unwrap();
+        assert_eq!(net4mqtt.alias, "mgr-0");
+        assert_eq!(net4mqtt.listen.to_string(), "127.0.0.1:1077");
+
+        let with_net4mqtt = liveman::config::Config {
+            net4mqtt: Some(Default::default()),
+            ..Default::default()
+        };
+        assert!(
+            apply_liveman(with_net4mqtt, &[("LIVEMAN__NET4MQTT", "null")])
+                .unwrap()
+                .net4mqtt
+                .is_none()
+        );
+    }
+
+    #[cfg(not(feature = "net4mqtt"))]
+    #[test]
+    fn liveman_net4mqtt_section_reports_missing_feature() {
+        let error = apply_liveman(
+            liveman::config::Config::default(),
+            &[("LIVEMAN__NET4MQTT__ALIAS", "mgr-0")],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("net4mqtt"));
     }
 }

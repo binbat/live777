@@ -172,6 +172,20 @@ feature。未知路径、父子变量冲突、JSON 格式错误和类型错误�
 TOML 显式配置优先于它们。`-v/-vv/-vvv` 继续覆盖 `log.level`，`RUST_LOG`
 继续覆盖最终生成的 tracing 过滤器。
 
+`liveman` 使用相同的覆盖机制，前缀为 `LIVEMAN__`：
+
+```bash
+export LIVEMAN__HTTP__LISTEN=127.0.0.1:8888
+export LIVEMAN__DATABASE__URL=sqlite://./liveman.db?mode=rwc
+export LIVEMAN__NODES__0__ALIAS=edge-0
+export LIVEMAN__NODES__0__URL=http://127.0.0.1:7777
+liveman --config liveman.toml
+```
+
+在 `liveman` 中，`LIVEMAN__RECORDER__STORAGE` 必须传入完整 JSON 对象，
+`LIVEMAN__USAGE__TURNS` 必须传入完整 JSON 数组（不支持二者下的子路径）。
+现有 `PORT`、`LOG_LEVEL`、`DATABASE_URL` 仍只提供默认值。
+
 ## Docker
 
 快速上手推荐 all-in-one 镜像——它打包了 `live777`、`liveman`、FFmpeg、

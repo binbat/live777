@@ -236,6 +236,124 @@ async fn test_live777_env_config_binary_no_file_and_error_exit() {
 }
 
 #[tokio::test]
+async fn test_liveman_env_config_binary() {
+    let port = portpicker::pick_unused_port().unwrap();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let temp = tempfile::tempdir().unwrap();
+    let config_path = temp.path().join("liveman.toml");
+    std::fs::write(
+        &config_path,
+        r#"
+[http]
+listen = "127.0.0.1:1"
+[auth]
+tokens = ["file-token"]
+[log]
+level = "off"
+[[nodes]]
+alias = "file-node"
+url = "http://127.0.0.1:1"
+"#,
+    )
+    .unwrap();
+
+    let mut command = tokio::process::Command::new(crate::bin_path!("liveman"));
+    command
+        .current_dir(temp.path())
+        .arg("--config")
+        .arg(&config_path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::inherit())
+        .kill_on_drop(true);
+    for (key, _) in std::env::vars_os() {
+        if key.to_str().is_some_and(|key| key.starts_with("LIVEMAN__")) {
+            command.env_remove(key);
+        }
+    }
+    command
+        .env("LIVEMAN__HTTP__LISTEN", addr.to_string())
+        .env(
+            "LIVEMAN__DATABASE__URL",
+            "sqlite://./test-liveman.db?mode=rwc",
+        )
+        .env("LIVEMAN__AUTH__TOKENS__0", "env-token")
+        .env("LIVEMAN__NODES__0__ALIAS", "env-node")
+        .env("LIVEMAN__NODES__0__URL", "http://127.0.0.1:17777")
+        .env("LIVEMAN__NODES__0__MODE", "sse");
+    let mut child = command.spawn().unwrap();
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(200))
+        .build()
+        .unwrap();
+    let url = format!("http://{addr}/api/nodes/");
+    let response = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("liveman exited before serving HTTP: {status}");
+            }
+            if let Ok(response) = client.get(&url).send().await {
+                break response;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(response.status(), http::StatusCode::UNAUTHORIZED);
+
+    let response = client
+        .get(&url)
+        .bearer_auth("file-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), http::StatusCode::UNAUTHORIZED);
+
+    let response = client
+        .get(&url)
+        .bearer_auth("env-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), http::StatusCode::OK);
+    let nodes = response.json::<Vec<serde_json::Value>>().await.unwrap();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0]["alias"], "env-node");
+    assert_eq!(nodes[0]["url"], "http://127.0.0.1:17777");
+
+    child.kill().await.unwrap();
+    child.wait().await.unwrap();
+
+    let missing_config = temp.path().join("does-not-exist.toml");
+    let mut bad_command = tokio::process::Command::new(crate::bin_path!("liveman"));
+    bad_command
+        .current_dir(temp.path())
+        .arg("--config")
+        .arg(&missing_config)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    for (key, _) in std::env::vars_os() {
+        if key.to_str().is_some_and(|key| key.starts_with("LIVEMAN__")) {
+            bad_command.env_remove(key);
+        }
+    }
+    bad_command
+        .env("LIVEMAN__AUTH__SECRET", "super-secret-value")
+        .env("LIVEMAN__NODES__0__SUB_MAX", "not-an-int");
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10), bad_command.output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("LIVEMAN__NODES__0__SUB_MAX"), "{stderr}");
+    assert!(!stderr.contains("LIVEMAN__AUTH__SECRET"), "{stderr}");
+    assert!(!stderr.contains("super-secret-value"), "{stderr}");
+}
+
+#[tokio::test]
 async fn test_liveion_info() {
     let cfg = liveion::config::Config::default();
     let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
