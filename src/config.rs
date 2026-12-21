@@ -1,10 +1,13 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::net::SocketAddr;
+use std::fmt;
 use std::str::FromStr;
 
-use anyhow::{Result, anyhow, bail};
-use serde::de::DeserializeOwned;
+use anyhow::{Context, Result, anyhow, bail};
+use serde::Serialize;
+use serde::de::{
+    self, DeserializeOwned, Deserializer, IntoDeserializer, MapAccess, SeqAccess, Visitor,
+};
 use serde_json::Value;
 
 const ENV_PREFIX: &str = "LIVE777__";
@@ -13,399 +16,703 @@ pub fn apply_env(config: liveion::config::Config) -> Result<liveion::config::Con
     apply_env_from(config, std::env::vars_os())
 }
 
+fn whole_object_only_message(path: &str) -> Option<&'static str> {
+    match path {
+        "stream" => {
+            Some("per-stream paths are not supported; set LIVE777__STREAM to a JSON object")
+        }
+        #[cfg(feature = "recorder")]
+        "recorder.storage" => Some(
+            "nested recorder.storage paths are not supported; set LIVE777__RECORDER__STORAGE to a JSON object",
+        ),
+        _ => None,
+    }
+}
+
+fn disabled_feature_section(path: &str) -> Option<&'static str> {
+    let section = path.split('.').next()?;
+    match section {
+        #[cfg(not(feature = "usage"))]
+        "usage" => Some("usage"),
+        #[cfg(not(feature = "net4mqtt"))]
+        "net4mqtt" => Some("net4mqtt"),
+        #[cfg(not(feature = "recorder"))]
+        "recorder" => Some("recorder"),
+        #[cfg(not(feature = "rtsp"))]
+        "rtsp" => Some("rtsp"),
+        _ => None,
+    }
+}
+
 struct Override {
     key: String,
     path: Vec<String>,
     value: String,
 }
 
-#[derive(Clone, Copy)]
-struct Entry<'a> {
-    key: &'a str,
-    path: &'a [&'a str],
-    value: &'a str,
-}
+#[derive(Debug)]
+struct EnvError(String);
 
-trait EnvNode {
-    fn apply(&mut self, prefix: &str, entries: &[Entry<'_>]) -> Result<()>;
-}
-
-fn bail_unknown_path(prefix: &str, entries: &[Entry<'_>]) -> Result<()> {
-    let entry = entries[0];
-    let suffix = entry.path.join(".");
-    let full_path = match (prefix.is_empty(), suffix.is_empty()) {
-        (true, _) => suffix,
-        (false, true) => prefix.to_string(),
-        (false, false) => format!("{prefix}.{suffix}"),
-    };
-    bail!("{}: unknown config path {full_path:?}", entry.key)
-}
-
-fn apply_scalar<T>(
-    target: &mut T,
-    prefix: &str,
-    entries: &[Entry<'_>],
-    parse: impl FnOnce(&str) -> Result<T>,
-) -> Result<()> {
-    let [entry] = entries else {
-        return bail_unknown_path(prefix, entries);
-    };
-    if !entry.path.is_empty() {
-        return bail_unknown_path(prefix, entries);
-    }
-    *target = parse(entry.value).map_err(|error| anyhow!("{}: {error}", entry.key))?;
-    Ok(())
-}
-
-fn dispatch_struct_fields<T>(
-    target: &mut T,
-    prefix: &str,
-    entries: &[Entry<'_>],
-    mut dispatch: impl FnMut(&mut T, &str, &str, &[Entry<'_>]) -> Result<()>,
-) -> Result<()> {
-    let mut grouped: BTreeMap<&str, Vec<Entry<'_>>> = BTreeMap::new();
-    for entry in entries {
-        let Some((head, tail)) = entry.path.split_first() else {
-            return bail_unknown_path(prefix, &[*entry]);
-        };
-        grouped.entry(*head).or_default().push(Entry {
-            key: entry.key,
-            path: tail,
-            value: entry.value,
-        });
-    }
-    for (field, child_entries) in grouped {
-        let child_prefix = if prefix.is_empty() {
-            field.to_string()
+impl EnvError {
+    fn with_key(self, key: &str) -> Self {
+        if self.0.starts_with(ENV_PREFIX) {
+            self
         } else {
-            format!("{prefix}.{field}")
-        };
-        dispatch(target, field, &child_prefix, &child_entries)?;
-    }
-    Ok(())
-}
-
-fn apply_struct<T: DeserializeOwned>(
-    target: &mut T,
-    prefix: &str,
-    entries: &[Entry<'_>],
-    dispatch: impl FnMut(&mut T, &str, &str, &[Entry<'_>]) -> Result<()>,
-) -> Result<()> {
-    if let [entry] = entries
-        && entry.path.is_empty()
-    {
-        return replace_json_object(target, entry.value)
-            .map_err(|error| anyhow!("{}: {error}", entry.key));
-    }
-    dispatch_struct_fields(target, prefix, entries, dispatch)
-}
-
-impl EnvNode for String {
-    fn apply(&mut self, prefix: &str, entries: &[Entry<'_>]) -> Result<()> {
-        apply_scalar(self, prefix, entries, |raw| Ok(raw.to_string()))
-    }
-}
-
-impl EnvNode for bool {
-    fn apply(&mut self, prefix: &str, entries: &[Entry<'_>]) -> Result<()> {
-        apply_scalar(self, prefix, entries, parse_bool)
-    }
-}
-
-impl EnvNode for u64 {
-    fn apply(&mut self, prefix: &str, entries: &[Entry<'_>]) -> Result<()> {
-        apply_scalar(self, prefix, entries, parse_int)
-    }
-}
-
-impl EnvNode for i64 {
-    fn apply(&mut self, prefix: &str, entries: &[Entry<'_>]) -> Result<()> {
-        apply_scalar(self, prefix, entries, parse_int)
-    }
-}
-
-impl EnvNode for usize {
-    fn apply(&mut self, prefix: &str, entries: &[Entry<'_>]) -> Result<()> {
-        apply_scalar(self, prefix, entries, parse_int)
-    }
-}
-
-impl EnvNode for SocketAddr {
-    fn apply(&mut self, prefix: &str, entries: &[Entry<'_>]) -> Result<()> {
-        apply_scalar(self, prefix, entries, parse_socket_addr)
-    }
-}
-
-impl EnvNode for liveion::config::OnError {
-    fn apply(&mut self, prefix: &str, entries: &[Entry<'_>]) -> Result<()> {
-        apply_scalar(self, prefix, entries, parse_on_error)
-    }
-}
-
-impl EnvNode for api::cors::Cors {
-    fn apply(&mut self, prefix: &str, entries: &[Entry<'_>]) -> Result<()> {
-        self.0.apply(prefix, entries)
-    }
-}
-
-impl EnvNode for api::strategy::AutoDestrayTime {
-    fn apply(&mut self, prefix: &str, entries: &[Entry<'_>]) -> Result<()> {
-        self.0.apply(prefix, entries)
-    }
-}
-
-impl<T: EnvNode + Default> EnvNode for Option<T> {
-    fn apply(&mut self, prefix: &str, entries: &[Entry<'_>]) -> Result<()> {
-        if let [entry] = entries
-            && entry.path.is_empty()
-            && (entry.value.is_empty() || entry.value == "null")
-        {
-            *self = None;
-            return Ok(());
+            Self(format!("{key}: {}", self.0))
         }
-        self.get_or_insert_with(Default::default)
-            .apply(prefix, entries)
+    }
+
+    fn from_json(key: &str, error: serde_json::Error) -> Self {
+        Self(format!(
+            "{key}: invalid value: {}",
+            sanitize_error_message(&error.to_string())
+        ))
+    }
+
+    fn from_base(error: serde_json::Error) -> Self {
+        Self(sanitize_error_message(&error.to_string()))
     }
 }
 
-impl<T: EnvNode + Default + DeserializeOwned> EnvNode for Vec<T> {
-    fn apply(&mut self, prefix: &str, entries: &[Entry<'_>]) -> Result<()> {
-        if let [entry] = entries
-            && entry.path.is_empty()
-        {
-            return replace_json_array(self, entry.value)
-                .map_err(|error| anyhow!("{}: {error}", entry.key));
-        }
+impl fmt::Display for EnvError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
 
-        let mut grouped: BTreeMap<usize, (&str, Vec<Entry<'_>>)> = BTreeMap::new();
-        for entry in entries {
-            let Some((head, tail)) = entry.path.split_first() else {
-                return bail_unknown_path(prefix, &[*entry]);
+impl std::error::Error for EnvError {}
+
+impl de::Error for EnvError {
+    fn custom<T: fmt::Display>(message: T) -> Self {
+        Self(sanitize_error_message(&message.to_string()))
+    }
+}
+
+enum EnvTree<'a> {
+    Leaf {
+        key: &'a str,
+        value: &'a str,
+    },
+    Branch {
+        first_key: &'a str,
+        children: BTreeMap<&'a str, EnvTree<'a>>,
+    },
+}
+
+impl<'a> EnvTree<'a> {
+    fn first_key(&self) -> &'a str {
+        match self {
+            Self::Leaf { key, .. } => key,
+            Self::Branch { first_key, .. } => first_key,
+        }
+    }
+
+    fn leaf_keys(&self, out: &mut Vec<&'a str>) {
+        match self {
+            Self::Leaf { key, .. } => out.push(key),
+            Self::Branch { children, .. } => {
+                for child in children.values() {
+                    child.leaf_keys(out);
+                }
+            }
+        }
+    }
+
+    fn first_leaf_path(&self, prefix: &str) -> (&'a str, String) {
+        match self {
+            Self::Leaf { key, .. } => (key, prefix.to_string()),
+            Self::Branch { children, .. } => {
+                let (segment, child) = children.iter().next().expect("branches are non-empty");
+                let child_path = join_path(prefix, segment);
+                child.first_leaf_path(&child_path)
+            }
+        }
+    }
+}
+
+fn build_env_tree(overrides: &[Override]) -> EnvTree<'_> {
+    let mut root = EnvTree::Branch {
+        first_key: overrides[0].key.as_str(),
+        children: BTreeMap::new(),
+    };
+    for item in overrides {
+        let mut current = &mut root;
+        let last_index = item.path.len() - 1;
+        for (index, segment) in item.path.iter().enumerate() {
+            let EnvTree::Branch { children, .. } = current else {
+                unreachable!("conflict check prevents parent/child overrides");
             };
-            let index =
-                parse_array_index(head).map_err(|error| anyhow!("{}: {error}", entry.key))?;
-            let (_, child_entries) = grouped
-                .entry(index)
-                .or_insert_with(|| (entry.key, Vec::new()));
-            child_entries.push(Entry {
-                key: entry.key,
-                path: tail,
-                value: entry.value,
-            });
+            if index == last_index {
+                children.insert(
+                    segment.as_str(),
+                    EnvTree::Leaf {
+                        key: item.key.as_str(),
+                        value: item.value.as_str(),
+                    },
+                );
+                break;
+            }
+            current = children
+                .entry(segment.as_str())
+                .or_insert_with(|| EnvTree::Branch {
+                    first_key: item.key.as_str(),
+                    children: BTreeMap::new(),
+                });
         }
+    }
+    root
+}
 
-        let items = finalize_contiguous(prefix, grouped)?;
-        let mut next = Vec::with_capacity(items.len());
-        for (index, child_entries) in items.into_iter().enumerate() {
-            let mut item = T::default();
-            let item_prefix = format!("{prefix}.{index}");
-            item.apply(&item_prefix, &child_entries)?;
-            next.push(item);
-        }
-        *self = next;
-        Ok(())
+fn join_path(prefix: &str, segment: &str) -> String {
+    if prefix.is_empty() {
+        segment.to_string()
+    } else {
+        format!("{prefix}.{segment}")
     }
 }
 
-impl EnvNode for liveion::config::StreamConfig {
-    fn apply(&mut self, _prefix: &str, entries: &[Entry<'_>]) -> Result<()> {
-        if let [entry] = entries
-            && entry.path.is_empty()
+fn path_error(key: &str, full_path: &str) -> EnvError {
+    if let Some(feature) = disabled_feature_section(full_path) {
+        EnvError(format!(
+            "{key}: config section \"{feature}\" requires the \"{feature}\" feature"
+        ))
+    } else {
+        EnvError(format!("{key}: unknown config path {full_path:?}"))
+    }
+}
+
+struct OverlayDeserializer<'a> {
+    base: Option<&'a Value>,
+    env: Option<&'a EnvTree<'a>>,
+    path: String,
+}
+
+impl<'a> OverlayDeserializer<'a> {
+    fn unknown_path_error(&self, env: &'a EnvTree<'a>) -> EnvError {
+        let (key, full_path) = env.first_leaf_path(&self.path);
+        path_error(key, &full_path)
+    }
+
+    fn require_leaf(
+        &self,
+        env: &'a EnvTree<'a>,
+    ) -> std::result::Result<(&'a str, &'a str), EnvError> {
+        match env {
+            EnvTree::Leaf { key, value } => Ok((key, value)),
+            EnvTree::Branch { .. } => Err(self.unknown_path_error(env)),
+        }
+    }
+
+    fn base_or_err(&self) -> &'a Value {
+        self.base.expect("base value exists when env is None")
+    }
+}
+
+macro_rules! forward_int {
+    ($method:ident, $visit:ident, $ty:ty) => {
+        fn $method<V: Visitor<'de>>(
+            self,
+            visitor: V,
+        ) -> std::result::Result<V::Value, Self::Error> {
+            let Some(env) = self.env else {
+                return self
+                    .base_or_err()
+                    .$method(visitor)
+                    .map_err(EnvError::from_base);
+            };
+            let (key, raw) = self.require_leaf(env)?;
+            let parsed =
+                parse_int::<$ty>(raw).map_err(|error| EnvError(format!("{key}: {error}")))?;
+            visitor
+                .$visit(parsed)
+                .map_err(|error: EnvError| error.with_key(key))
+        }
+    };
+}
+
+impl<'de> Deserializer<'de> for OverlayDeserializer<'de> {
+    type Error = EnvError;
+
+    fn deserialize_any<V: Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        let Some(env) = self.env else {
+            return self
+                .base_or_err()
+                .deserialize_any(visitor)
+                .map_err(EnvError::from_base);
+        };
+        if matches!(env, EnvTree::Branch { .. })
+            && let Some(message) = whole_object_only_message(&self.path)
         {
-            return replace_json_object(self, entry.value)
-                .map_err(|error| anyhow!("{}: {error}", entry.key));
+            return Err(EnvError(format!("{}: {message}", env.first_key())));
         }
-        bail!(
-            "{}: per-stream paths are not supported; set LIVE777__STREAM to a JSON object",
-            entries[0].key
-        )
+        match env {
+            EnvTree::Leaf { value, .. } => match self.base {
+                Some(Value::Bool(_)) => self.deserialize_bool(visitor),
+                Some(Value::Number(number)) if number.is_u64() => self.deserialize_u64(visitor),
+                Some(Value::Number(_)) => self.deserialize_i64(visitor),
+                Some(Value::Array(_)) => self.deserialize_seq(visitor),
+                Some(Value::Object(_)) => self.deserialize_map(visitor),
+                Some(Value::Null) if value.is_empty() || *value == "null" => visitor.visit_none(),
+                Some(Value::String(_)) | Some(Value::Null) | None => self.deserialize_str(visitor),
+            },
+            EnvTree::Branch { .. } => match self.base {
+                Some(Value::Array(_)) => self.deserialize_seq(visitor),
+                Some(Value::Object(_)) => self.deserialize_map(visitor),
+                _ => Err(self.unknown_path_error(env)),
+            },
+        }
     }
-}
 
-#[cfg(feature = "recorder")]
-impl EnvNode for storage::StorageConfig {
-    fn apply(&mut self, _prefix: &str, entries: &[Entry<'_>]) -> Result<()> {
-        if let [entry] = entries
-            && entry.path.is_empty()
+    fn deserialize_bool<V: Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        let Some(env) = self.env else {
+            return self
+                .base_or_err()
+                .deserialize_bool(visitor)
+                .map_err(EnvError::from_base);
+        };
+        let (key, raw) = self.require_leaf(env)?;
+        let parsed = parse_bool(raw).map_err(|error| EnvError(format!("{key}: {error}")))?;
+        visitor
+            .visit_bool(parsed)
+            .map_err(|error: EnvError| error.with_key(key))
+    }
+
+    forward_int!(deserialize_i8, visit_i8, i8);
+    forward_int!(deserialize_i16, visit_i16, i16);
+    forward_int!(deserialize_i32, visit_i32, i32);
+    forward_int!(deserialize_i64, visit_i64, i64);
+    forward_int!(deserialize_u8, visit_u8, u8);
+    forward_int!(deserialize_u16, visit_u16, u16);
+    forward_int!(deserialize_u32, visit_u32, u32);
+    forward_int!(deserialize_u64, visit_u64, u64);
+
+    fn deserialize_f32<V: Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        let Some(env) = self.env else {
+            return self
+                .base_or_err()
+                .deserialize_f32(visitor)
+                .map_err(EnvError::from_base);
+        };
+        let (key, raw) = self.require_leaf(env)?;
+        let parsed = raw
+            .parse::<f32>()
+            .map_err(|_| EnvError(format!("{key}: expected a number")))?;
+        visitor
+            .visit_f32(parsed)
+            .map_err(|error: EnvError| error.with_key(key))
+    }
+
+    fn deserialize_f64<V: Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        let Some(env) = self.env else {
+            return self
+                .base_or_err()
+                .deserialize_f64(visitor)
+                .map_err(EnvError::from_base);
+        };
+        let (key, raw) = self.require_leaf(env)?;
+        let parsed = raw
+            .parse::<f64>()
+            .map_err(|_| EnvError(format!("{key}: expected a number")))?;
+        visitor
+            .visit_f64(parsed)
+            .map_err(|error: EnvError| error.with_key(key))
+    }
+
+    fn deserialize_char<V: Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        self.deserialize_str(visitor)
+    }
+
+    fn deserialize_str<V: Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        let Some(env) = self.env else {
+            return self
+                .base_or_err()
+                .deserialize_str(visitor)
+                .map_err(EnvError::from_base);
+        };
+        let (key, raw) = self.require_leaf(env)?;
+        visitor
+            .visit_str(raw)
+            .map_err(|error: EnvError| error.with_key(key))
+    }
+
+    fn deserialize_string<V: Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        self.deserialize_str(visitor)
+    }
+
+    fn deserialize_bytes<V: Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        let Some(env) = self.env else {
+            return self
+                .base_or_err()
+                .deserialize_bytes(visitor)
+                .map_err(EnvError::from_base);
+        };
+        let (key, _) = self.require_leaf(env)?;
+        Err(EnvError(format!("{key}: byte arrays are not supported")))
+    }
+
+    fn deserialize_byte_buf<V: Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        self.deserialize_bytes(visitor)
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        let Some(env) = self.env else {
+            return self
+                .base_or_err()
+                .deserialize_option(visitor)
+                .map_err(EnvError::from_base);
+        };
+        if let EnvTree::Leaf { value, .. } = env
+            && (value.is_empty() || *value == "null")
         {
-            return replace_json_object(self, entry.value)
-                .map_err(|error| anyhow!("{}: {error}", entry.key));
+            return visitor.visit_none();
         }
-        bail!(
-            "{}: nested recorder.storage paths are not supported; set LIVE777__RECORDER__STORAGE to a JSON object",
-            entries[0].key
-        )
+        visitor.visit_some(self)
     }
-}
 
-macro_rules! impl_env_struct {
-    ($ty:ty { $($field:ident),+ $(,)? }) => {
-        impl EnvNode for $ty {
-            fn apply(&mut self, prefix: &str, entries: &[Entry<'_>]) -> Result<()> {
-                apply_struct(self, prefix, entries, |this, field, child_prefix, child_entries| {
-                    match field {
-                        $(stringify!($field) => this.$field.apply(child_prefix, child_entries),)+
-                        _ => bail_unknown_path(prefix, child_entries),
-                    }
+    fn deserialize_unit<V: Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        let Some(env) = self.env else {
+            return self
+                .base_or_err()
+                .deserialize_unit(visitor)
+                .map_err(EnvError::from_base);
+        };
+        Err(self.unknown_path_error(env))
+    }
+
+    fn deserialize_unit_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        self.deserialize_unit(visitor)
+    }
+
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        visitor.visit_newtype_struct(self)
+    }
+
+    fn deserialize_seq<V: Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        let Some(env) = self.env else {
+            return self
+                .base_or_err()
+                .deserialize_seq(visitor)
+                .map_err(EnvError::from_base);
+        };
+        match env {
+            EnvTree::Leaf { key, value } => {
+                let json =
+                    parse_json(value).map_err(|error| EnvError(format!("{key}: {error}")))?;
+                if !json.is_array() {
+                    return Err(EnvError(format!("{key}: expected a JSON array")));
+                }
+                json.deserialize_seq(visitor)
+                    .map_err(|error| EnvError::from_json(key, error))
+            }
+            EnvTree::Branch { children, .. } => {
+                let mut indexed = BTreeMap::new();
+                for (segment, child) in children {
+                    let child_key = child.first_key();
+                    let index = parse_array_index(segment)
+                        .map_err(|error| EnvError(format!("{child_key}: {error}")))?;
+                    indexed.insert(index, (child_key, child));
+                }
+                let items = finalize_contiguous(&self.path, indexed)
+                    .map_err(|error| EnvError(error.to_string()))?;
+                visitor.visit_seq(OverlaySeqAccess {
+                    items: items.into_iter().enumerate(),
+                    path: self.path,
                 })
             }
         }
-    };
-}
+    }
 
-impl_env_struct!(liveion::config::Http { listen, cors });
-impl_env_struct!(iceserver::IceServer {
-    urls,
-    username,
-    credential,
-});
-impl_env_struct!(liveion::config::Auth { secret, tokens });
-impl_env_struct!(liveion::config::Log { level });
-impl_env_struct!(api::strategy::Strategy {
-    cascade_push_close_sub,
-    auto_create_whip,
-    auto_create_whep,
-    override_publisher,
-    auto_delete_whip,
-    auto_delete_whep,
-});
-impl_env_struct!(liveion::config::Sdp {
-    video_codecs,
-    audio_codecs,
-});
-impl_env_struct!(liveion::config::WebRtc {
-    ice_addrs,
-    ice_lite,
-});
-#[cfg(feature = "net4mqtt")]
-impl_env_struct!(liveion::config::Net4mqtt { mqtt_url, alias });
-#[cfg(feature = "recorder")]
-impl_env_struct!(liveion::config::RecorderConfig {
-    auto_streams,
-    storage,
-    node_alias,
-    index_path,
-    max_recording_seconds,
-    upload,
-});
-#[cfg(feature = "recorder")]
-impl_env_struct!(liveion::config::UploadConfig {
-    enabled,
-    liveman_url,
-    liveman_token,
-    queue_path,
-    local_dir,
-    presign_ttl_seconds,
-    interval_ms,
-    concurrency,
-});
-#[cfg(feature = "rtsp")]
-impl_env_struct!(liveion::config::RtspConfig {
-    listen,
-    max_connections,
-    session_timeout,
-    realm,
-});
+    fn deserialize_tuple<V: Visitor<'de>>(
+        self,
+        _len: usize,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        self.deserialize_seq(visitor)
+    }
 
-impl EnvNode for liveion::config::HooksConfig {
-    fn apply(&mut self, prefix: &str, entries: &[Entry<'_>]) -> Result<()> {
-        apply_struct(
-            self,
-            prefix,
-            entries,
-            |this, field, child_prefix, child_entries| match field {
-                "on_stream_created" => this
-                    .hooks
-                    .on_stream_created
-                    .apply(child_prefix, child_entries),
-                "on_stream_deleted" => this
-                    .hooks
-                    .on_stream_deleted
-                    .apply(child_prefix, child_entries),
-                "on_publish_started" => this
-                    .hooks
-                    .on_publish_started
-                    .apply(child_prefix, child_entries),
-                "on_publish_stopped" => this
-                    .hooks
-                    .on_publish_stopped
-                    .apply(child_prefix, child_entries),
-                "on_source_changed" => this
-                    .hooks
-                    .on_source_changed
-                    .apply(child_prefix, child_entries),
-                "timeout_ms" => this.timeout_ms.apply(child_prefix, child_entries),
-                "on_error" => this.on_error.apply(child_prefix, child_entries),
-                _ => bail_unknown_path(child_prefix, child_entries),
-            },
-        )
+    fn deserialize_tuple_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _len: usize,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        self.deserialize_seq(visitor)
+    }
+
+    fn deserialize_map<V: Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        let Some(env) = self.env else {
+            return self
+                .base_or_err()
+                .deserialize_map(visitor)
+                .map_err(EnvError::from_base);
+        };
+        if matches!(env, EnvTree::Branch { .. })
+            && let Some(message) = whole_object_only_message(&self.path)
+        {
+            return Err(EnvError(format!("{}: {message}", env.first_key())));
+        }
+        match env {
+            EnvTree::Leaf { key, value } => {
+                let json =
+                    parse_json(value).map_err(|error| EnvError(format!("{key}: {error}")))?;
+                if !json.is_object() {
+                    return Err(EnvError(format!("{key}: expected a JSON object")));
+                }
+                json.deserialize_map(visitor)
+                    .map_err(|error| EnvError::from_json(key, error))
+            }
+            EnvTree::Branch { children, .. } => {
+                let base_map = self.base.and_then(Value::as_object);
+                if let Some(base_map) = base_map {
+                    for (field, child) in children {
+                        if !base_map.contains_key(*field) {
+                            let child_path = join_path(&self.path, field);
+                            return Err(path_error(child.first_key(), &child_path));
+                        }
+                    }
+                }
+                visitor
+                    .visit_map(OverlayMapAccess::new(base_map, children, self.path))
+                    .map_err(|error| {
+                        if error.0.starts_with(ENV_PREFIX) {
+                            error
+                        } else {
+                            let mut keys = Vec::new();
+                            env.leaf_keys(&mut keys);
+                            EnvError(format!("{}: {}", keys.join(", "), error.0))
+                        }
+                    })
+            }
+        }
+    }
+
+    fn deserialize_struct<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        let Some(env) = self.env else {
+            return self
+                .base_or_err()
+                .deserialize_struct(name, fields, visitor)
+                .map_err(EnvError::from_base);
+        };
+        if matches!(env, EnvTree::Branch { .. })
+            && let Some(message) = whole_object_only_message(&self.path)
+        {
+            return Err(EnvError(format!("{}: {message}", env.first_key())));
+        }
+        match env {
+            EnvTree::Leaf { key, value } => {
+                let json =
+                    parse_json(value).map_err(|error| EnvError(format!("{key}: {error}")))?;
+                if !json.is_object() {
+                    return Err(EnvError(format!("{key}: expected a JSON object")));
+                }
+                json.deserialize_struct(name, fields, visitor)
+                    .map_err(|error| EnvError::from_json(key, error))
+            }
+            EnvTree::Branch { children, .. } => {
+                for (field, child) in children {
+                    if !fields.contains(field) {
+                        let child_path = join_path(&self.path, field);
+                        return Err(path_error(child.first_key(), &child_path));
+                    }
+                }
+                let base_map = self.base.and_then(Value::as_object);
+                visitor.visit_map(OverlayMapAccess::new(base_map, children, self.path))
+            }
+        }
+    }
+
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        variants: &'static [&'static str],
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        let Some(env) = self.env else {
+            return self
+                .base_or_err()
+                .deserialize_enum(name, variants, visitor)
+                .map_err(EnvError::from_base);
+        };
+        let (key, raw) = self.require_leaf(env)?;
+        visitor
+            .visit_enum(raw.into_deserializer())
+            .map_err(|error: EnvError| error.with_key(key))
+    }
+
+    fn deserialize_identifier<V: Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        self.deserialize_str(visitor)
+    }
+
+    fn deserialize_ignored_any<V: Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        if let Some(env) = self.env {
+            return Err(self.unknown_path_error(env));
+        }
+        visitor.visit_unit()
     }
 }
 
-impl EnvNode for liveion::config::Config {
-    fn apply(&mut self, prefix: &str, entries: &[Entry<'_>]) -> Result<()> {
-        dispatch_struct_fields(
-            self,
-            prefix,
-            entries,
-            |this, field, child_prefix, child_entries| match field {
-                "http" => this.http.apply(child_prefix, child_entries),
-                "ice_servers" => this.ice_servers.apply(child_prefix, child_entries),
-                "auth" => this.auth.apply(child_prefix, child_entries),
-                "log" => this.log.apply(child_prefix, child_entries),
-                "strategy" => this.strategy.apply(child_prefix, child_entries),
-                "hooks" => this.hooks.apply(child_prefix, child_entries),
-                "sdp" => this.sdp.apply(child_prefix, child_entries),
-                "webrtc" => this.webrtc.apply(child_prefix, child_entries),
-                "stream" => this.stream.apply(child_prefix, child_entries),
-                #[cfg(feature = "usage")]
-                "usage" => apply_struct(
-                    &mut this.usage,
-                    child_prefix,
-                    child_entries,
-                    |usage, usage_field, usage_prefix, usage_entries| match usage_field {
-                        "database" => usage.database.apply(usage_prefix, usage_entries),
-                        "node_id" => usage.node_id.apply(usage_prefix, usage_entries),
-                        _ => bail_unknown_path(usage_prefix, usage_entries),
-                    },
-                ),
-                #[cfg(not(feature = "usage"))]
-                "usage" => bail!(
-                    "{}: config section \"usage\" requires the \"usage\" feature",
-                    child_entries[0].key
-                ),
-                #[cfg(feature = "net4mqtt")]
-                "net4mqtt" => this.net4mqtt.apply(child_prefix, child_entries),
-                #[cfg(not(feature = "net4mqtt"))]
-                "net4mqtt" => bail!(
-                    "{}: config section \"net4mqtt\" requires the \"net4mqtt\" feature",
-                    child_entries[0].key
-                ),
-                #[cfg(feature = "recorder")]
-                "recorder" => this.recorder.apply(child_prefix, child_entries),
-                #[cfg(not(feature = "recorder"))]
-                "recorder" => bail!(
-                    "{}: config section \"recorder\" requires the \"recorder\" feature",
-                    child_entries[0].key
-                ),
-                #[cfg(feature = "rtsp")]
-                "rtsp" => this.rtsp.apply(child_prefix, child_entries),
-                #[cfg(not(feature = "rtsp"))]
-                "rtsp" => bail!(
-                    "{}: config section \"rtsp\" requires the \"rtsp\" feature",
-                    child_entries[0].key
-                ),
-                _ => bail_unknown_path(child_prefix, child_entries),
-            },
-        )
+struct OverlaySeqAccess<'a> {
+    items: std::iter::Enumerate<std::vec::IntoIter<&'a EnvTree<'a>>>,
+    path: String,
+}
+
+impl<'de> SeqAccess<'de> for OverlaySeqAccess<'de> {
+    type Error = EnvError;
+
+    fn next_element_seed<T: de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: T,
+    ) -> std::result::Result<Option<T::Value>, Self::Error> {
+        let Some((index, env)) = self.items.next() else {
+            return Ok(None);
+        };
+        let child_path = format!("{}.{index}", self.path);
+        seed.deserialize(OverlayDeserializer {
+            base: None,
+            env: Some(env),
+            path: child_path,
+        })
+        .map(Some)
     }
 }
 
-fn apply_env_from<I>(
-    mut config: liveion::config::Config,
-    vars: I,
-) -> Result<liveion::config::Config>
+struct OverlayMapAccess<'a> {
+    base_map: Option<&'a serde_json::Map<String, Value>>,
+    base_iter: Option<serde_json::map::Iter<'a>>,
+    env_children: &'a BTreeMap<&'a str, EnvTree<'a>>,
+    env_iter: std::collections::btree_map::Iter<'a, &'a str, EnvTree<'a>>,
+    path: String,
+    pending_base: Option<&'a Value>,
+    pending_env: Option<(&'a str, &'a EnvTree<'a>)>,
+}
+
+impl<'a> OverlayMapAccess<'a> {
+    fn new(
+        base_map: Option<&'a serde_json::Map<String, Value>>,
+        env_children: &'a BTreeMap<&'a str, EnvTree<'a>>,
+        path: String,
+    ) -> Self {
+        Self {
+            base_map,
+            base_iter: base_map.map(|map| map.iter()),
+            env_children,
+            env_iter: env_children.iter(),
+            path,
+            pending_base: None,
+            pending_env: None,
+        }
+    }
+}
+
+impl<'de> MapAccess<'de> for OverlayMapAccess<'de> {
+    type Error = EnvError;
+
+    fn next_key_seed<K: de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> std::result::Result<Option<K::Value>, Self::Error> {
+        if let Some(base_iter) = &mut self.base_iter {
+            for (key, value) in base_iter.by_ref() {
+                if self.env_children.contains_key(key.as_str()) {
+                    continue;
+                }
+                self.pending_base = Some(value);
+                return seed.deserialize(key.as_str().into_deserializer()).map(Some);
+            }
+            self.base_iter = None;
+        }
+        if let Some((key, env)) = self.env_iter.next() {
+            self.pending_env = Some((*key, env));
+            return seed.deserialize((*key).into_deserializer()).map(Some);
+        }
+        Ok(None)
+    }
+
+    fn next_value_seed<V: de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        if let Some((key, env)) = self.pending_env.take() {
+            let base = self.base_map.and_then(|map| map.get(key));
+            return seed.deserialize(OverlayDeserializer {
+                base,
+                env: Some(env),
+                path: join_path(&self.path, key),
+            });
+        }
+        let base = self
+            .pending_base
+            .take()
+            .expect("next_value_seed called after next_key_seed");
+        seed.deserialize(OverlayDeserializer {
+            base: Some(base),
+            env: None,
+            path: self.path.to_string(),
+        })
+    }
+}
+
+fn apply_env_from<T, I>(config: T, vars: I) -> Result<T>
 where
+    T: Serialize + DeserializeOwned,
     I: IntoIterator<Item = (OsString, OsString)>,
 {
     let overrides = collect_overrides(vars)?;
@@ -413,21 +720,15 @@ where
         return Ok(config);
     }
 
-    let path_slices: Vec<Vec<&str>> = overrides
-        .iter()
-        .map(|item| item.path.iter().map(String::as_str).collect())
-        .collect();
-    let entries: Vec<Entry<'_>> = overrides
-        .iter()
-        .zip(&path_slices)
-        .map(|(item, path)| Entry {
-            key: item.key.as_str(),
-            path: path.as_slice(),
-            value: item.value.as_str(),
-        })
-        .collect();
-    config.apply("", &entries)?;
-    Ok(config)
+    let base = serde_json::to_value(&config)
+        .context("failed to serialize config before applying environment overrides")?;
+    let env_tree = build_env_tree(&overrides);
+    T::deserialize(OverlayDeserializer {
+        base: Some(&base),
+        env: Some(&env_tree),
+        path: String::new(),
+    })
+    .map_err(|error| anyhow!("{error}"))
 }
 
 fn collect_overrides<I>(vars: I) -> Result<Vec<Override>>
@@ -539,48 +840,11 @@ fn parse_int<T: FromStr>(raw: &str) -> Result<T> {
     raw.parse::<T>().map_err(|_| anyhow!("expected an integer"))
 }
 
-fn parse_socket_addr(raw: &str) -> Result<SocketAddr> {
-    raw.parse::<SocketAddr>()
-        .map_err(|error| anyhow!("invalid socket address: {error}"))
-}
-
-fn parse_on_error(raw: &str) -> Result<liveion::config::OnError> {
-    match raw {
-        "stop" => Ok(liveion::config::OnError::Stop),
-        "continue" => Ok(liveion::config::OnError::Continue),
-        _ => bail!("expected stop or continue"),
-    }
-}
-
-fn replace_json_array<T: DeserializeOwned>(target: &mut T, raw: &str) -> Result<()> {
-    let value = parse_json(raw)?;
-    if !value.is_array() {
-        bail!("expected a JSON array");
-    }
-    *target = deserialize_value(value)?;
-    Ok(())
-}
-
-fn replace_json_object<T: DeserializeOwned>(target: &mut T, raw: &str) -> Result<()> {
-    let value = parse_json(raw)?;
-    if !value.is_object() {
-        bail!("expected a JSON object");
-    }
-    *target = deserialize_value(value)?;
-    Ok(())
-}
-
 fn parse_json(raw: &str) -> Result<Value> {
     serde_json::from_str(raw).map_err(|error| anyhow!("invalid JSON: {error}"))
 }
 
-fn deserialize_value<T: DeserializeOwned>(value: Value) -> Result<T> {
-    serde_json::from_value(value)
-        .map_err(|error| anyhow!("invalid value: {}", sanitize_deser_error(&error)))
-}
-
-fn sanitize_deser_error(error: &serde_json::Error) -> String {
-    let message = error.to_string();
+fn sanitize_error_message(message: &str) -> String {
     for prefix in ["invalid type: ", "invalid value: ", "unknown variant "] {
         if let Some(rest) = message.strip_prefix(prefix) {
             let sanitized_prefix = prefix.trim_end();
@@ -590,7 +854,7 @@ fn sanitize_deser_error(error: &serde_json::Error) -> String {
             };
         }
     }
-    message
+    message.to_string()
 }
 
 #[cfg(test)]
@@ -776,6 +1040,12 @@ on_demand = false
         assert_eq!(cfg.hooks.hooks.on_source_changed, ["/src.sh"]);
         assert_eq!(cfg.hooks.timeout_ms, 3000);
         assert_eq!(cfg.hooks.on_error, liveion::config::OnError::Continue);
+
+        let error = apply(base_config(), &[("LIVE777__HOOKS__UNKNOWN", "1")])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("LIVE777__HOOKS__UNKNOWN"), "{error}");
+        assert!(error.contains("unknown config path"), "{error}");
     }
 
     #[test]

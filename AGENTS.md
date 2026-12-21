@@ -207,8 +207,8 @@ Important config sections: `http`, `stream`, `webrtc`, `ice_servers`, `auth`,
 `recorder.storage`, `strategy`, `net4mqtt`.
 
 The `live777` binary applies `LIVE777__` environment overrides after TOML and
-before validation (`src/config.rs`), dispatching against an explicit typed
-schema rather than inspecting serialized runtime JSON values. Double underscores
+before validation (`src/config.rs`) via a generic type-directed
+`serde::Deserializer` overlay — no manual per-field schema list is needed. Double underscores
 separate nested fields; strings (including optional strings) stay strings and
 optional strings clear on `""` or `null`, booleans are `true`/`false`, numeric
 fields require strict integers, and arrays/objects use JSON and replace the
