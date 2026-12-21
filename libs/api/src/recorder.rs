@@ -166,11 +166,31 @@ pub struct PullSegmentsResponse {
     pub last_ts: Option<i64>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Request body to start recording a stream (Live777 node)
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StartRecordRequest {
     /// Optional base directory for storing recordings, e.g. "web-0/2025/05/05"
     pub base_dir: Option<String>,
+    /// Record the audio track. Enabled by default.
+    #[serde(default = "default_true")]
+    pub audio: bool,
+    /// Record the video track. Enabled by default.
+    #[serde(default = "default_true")]
+    pub video: bool,
+}
+
+impl Default for StartRecordRequest {
+    fn default() -> Self {
+        Self {
+            base_dir: None,
+            audio: true,
+            video: true,
+        }
+    }
 }
 
 /// Response body after starting recording
@@ -183,4 +203,22 @@ pub struct StartRecordResponse {
     pub record_dir: String,
     /// Absolute path (within storage) to the MPD manifest for this session
     pub mpd_path: String,
+    /// Whether this session records audio.
+    #[serde(default)]
+    pub audio: bool,
+    /// Whether this session records video.
+    #[serde(default)]
+    pub video: bool,
+}
+
+/// Response body for querying recording status of a stream
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordStatusResponse {
+    pub recording: bool,
+    /// Whether the active recording session records audio.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<bool>,
+    /// Whether the active recording session records video.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<bool>,
 }

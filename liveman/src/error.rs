@@ -5,8 +5,10 @@ use http::StatusCode;
 pub enum AppError {
     NoAvailableNode,
     RequestProxyError,
+    BadRequest(String),
     ResourceNotFound,
     ResourceAlreadyExists,
+    UpstreamError(StatusCode, String),
     InternalServerError(anyhow::Error),
 }
 
@@ -19,6 +21,7 @@ impl IntoResponse for AppError {
             AppError::RequestProxyError => {
                 (StatusCode::BAD_REQUEST, "request error".to_string()).into_response()
             }
+            AppError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
             AppError::NoAvailableNode => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "no available node".to_string(),
@@ -30,6 +33,7 @@ impl IntoResponse for AppError {
             AppError::ResourceAlreadyExists => {
                 (StatusCode::CONFLICT, "resource already exists".to_string()).into_response()
             }
+            AppError::UpstreamError(status, body) => (status, body).into_response(),
         }
     }
 }

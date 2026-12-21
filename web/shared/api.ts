@@ -105,6 +105,24 @@ const recordUrl = (streamId: string) => `/api/record/${encodeURIComponent(stream
 
 export interface StartRecordingOptions {
     base_dir?: string | null;
+    audio?: boolean;
+    video?: boolean;
+}
+
+export interface StartRecordingResponse {
+    id?: string;
+    started?: boolean;
+    record_id?: string;
+    record_dir?: string;
+    mpd_path: string;
+    audio?: boolean;
+    video?: boolean;
+}
+
+export interface RecordingStatusResponse {
+    recording: boolean;
+    audio?: boolean;
+    video?: boolean;
 }
 
 export function startRecording(streamId: string, options: StartRecordingOptions = {}) {
@@ -112,14 +130,11 @@ export function startRecording(streamId: string, options: StartRecordingOptions 
         ...options,
     };
 
-    return w
-        .url(recordUrl(streamId))
-        .post(payload)
-        .json<{ id: string; record_id: string; record_dir: string; mpd_path: string }>();
+    return w.url(recordUrl(streamId)).post(payload).json<StartRecordingResponse>();
 }
 
 export async function getRecordingStatus(streamId: string): Promise<boolean> {
-    const { recording } = await w.url(recordUrl(streamId)).get().json<{ recording: boolean }>();
+    const { recording } = await w.url(recordUrl(streamId)).get().json<RecordingStatusResponse>();
     return recording;
 }
 

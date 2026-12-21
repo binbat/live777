@@ -430,11 +430,15 @@ Response: [200]
 
 ```json
 {
-  "base_dir": "optional/path/prefix"
+  "base_dir": "optional/path/prefix",
+  "audio": true,
+  "video": true
 }
 ```
 
 - `base_dir`（可选）：覆盖默认的目录前缀。如果不设置，录制会使用 `/:streamId/:record_id/`（10 位 Unix 时间戳）作为目录；当单次录制时长达到 `max_recording_seconds` 时，系统会自动以新的时间戳目录继续录制。
+- `audio`（可选，默认 `true`）：是否录制音轨。
+- `video`（可选，默认 `true`）：是否录制视频轨。`audio` 和 `video` 至少启用一项。
 
 响应: [200]
 
@@ -443,13 +447,16 @@ Response: [200]
   "id": "camera01",
   "record_id": "1718200000",
   "record_dir": "camera01/1718200000",
-  "mpd_path": "camera01/1718200000/manifest.mpd"
+  "mpd_path": "camera01/1718200000/manifest.mpd",
+  "audio": true,
+  "video": true
 }
 ```
 
 当输出路径末尾不是 10 位 Unix 时间戳（例如自定义 `base_dir` 未包含该段）时，`record_id` 回退为录制启动时间戳（秒），不会为空。
 
-- [400] 流的视频编码不受 Recorder 支持（支持的视频编码：H264/H265/VP9/AV1）——请求会快速失败，而不是录出无视频的会话。
+- [400] `audio` 和 `video` 均未启用、在 `video: true` 时流的视频编码不受 Recorder 支持（支持的视频编码：H264/H265/VP9/AV1）、在 `audio: true` 时流的音频编码不受支持（支持的音频编码：Opus），或流不包含所请求的轨道。
+- [409] 流已在录制中且 `audio`/`video` 选择与当前录制不一致。
 
 ### 录制状态
 
@@ -458,8 +465,10 @@ Response: [200]
 响应: [200]
 
 ```json
-{ "recording": true }
+{ "recording": true, "audio": true, "video": true }
 ```
+
+当 `recording` 为 `false` 时，省略 `audio` 和 `video` 字段。
 
 ### 停止录制
 

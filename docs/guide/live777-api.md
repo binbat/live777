@@ -450,10 +450,16 @@ Starts recording the specified stream. The stream must be active (have a publish
 Request Body (optional): the body may be omitted entirely — a plain `POST` with no `Content-Type` records with defaults. When a `Content-Type: application/json` header is sent, the body must be valid JSON.
 
 ```json
-{ "base_dir": "optional/path/prefix" }
+{
+  "base_dir": "optional/path/prefix",
+  "audio": true,
+  "video": true
+}
 ```
 
 - `base_dir` (optional): override the storage path prefix. If omitted, Live777 uses `/:streamId/:record_id/` where `record_id` is the current Unix timestamp. Once a session reaches `max_recording_seconds`, a new timestamp directory is created automatically.
+- `audio` (optional, default `true`): record the audio track.
+- `video` (optional, default `true`): record the video track. At least one of `audio` or `video` must be `true`.
 
 Response: [200]
 
@@ -462,13 +468,16 @@ Response: [200]
   "id": "camera01",
   "record_id": "1718200000",
   "record_dir": "camera01/1718200000",
-  "mpd_path": "camera01/1718200000/manifest.mpd"
+  "mpd_path": "camera01/1718200000/manifest.mpd",
+  "audio": true,
+  "video": true
 }
 ```
 
 When the output path does not end in a 10-digit Unix timestamp (for example, a custom `base_dir` without that suffix), `record_id` falls back to the recording start timestamp in seconds, so it is never empty.
 
-- [400] the stream's video codec is not supported by the recorder (supported video: H264/H265/VP9/AV1) — the request fails fast instead of recording without video.
+- [400] neither `audio` nor `video` is enabled, the stream's video codec is not supported by the recorder when `video: true` (supported video: H264/H265/VP9/AV1), the stream's audio codec is not supported when `audio: true` (supported audio: Opus), or the stream does not have any requested track.
+- [409] the stream is already recording with a different `audio`/`video` selection.
 
 ### Recording Status (by id)
 
@@ -477,8 +486,10 @@ When the output path does not end in a 10-digit Unix timestamp (for example, a c
 Response: [200]
 
 ```json
-{ "recording": true }
+{ "recording": true, "audio": true, "video": true }
 ```
+
+When `recording` is `false`, `audio` and `video` are omitted.
 
 ### Stop Recording
 

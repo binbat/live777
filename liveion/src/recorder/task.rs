@@ -18,10 +18,12 @@ use bytes::Bytes;
 use chrono::Utc;
 use opendal::Operator;
 use rtc::peer_connection::configuration::media_engine::{
-    MIME_TYPE_AV1, MIME_TYPE_H264, MIME_TYPE_HEVC, MIME_TYPE_VP9,
+    MIME_TYPE_AV1, MIME_TYPE_H264, MIME_TYPE_HEVC, MIME_TYPE_OPUS, MIME_TYPE_VP9,
 };
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
+
+const TRACK_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct RecordingTask {
     pub stream: String,
@@ -44,6 +46,8 @@ impl RecordingTask {
         manager: Arc<Manager>,
         stream: &str,
         path_prefix_override: Option<String>,
+        record_audio: bool,
+        record_video: bool,
         uploader: Option<Arc<crate::recorder::uploader::UploadManager>>,
         local_dir: Option<String>,
     ) -> Result<Self> {
@@ -138,39 +142,69 @@ impl RecordingTask {
 
         // Wait for at least one media track (video preferred, audio fallback)
         let mut video_track_info_opt = None;
+        let mut audio_track_info_opt = None;
         let mut codec_mime_opt: Option<String> = None;
         let mut video_receiver_opt = None;
         let mut audio_receiver_opt = None;
 
+        let deadline = tokio::time::Instant::now() + TRACK_WAIT_TIMEOUT;
+
         loop {
-            if video_track_info_opt.is_none() {
+            if record_video && video_track_info_opt.is_none() {
                 video_track_info_opt = forward.first_video_track_info().await;
                 if let Some(info) = video_track_info_opt.as_ref() {
                     codec_mime_opt = Some(info.codec_mime.clone());
                 }
             }
 
-            if video_track_info_opt.is_some() && video_receiver_opt.is_none() {
+            if record_video && video_track_info_opt.is_some() && video_receiver_opt.is_none() {
                 video_receiver_opt = forward.subscribe_video_rtp().await;
             }
 
-            if audio_receiver_opt.is_none() {
+            if record_audio && audio_track_info_opt.is_none() {
+                audio_track_info_opt = forward.first_audio_track_info().await;
+            }
+
+            if record_audio && audio_receiver_opt.is_none() {
                 audio_receiver_opt = forward.subscribe_audio_rtp().await;
             }
 
-            let have_video = codec_mime_opt.is_some() && video_receiver_opt.is_some();
-            let have_audio = audio_receiver_opt.is_some();
+            let have_video =
+                record_video && codec_mime_opt.is_some() && video_receiver_opt.is_some();
+            let have_audio = record_audio && audio_receiver_opt.is_some();
 
             if have_video || have_audio {
                 break;
+            }
+
+            if let Some((expected_video, expected_audio)) =
+                forward.negotiated_publish_track_counts().await
+                && !(record_video && expected_video > 0)
+                && !(record_audio && expected_audio > 0)
+            {
+                return Err(crate::recorder::MissingRequestedTrack {
+                    audio: record_audio,
+                    video: record_video,
+                }
+                .into());
             }
 
             tracing::debug!(
                 "[recorder] waiting for media tracks of stream {}",
                 stream_name
             );
-            if track_change_rx.recv().await.is_err() {
-                return Err(anyhow!("forward closed while waiting for media tracks"));
+            match tokio::time::timeout_at(deadline, track_change_rx.recv()).await {
+                Ok(Ok(_)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                    return Err(anyhow!("forward closed while waiting for media tracks"));
+                }
+                Err(_) => {
+                    return Err(crate::recorder::MissingRequestedTrack {
+                        audio: record_audio,
+                        video: record_video,
+                    }
+                    .into());
+                }
             }
         }
 
@@ -183,8 +217,26 @@ impl RecordingTask {
             if !is_supported_video_codec(codec) {
                 return Err(crate::recorder::UnsupportedVideoCodec(codec.clone()).into());
             }
+        } else if record_video {
+            tracing::info!(
+                "[recorder] stream {} has no video track yet; starting with audio (Opus)",
+                stream_name
+            );
         } else {
-            tracing::info!("[recorder] stream {} is audio-only (Opus)", stream_name);
+            tracing::info!(
+                "[recorder] stream {} recording audio-only (Opus)",
+                stream_name
+            );
+        }
+
+        if audio_receiver_opt.is_some() && audio_track_info_opt.is_none() {
+            audio_track_info_opt = forward.first_audio_track_info().await;
+        }
+        if let Some(info) = audio_track_info_opt.as_ref()
+            && !info.codec_mime.is_empty()
+            && !is_supported_audio_codec(&info.codec_mime)
+        {
+            return Err(crate::recorder::UnsupportedAudioCodec(info.codec_mime.clone()).into());
         }
 
         if video_receiver_opt.is_some() {
@@ -216,24 +268,28 @@ impl RecordingTask {
         }
 
         let mut audio_clock_rate = 48_000;
-        if audio_receiver_opt.is_some()
-            && let Some(info) = forward.first_audio_track_info().await
-        {
-            let crate::forward::AudioTrackInfo {
-                clock_rate,
-                channels,
-                codec_mime,
-                fmtp,
-            } = info;
-            if clock_rate > 0 {
-                audio_clock_rate = clock_rate;
-            }
-            let fmtp_opt = if fmtp.trim().is_empty() {
-                None
-            } else {
-                Some(fmtp.as_str())
+        if audio_receiver_opt.is_some() {
+            let info = match audio_track_info_opt.take() {
+                Some(info) => Some(info),
+                None => forward.first_audio_track_info().await,
             };
-            segmenter.configure_audio_track(clock_rate, channels, codec_mime, fmtp_opt);
+            if let Some(info) = info {
+                let crate::forward::AudioTrackInfo {
+                    clock_rate,
+                    channels,
+                    codec_mime,
+                    fmtp,
+                } = info;
+                if clock_rate > 0 {
+                    audio_clock_rate = clock_rate;
+                }
+                let fmtp_opt = if fmtp.trim().is_empty() {
+                    None
+                } else {
+                    Some(fmtp.as_str())
+                };
+                segmenter.configure_audio_track(clock_rate, channels, codec_mime, fmtp_opt);
+            }
         }
 
         tracing::info!(
@@ -252,11 +308,12 @@ impl RecordingTask {
 
         let handle = tokio::spawn(async move {
             let mut segmenter = segmenter;
-            let had_audio = audio_receiver_opt.is_some();
+            let mut audio_clock_rate = audio_clock_rate;
             let mut video_rx_opt = video_receiver_opt;
             let mut audio_rx_opt = audio_receiver_opt;
             let mut codec_mime_opt = codec_mime_opt;
             let mut missing_video_codec_logged = false;
+            let mut unsupported_audio_codec_logged = false;
             let mut track_change_closed = false;
             let mut processor =
                 MediaPacketProcessor::new(stream_name_cloned.clone(), audio_clock_rate);
@@ -267,7 +324,6 @@ impl RecordingTask {
 
             // Timer for checking keyframe request (video only)
             let mut keyframe_check_interval = tokio::time::interval(Duration::from_secs(1));
-            let mut track_change_rx = forward_clone.subscribe_tracks_change();
 
             // Track PLI request success for logging
             let mut last_pli_log = Instant::now();
@@ -366,7 +422,7 @@ impl RecordingTask {
                         }
                     },
 
-                    change = track_change_rx.recv(), if (video_rx_opt.is_none() || (had_audio && audio_rx_opt.is_none())) && !track_change_closed => {
+                    change = track_change_rx.recv(), if ((record_video && video_rx_opt.is_none()) || (record_audio && audio_rx_opt.is_none() && !unsupported_audio_codec_logged)) && !track_change_closed => {
                         if matches!(change, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
                             track_change_closed = true;
                             if video_rx_opt.is_none() && audio_rx_opt.is_none() {
@@ -375,7 +431,7 @@ impl RecordingTask {
                             continue;
                         }
 
-                        if codec_mime_opt.is_none() {
+                        if record_video && codec_mime_opt.is_none() {
                             if let Some(info) = forward_clone.first_video_track_info().await {
                                 codec_mime_opt = Some(info.codec_mime);
                             }
@@ -395,7 +451,8 @@ impl RecordingTask {
                             }
                         }
 
-                        if codec_mime_opt.is_some()
+                        if record_video
+                            && codec_mime_opt.is_some()
                             && video_rx_opt.is_none()
                             && let Some(rx) = forward_clone.subscribe_video_rtp().await
                         {
@@ -417,15 +474,48 @@ impl RecordingTask {
                             request_keyframe(&forward_clone, &stream_name_cloned, &mut segmenter).await;
                         }
 
-                        if had_audio
+                        if record_audio
+                            && !unsupported_audio_codec_logged
                             && audio_rx_opt.is_none()
-                            && let Some(rx) = forward_clone.subscribe_audio_rtp().await
                         {
-                            tracing::info!(
-                                "[recorder] stream {} audio track became available",
-                                stream_name_cloned
-                            );
-                            audio_rx_opt = Some(rx);
+                            let audio_info = forward_clone.first_audio_track_info().await;
+                            if let Some(info) = audio_info.as_ref()
+                                && !info.codec_mime.is_empty()
+                                && !is_supported_audio_codec(&info.codec_mime)
+                            {
+                                tracing::warn!(
+                                    "[recorder] stream {} audio codec {} is not supported by recorder; skipping audio track",
+                                    stream_name_cloned,
+                                    info.codec_mime
+                                );
+                                unsupported_audio_codec_logged = true;
+                            } else if let Some(rx) = forward_clone.subscribe_audio_rtp().await {
+                                if let Some(info) = audio_info {
+                                    let crate::forward::AudioTrackInfo {
+                                        clock_rate,
+                                        channels,
+                                        codec_mime,
+                                        fmtp,
+                                    } = info;
+                                    if clock_rate > 0 && clock_rate != audio_clock_rate {
+                                        audio_clock_rate = clock_rate;
+                                        processor.configure_audio_clock_rate(audio_clock_rate);
+                                    }
+                                    let fmtp_opt = if fmtp.trim().is_empty() {
+                                        None
+                                    } else {
+                                        Some(fmtp.as_str())
+                                    };
+                                    segmenter.configure_audio_track(
+                                        clock_rate, channels, codec_mime, fmtp_opt,
+                                    );
+                                }
+                                tracing::info!(
+                                    "[recorder] stream {} audio track became available",
+                                    stream_name_cloned
+                                );
+                                audio_rx_opt = Some(rx);
+                            }
                         }
                     }
                 }
@@ -500,6 +590,8 @@ impl RecordingTask {
             record_dir: path_prefix,
             record_id,
             start_ts_micros: Utc::now().timestamp_micros(),
+            audio: record_audio,
+            video: record_video,
         };
 
         Ok(Self {
@@ -694,6 +786,16 @@ impl MediaPacketProcessor {
             parser_pending_cnt_video: 0,
             parser_error_cnt_video: 0,
         }
+    }
+
+    pub(super) fn configure_audio_clock_rate(&mut self, audio_clock_rate: u32) {
+        let audio_clock_rate = if audio_clock_rate > 0 {
+            audio_clock_rate
+        } else {
+            48_000
+        };
+        let audio_fallback_ticks = (audio_clock_rate / 50).max(1);
+        self.audio_timestamps = RtpSampleTracker::new(audio_clock_rate, audio_fallback_ticks);
     }
 
     fn reset_video_parsers(&mut self) {
@@ -1121,6 +1223,10 @@ fn is_supported_video_codec(codec_mime: &str) -> bool {
         || codec_mime.eq_ignore_ascii_case(MIME_TYPE_HEVC)
         || codec_mime.eq_ignore_ascii_case(MIME_TYPE_AV1)
         || codec_mime.eq_ignore_ascii_case(MIME_TYPE_VP9)
+}
+
+fn is_supported_audio_codec(codec_mime: &str) -> bool {
+    codec_mime.eq_ignore_ascii_case(MIME_TYPE_OPUS)
 }
 
 impl RecordingTask {

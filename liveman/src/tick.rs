@@ -503,11 +503,8 @@ async fn do_auto_record_check(mut state: AppState) -> Result<()> {
                             );
                             false
                         } else {
-                            match resp.json::<serde_json::Value>().await {
-                                Ok(v) => v
-                                    .get("recording")
-                                    .and_then(|b| b.as_bool())
-                                    .unwrap_or(false),
+                            match resp.json::<api::recorder::RecordStatusResponse>().await {
+                                Ok(v) => v.recording,
                                 Err(e) => {
                                     error!(stream = %stream_id, error = ?e, "parse record status failed");
                                     false
@@ -525,7 +522,10 @@ async fn do_auto_record_check(mut state: AppState) -> Result<()> {
                     } else {
                         Some(format!("{base_prefix}/{requested_ts}"))
                     };
-                    let body = api::recorder::StartRecordRequest { base_dir };
+                    let body = api::recorder::StartRecordRequest {
+                        base_dir,
+                        ..Default::default()
+                    };
                     let start_url = format!("{}{}", server.url, api::path::record(&stream_id));
                     let resp = state
                         .client
@@ -821,28 +821,36 @@ async fn do_auto_record_rotate(mut state: AppState) -> Result<()> {
             continue;
         }
 
-        // Stop recording on all nodes where it's active
+        // Stop recording on all nodes where it's active, remembering its track selection
+        let mut active_tracks: Option<(bool, bool)> = None;
         for alias in aliases {
             if let Some(server) = map_server.get(alias) {
                 let record_url = format!("{}{}", server.url, api::path::record(stream_id));
-                let is_recording = match state
+                let status = match state
                     .client
                     .get(record_url.as_str())
                     .header(header::AUTHORIZATION, format!("Bearer {}", server.token))
                     .send()
                     .await
                 {
-                    Ok(resp) => match resp.json::<serde_json::Value>().await {
-                        Ok(v) => v
-                            .get("recording")
-                            .and_then(|b| b.as_bool())
-                            .unwrap_or(false),
-                        Err(_) => false,
-                    },
-                    Err(_) => false,
+                    Ok(resp) => resp
+                        .json::<api::recorder::RecordStatusResponse>()
+                        .await
+                        .ok(),
+                    Err(_) => None,
                 };
 
-                if is_recording {
+                if let Some(status) = status
+                    && status.recording
+                {
+                    if active_tracks.is_none() && (status.audio.is_some() || status.video.is_some())
+                    {
+                        let audio = status.audio.unwrap_or(true);
+                        let video = status.video.unwrap_or(true);
+                        if audio || video {
+                            active_tracks = Some((audio, video));
+                        }
+                    }
                     let _ = state
                         .client
                         .delete(record_url)
@@ -862,8 +870,11 @@ async fn do_auto_record_rotate(mut state: AppState) -> Result<()> {
 
         if let Some(server) = target_server {
             let url = format!("{}{}", server.url, api::path::record(stream_id));
+            let (audio, video) = active_tracks.unwrap_or((true, true));
             let body = api::recorder::StartRecordRequest {
                 base_dir: base_dir.clone(),
+                audio,
+                video,
             };
             let resp = state
                 .client

@@ -34,15 +34,33 @@ async fn record_stream(
     Path(stream): Path<String>,
     body: Option<Json<api::recorder::StartRecordRequest>>,
 ) -> crate::result::Result<Response<String>> {
-    let base_dir = body.and_then(|Json(req)| req.base_dir);
-    let recording = crate::recorder::start(state.stream_manager.clone(), stream.clone(), base_dir)
-        .await
-        .map_err(
-            |e| match e.downcast_ref::<crate::recorder::UnsupportedVideoCodec>() {
-                Some(codec_err) => AppError::BadRequest(codec_err.to_string()),
-                None => AppError::InternalServerError(e),
-            },
-        )?;
+    let request = body.map(|Json(request)| request).unwrap_or_default();
+    if !request.audio && !request.video {
+        return Err(AppError::BadRequest(
+            "at least one of audio or video must be enabled".to_owned(),
+        ));
+    }
+    let recording = crate::recorder::start(
+        state.stream_manager.clone(),
+        stream.clone(),
+        request.base_dir,
+        request.audio,
+        request.video,
+    )
+    .await
+    .map_err(|e| {
+        if let Some(codec_err) = e.downcast_ref::<crate::recorder::UnsupportedVideoCodec>() {
+            AppError::BadRequest(codec_err.to_string())
+        } else if let Some(codec_err) = e.downcast_ref::<crate::recorder::UnsupportedAudioCodec>() {
+            AppError::BadRequest(codec_err.to_string())
+        } else if let Some(track_err) = e.downcast_ref::<crate::recorder::MissingRequestedTrack>() {
+            AppError::BadRequest(track_err.to_string())
+        } else if let Some(conflict_err) = e.downcast_ref::<crate::recorder::RecordingConflict>() {
+            AppError::Conflict(conflict_err.to_string())
+        } else {
+            AppError::InternalServerError(e)
+        }
+    })?;
 
     let mpd_path = format!("{}/manifest.mpd", recording.record_dir);
     let record_id_str = if recording.record_id > 0 {
@@ -56,6 +74,8 @@ async fn record_stream(
         record_id: record_id_str,
         record_dir: recording.record_dir,
         mpd_path,
+        audio: recording.audio,
+        video: recording.video,
     };
     match serde_json::to_string(&resp) {
         Ok(json_body) => Ok(Response::builder().status(StatusCode::OK).body(json_body)?),
@@ -78,9 +98,13 @@ async fn record_stream(
 async fn record_status(
     State(_state): State<AppState>,
     Path(stream): Path<String>,
-) -> crate::result::Result<Json<serde_json::Value>> {
-    let recording = crate::recorder::is_recording(&stream).await;
-    Ok(Json(serde_json::json!({ "recording": recording })))
+) -> crate::result::Result<Json<api::recorder::RecordStatusResponse>> {
+    let info = crate::recorder::recording_info(&stream).await;
+    Ok(Json(api::recorder::RecordStatusResponse {
+        recording: info.is_some(),
+        audio: info.as_ref().map(|i| i.audio),
+        video: info.as_ref().map(|i| i.video),
+    }))
 }
 
 #[cfg(not(feature = "recorder"))]
@@ -286,7 +310,11 @@ fn record_object_content_type(path: &str) -> &'static str {
     if path.ends_with(".mpd") {
         "application/dash+xml"
     } else if path.ends_with(".m4s") || path.ends_with(".mp4") {
-        if path.contains("audio_") {
+        let filename = path.rsplit('/').next().unwrap_or(path);
+        if filename.starts_with("a_init")
+            || filename.starts_with("a_seg_")
+            || filename.contains("audio_")
+        {
             "audio/mp4"
         } else {
             "video/mp4"
@@ -298,7 +326,7 @@ fn record_object_content_type(path: &str) -> &'static str {
 
 #[cfg(all(test, feature = "recorder"))]
 mod tests {
-    use super::{BytesRange, parse_bytes_range};
+    use super::{BytesRange, parse_bytes_range, record_object_content_type};
 
     fn satisfiable(value: &str, size: u64) -> std::ops::Range<u64> {
         match parse_bytes_range(value, size) {
@@ -338,5 +366,35 @@ mod tests {
         assert!(parse_bytes_range("bytes=0-1,3-4", 24).is_none());
         assert!(parse_bytes_range("bytes=5", 24).is_none());
         assert!(parse_bytes_range("bytes=0-", 0).is_none());
+    }
+
+    #[test]
+    fn record_object_content_type_matches_segment_names() {
+        assert_eq!(
+            record_object_content_type("s1/1/manifest.mpd"),
+            "application/dash+xml"
+        );
+        assert_eq!(record_object_content_type("s1/1/a_init.m4s"), "audio/mp4");
+        assert_eq!(
+            record_object_content_type("s1/1/a_seg_0001.m4s"),
+            "audio/mp4"
+        );
+        assert_eq!(
+            record_object_content_type("s1/1/audio_seg_0001.m4s"),
+            "audio/mp4"
+        );
+        assert_eq!(record_object_content_type("s1/1/v_init.m4s"), "video/mp4");
+        assert_eq!(
+            record_object_content_type("s1/1/v_seg_0001.m4s"),
+            "video/mp4"
+        );
+        assert_eq!(
+            record_object_content_type("audio_stream/1/v_seg_0001.m4s"),
+            "video/mp4"
+        );
+        assert_eq!(
+            record_object_content_type("s1/1/notes.txt"),
+            "application/octet-stream"
+        );
     }
 }
