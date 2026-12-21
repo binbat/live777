@@ -120,8 +120,11 @@ export LIVE777__WEBRTC__ICE_LITE=false
 live777 --config live777.toml
 ```
 
-字符串按原值使用，包括数字形态的凭据。布尔值使用 `true` 或 `false`，
-数字使用 JSON 数字语法。数组和对象使用 JSON，并整体替换对应配置值：
+字符串按原值使用，包括数字形态的凭据。可选字符串字段（`usage.database`、
+`recorder.node_alias`、`recorder.index_path`）同样会原样保留非空值（即使以
+`[` 或 `{` 开头），并且在设为 `""` 或 `null` 时统一清空，不受 TOML 是否已配置
+的影响。布尔值使用 `true` 或 `false`，数字字段使用严格整数语法。数组和对象
+使用 JSON，并整体替换对应配置值：
 
 ```bash
 export LIVE777__AUTH__TOKENS='["token-a","token-b"]'
@@ -129,17 +132,22 @@ export LIVE777__WEBRTC__ICE_ADDRS='["udp://0.0.0.0:8189","tcp://0.0.0.0:8189"]'
 export LIVE777__ICE_SERVERS='[{"urls":["stun:stun.example.com:3478"]}]'
 ```
 
-使用 `[]` 清空数组。`net4mqtt` 等可选配置段应使用完整 JSON 对象设置。
-`LIVE777__STREAM` 会替换整组静态 stream 配置；stream 名作为 JSON 键，
-大小写保持不变：
+使用 `[]` 清空数组。可选配置段 `net4mqtt` 既支持嵌套字段覆盖
+（`LIVE777__NET4MQTT__ALIAS`、`LIVE777__NET4MQTT__MQTT_URL`，即使 TOML 中
+未写 `[net4mqtt]`），也支持通过 `LIVE777__NET4MQTT` 传入完整 JSON 对象（或
+`null`/`""` 禁用）。带标签的 `recorder.storage` 必须通过
+`LIVE777__RECORDER__STORAGE` 整体替换为完整 JSON 对象，不支持
+`LIVE777__RECORDER__STORAGE__*` 子路径。`LIVE777__STREAM` 会替换整组静态
+stream 配置；stream 名作为 JSON 键，大小写保持不变：
 
 ```bash
 export LIVE777__STREAM='{"CameraA":{"on_demand":true}}'
 ```
 
-不支持 `LIVE777__STREAM__CAMERAA__ON_DEMAND` 这类单 stream 变量路径。
-未知路径、父子变量冲突、JSON 格式错误和类型错误都会导致启动失败，
-错误信息会指出相关变量名。
+不支持 `LIVE777__STREAM__CAMERAA__ON_DEMAND` 这类单 stream 变量路径。未编译
+对应 feature 时，访问 `usage`/`net4mqtt`/`recorder`/`rtsp` 段会直接提示缺失的
+feature。未知路径、父子变量冲突、JSON 格式错误和类型错误都会导致启动失败，
+错误信息只指出出错的变量名，不回显原始敏感值。
 
 新环境变量的优先级高于 TOML。现有 `PORT` 和 `LOG_LEVEL` 仍只提供默认值：
 TOML 显式配置优先于它们。`-v/-vv/-vvv` 继续覆盖 `log.level`，`RUST_LOG`

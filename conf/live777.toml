@@ -6,7 +6,8 @@
 #   LIVE777__AUTH__TOKENS='["token-a","token-b"]'
 #   LIVE777__ICE_SERVERS='[{"urls":["stun:stun.example.com:3478"]}]'
 # LIVE777__STREAM replaces the entire stream map with a JSON object and
-# preserves stream-name case. PORT and LOG_LEVEL remain default-only.
+# preserves stream-name case. LIVE777__RECORDER__STORAGE also takes a whole
+# JSON object. PORT and LOG_LEVEL remain default-only.
 
 [http]
 # Http Server Listen Address

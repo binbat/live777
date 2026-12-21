@@ -207,15 +207,21 @@ Important config sections: `http`, `stream`, `webrtc`, `ice_servers`, `auth`,
 `recorder.storage`, `strategy`, `net4mqtt`.
 
 The `live777` binary applies `LIVE777__` environment overrides after TOML and
-before validation (`src/config.rs`). Double underscores separate nested fields;
-strings stay strings, booleans/numbers are typed, and arrays/objects use JSON
-and replace the whole value. `LIVE777__STREAM` replaces the entire stream map
-through a JSON object, preserving case-sensitive stream names; per-stream
-environment paths are rejected. New overrides beat TOML, while legacy `PORT`
-and `LOG_LEVEL` remain default-only. `-v` and `RUST_LOG` retain their existing
-logging precedence. `tests/tests.rs::test_live777_env_config_binary` exercises
-the real binary with environment-selected listen address, tokens, ICE addrs
-and a case-sensitive provisioned stream.
+before validation (`src/config.rs`), dispatching against an explicit typed
+schema rather than inspecting serialized runtime JSON values. Double underscores
+separate nested fields; strings (including optional strings) stay strings and
+optional strings clear on `""` or `null`, booleans are `true`/`false`, numeric
+fields require strict integers, and arrays/objects use JSON and replace the
+whole value. `LIVE777__NET4MQTT__*` initializes `net4mqtt` even when omitted in
+TOML (`LIVE777__NET4MQTT=null`/`""` disables it). `LIVE777__STREAM` and
+`LIVE777__RECORDER__STORAGE` replace the whole map/tagged object through JSON
+(preserving stream-name case); nested paths under either are rejected.
+Feature-gated sections report the missing feature when compiled out, and errors
+name only the offending variable without echoing raw secret values. New
+overrides beat TOML, while legacy `PORT` and `LOG_LEVEL` remain default-only.
+`-v` and `RUST_LOG` retain their existing logging precedence.
+`tests/tests.rs::test_live777_env_config_binary*` exercise the real binary
+with and without a TOML file and verify failing startup errors.
 
 There are no default ICE servers anywhere: liveion's `ice_servers` and
 liveman's `extra_ice` are empty unless configured, so an out-of-the-box

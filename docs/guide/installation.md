@@ -126,9 +126,12 @@ export LIVE777__WEBRTC__ICE_LITE=false
 live777 --config live777.toml
 ```
 
-Strings are used as written, including numeric-looking credentials. Booleans
-are `true` or `false`, and numbers use JSON number syntax. Arrays and objects
-use JSON and replace the whole configured value:
+Strings are used as written, including numeric-looking credentials. Optional
+string fields (`usage.database`, `recorder.node_alias`, `recorder.index_path`)
+also preserve non-empty values verbatim (even if they start with `[` or `{`),
+and clear to unset when set to `""` or `null` regardless of what the TOML file
+contains. Booleans are `true` or `false`, and numeric fields use strict integer
+syntax. Arrays and objects use JSON and replace the whole configured value:
 
 ```bash
 export LIVE777__AUTH__TOKENS='["token-a","token-b"]'
@@ -136,17 +139,24 @@ export LIVE777__WEBRTC__ICE_ADDRS='["udp://0.0.0.0:8189","tcp://0.0.0.0:8189"]'
 export LIVE777__ICE_SERVERS='[{"urls":["stun:stun.example.com:3478"]}]'
 ```
 
-Use `[]` to clear an array. Set optional sections such as `net4mqtt` with a
-complete JSON object. `LIVE777__STREAM` replaces the entire static stream map;
-stream names are JSON keys, so their case is preserved:
+Use `[]` to clear an array. The optional `net4mqtt` section supports both
+nested overrides (`LIVE777__NET4MQTT__ALIAS`, `LIVE777__NET4MQTT__MQTT_URL`),
+even when `[net4mqtt]` is omitted from TOML, and whole-object JSON via
+`LIVE777__NET4MQTT` (use `null` or `""` to disable it). Tagged
+`recorder.storage` must be replaced as a complete JSON object through
+`LIVE777__RECORDER__STORAGE`; nested `LIVE777__RECORDER__STORAGE__*` paths are
+rejected. `LIVE777__STREAM` replaces the entire static stream map; stream names
+are JSON keys, so their case is preserved:
 
 ```bash
 export LIVE777__STREAM='{"CameraA":{"on_demand":true}}'
 ```
 
 Per-stream variable paths such as `LIVE777__STREAM__CAMERAA__ON_DEMAND` are
-rejected. Unknown paths, conflicting parent/child variables, malformed JSON,
-and type errors fail startup with the variable name.
+rejected. Feature-gated sections (`usage`, `net4mqtt`, `recorder`, `rtsp`)
+report the required feature when compiled out. Unknown paths, conflicting
+parent/child variables, malformed JSON, and type errors fail startup naming
+only the offending variable without echoing raw secret values.
 
 New environment overrides take precedence over TOML. The existing `PORT` and
 `LOG_LEVEL` variables remain default-only: an explicit TOML value still wins

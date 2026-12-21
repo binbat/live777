@@ -74,6 +74,8 @@ tokens = ["file-token"]
 level = "off"
 [webrtc]
 ice_addrs = ["udp://auto"]
+[rtsp]
+listen = "127.0.0.1:0"
 [stream.FileStream]
 on_demand = false
 "#,
@@ -142,6 +144,97 @@ on_demand = false
 
     child.kill().await.unwrap();
     child.wait().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_live777_env_config_binary_no_file_and_error_exit() {
+    let port = portpicker::pick_unused_port().unwrap();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let temp = tempfile::tempdir().unwrap();
+    let missing_config = temp.path().join("does-not-exist.toml");
+
+    let mut command = tokio::process::Command::new(crate::bin_path!("live777"));
+    command
+        .arg("--config")
+        .arg(&missing_config)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::inherit())
+        .kill_on_drop(true);
+    for (key, _) in std::env::vars_os() {
+        if key.to_str().is_some_and(|key| key.starts_with("LIVE777__")) {
+            command.env_remove(key);
+        }
+    }
+    command
+        .env("LIVE777__HTTP__LISTEN", addr.to_string())
+        .env("LIVE777__LOG__LEVEL", "off")
+        .env("LIVE777__AUTH__TOKENS", r#"["env-only-token"]"#)
+        .env("LIVE777__WEBRTC__ICE_ADDRS", r#"["udp://127.0.0.1:0"]"#);
+    #[cfg(feature = "rtsp")]
+    command.env("LIVE777__RTSP__LISTEN", "127.0.0.1:0");
+    let mut child = command.spawn().unwrap();
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(200))
+        .build()
+        .unwrap();
+    let url = format!("http://{addr}{}", api::path::streams(""));
+    let response = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("live777 exited before serving HTTP: {status}");
+            }
+            if let Ok(response) = client.get(&url).send().await {
+                break response;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(response.status(), http::StatusCode::UNAUTHORIZED);
+
+    let response = client
+        .get(&url)
+        .bearer_auth("env-only-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), http::StatusCode::OK);
+    let streams = response.json::<Vec<api::response::Stream>>().await.unwrap();
+    assert!(streams.is_empty());
+
+    child.kill().await.unwrap();
+    child.wait().await.unwrap();
+
+    let mut bad_command = tokio::process::Command::new(crate::bin_path!("live777"));
+    bad_command
+        .arg("--config")
+        .arg(&missing_config)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    for (key, _) in std::env::vars_os() {
+        if key.to_str().is_some_and(|key| key.starts_with("LIVE777__")) {
+            bad_command.env_remove(key);
+        }
+    }
+    bad_command
+        .env("LIVE777__AUTH__SECRET", "super-secret-value")
+        .env(
+            "LIVE777__ICE_SERVERS",
+            r#"[{"urls":["turn:x"],"credential":987654}]"#,
+        );
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10), bad_command.output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("LIVE777__ICE_SERVERS"), "{stderr}");
+    assert!(!stderr.contains("LIVE777__AUTH__SECRET"), "{stderr}");
+    assert!(!stderr.contains("987654"), "{stderr}");
+    assert!(!stderr.contains("super-secret-value"), "{stderr}");
 }
 
 #[tokio::test]
