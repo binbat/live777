@@ -9,7 +9,9 @@ If I have so many servers (live777 core cluster), I need this manage them all. L
 Liveman stores the recording index (mapping stream + date → mpd_path) in a database. Migrations run automatically at startup.
 
 - Default driver: SQLite (embedded)
-- Supported drivers: SQLite, PostgreSQL (via SeaORM `DATABASE_URL`)
+- Supported drivers: SQLite, PostgreSQL (override via `LIVEMAN__DATABASE__URL`; legacy `DATABASE_URL` is default-only)
+
+See [Installation → Environment overrides](/guide/installation#environment-overrides) for full `LIVEMAN__` environment variable rules.
 
 ```toml
 [database]

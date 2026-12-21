@@ -113,6 +113,91 @@ cp conf/live777.toml live777.toml
 live777 --config live777.toml
 ```
 
+### Environment overrides
+
+The `live777` process applies `LIVE777__` environment variables after the TOML
+file and before validation. A double underscore separates nested fields:
+
+```bash
+export LIVE777__HTTP__LISTEN=127.0.0.1:7777
+export LIVE777__LOG__LEVEL=debug
+export LIVE777__AUTH__SECRET=secret
+export LIVE777__WEBRTC__ICE_LITE=false
+live777 --config live777.toml
+```
+
+Strings are used as written, including numeric-looking credentials. Optional
+string fields (`usage.database`, `recorder.node_alias`, `recorder.index_path`)
+also preserve non-empty values verbatim (even if they start with `[` or `{`),
+and clear to unset when set to `""` or `null` regardless of what the TOML file
+contains. Booleans are `true` or `false`, and numeric fields use strict integer
+syntax. Arrays and objects use JSON and replace the whole configured value:
+
+Arrays accept either whole-value JSON or 0-based contiguous indexed variables
+(`__0`, `__1`, ...), and both forms replace the entire configured array (no
+element-wise merge with TOML):
+
+```bash
+# JSON form (use [] to clear an array)
+export LIVE777__AUTH__TOKENS='["token-a","token-b"]'
+export LIVE777__WEBRTC__ICE_ADDRS='["udp://0.0.0.0:8189","tcp://0.0.0.0:8189"]'
+export LIVE777__ICE_SERVERS='[{"urls":["stun:stun.example.com:3478"]}]'
+
+# Indexed form (0-based, contiguous, cannot be mixed with the JSON parent)
+export LIVE777__AUTH__TOKENS__0=token-a
+export LIVE777__AUTH__TOKENS__1=token-b
+export LIVE777__WEBRTC__ICE_ADDRS__0=udp://0.0.0.0:8189
+export LIVE777__WEBRTC__ICE_ADDRS__1=tcp://0.0.0.0:8189
+export LIVE777__ICE_SERVERS__0__URLS__0=turn:turn.example.com:3478
+export LIVE777__ICE_SERVERS__0__USERNAME=user
+export LIVE777__ICE_SERVERS__0__CREDENTIAL=secret
+```
+
+Use `[]` in the JSON form to clear an array. Sparse gaps, starting at `__1`
+without `__0`, and leading zeros such as `__01` are rejected at startup.
+`ice_servers` also accepts per-element JSON (`LIVE777__ICE_SERVERS__0='{...}'`)
+and per-element `URLS` JSON (`LIVE777__ICE_SERVERS__0__URLS='[...]'`), but
+parent and child variables cannot be mixed.
+
+The optional `net4mqtt` section supports both
+nested overrides (`LIVE777__NET4MQTT__ALIAS`, `LIVE777__NET4MQTT__MQTT_URL`),
+even when `[net4mqtt]` is omitted from TOML, and whole-object JSON via
+`LIVE777__NET4MQTT` (use `null` or `""` to disable it). Tagged
+`recorder.storage` must be replaced as a complete JSON object through
+`LIVE777__RECORDER__STORAGE`; nested `LIVE777__RECORDER__STORAGE__*` paths are
+rejected. `LIVE777__STREAM` replaces the entire static stream map; stream names
+are JSON keys, so their case is preserved:
+
+```bash
+export LIVE777__STREAM='{"CameraA":{"on_demand":true}}'
+```
+
+Per-stream variable paths such as `LIVE777__STREAM__CAMERAA__ON_DEMAND` are
+rejected. Feature-gated sections (`usage`, `net4mqtt`, `recorder`, `rtsp`)
+report the required feature when compiled out. Unknown paths, conflicting
+parent/child variables, malformed JSON, and type errors fail startup naming
+only the offending variable without echoing raw secret values.
+
+New environment overrides take precedence over TOML. The existing `PORT` and
+`LOG_LEVEL` variables remain default-only: an explicit TOML value still wins
+over them. `-v/-vv/-vvv` continues to override `log.level`, and `RUST_LOG`
+continues to override the resulting tracing filter.
+
+`liveman` supports the same override mechanism with the `LIVEMAN__` prefix:
+
+```bash
+export LIVEMAN__HTTP__LISTEN=127.0.0.1:8888
+export LIVEMAN__DATABASE__URL=sqlite://./liveman.db?mode=rwc
+export LIVEMAN__NODES__0__ALIAS=edge-0
+export LIVEMAN__NODES__0__URL=http://127.0.0.1:7777
+liveman --config liveman.toml
+```
+
+For `liveman`, `LIVEMAN__RECORDER__STORAGE` must be a complete JSON object and
+`LIVEMAN__USAGE__TURNS` must be a complete JSON array (nested paths under
+either are rejected). Legacy `PORT`, `LOG_LEVEL`, and `DATABASE_URL` remain
+default-only.
+
 ## Docker
 
 For a quick start, use the all-in-one image — it bundles `live777`,

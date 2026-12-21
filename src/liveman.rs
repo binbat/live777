@@ -4,6 +4,7 @@ use anyhow::Result;
 use clap::{ArgAction, Parser};
 use tracing::{Level, debug, info, warn};
 
+mod config;
 mod log;
 mod utils;
 
@@ -27,12 +28,13 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     let path = Path::new(&args.config);
 
-    let mut cfg: liveman::config::Config = if path.try_exists()? {
+    let cfg: liveman::config::Config = if path.try_exists()? {
         toml::from_str(std::fs::read_to_string(path)?.as_str())?
     } else {
         eprintln!("=== No any config file, use default config ===");
         Default::default()
     };
+    let mut cfg = config::apply_env(cfg, &config::LIVEMAN_SPEC)?;
 
     cfg.validate()?;
 
@@ -60,7 +62,7 @@ async fn main() -> Result<()> {
     ));
 
     warn!("set log level: [{}]", log_level);
-    debug!("config : {:?}", cfg);
+    debug!("config loaded");
 
     let listener = tokio::net::TcpListener::bind(cfg.http.listen)
         .await

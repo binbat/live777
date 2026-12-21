@@ -1,3 +1,16 @@
+# Environment overrides are applied after this file and before validation.
+# Double underscores separate nested fields:
+#   LIVEMAN__HTTP__LISTEN=127.0.0.1:8888
+#   LIVEMAN__DATABASE__URL=sqlite://./liveman.db?mode=rwc
+# Arrays and objects use JSON and replace the whole value; arrays also accept
+# 0-based contiguous indexed variables (mutually exclusive with JSON):
+#   LIVEMAN__AUTH__TOKENS='["token-a","token-b"]'
+#   LIVEMAN__AUTH__TOKENS__0=token-a
+#   LIVEMAN__NODES__0__ALIAS=edge-0
+#   LIVEMAN__NODES__0__URL=http://127.0.0.1:7777
+# LIVEMAN__RECORDER__STORAGE takes a whole JSON object, and LIVEMAN__USAGE__TURNS
+# takes a whole JSON array. PORT, LOG_LEVEL, and DATABASE_URL remain default-only.
+
 [http]
 # Http Server Listen Address
 # listen = "[::]:8888"
@@ -61,7 +74,8 @@ cors = ["*"]
 # ttl = 3600
 
 [log]
-# Env: `LOG_LEVEL`
+# Override: `LIVEMAN__LOG__LEVEL` (wins over this file)
+# Default-only env: `LOG_LEVEL` (used when level is omitted here)
 # Default: info
 # Values: off, error, warn, info, debug, trace
 # level = "warn"
@@ -91,7 +105,8 @@ cors = ["*"]
 
 # Database configuration for recording index storage
 [database]
-# Default database URL (SQLite). Env: DATABASE_URL
+# Override: `LIVEMAN__DATABASE__URL` (wins over this file)
+# Default-only env: `DATABASE_URL` (used when url is omitted here)
 # Default: sqlite://./liveman.db
 url = "sqlite://./liveman.db?mode=rwc"
 # Maximum number of database connections (Default: 10)

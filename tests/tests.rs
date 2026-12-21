@@ -1,4 +1,5 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::PathBuf;
 #[cfg(any(feature = "metrics", feature = "usage"))]
 use std::sync::Arc;
 #[cfg(feature = "metrics")]
@@ -54,6 +55,302 @@ async fn test_liveion_simple() {
     let body = res.json::<Vec<api::response::Stream>>().await.unwrap();
 
     assert!(body.is_empty());
+}
+
+#[tokio::test]
+async fn test_live777_env_config_binary() {
+    let port = portpicker::pick_unused_port().unwrap();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let temp = tempfile::tempdir().unwrap();
+    let config_path = temp.path().join("live777.toml");
+    std::fs::write(
+        &config_path,
+        r#"
+[http]
+listen = "127.0.0.1:1"
+[auth]
+tokens = ["file-token"]
+[log]
+level = "off"
+[webrtc]
+ice_addrs = ["udp://auto"]
+[rtsp]
+listen = "127.0.0.1:0"
+[stream.FileStream]
+on_demand = false
+"#,
+    )
+    .unwrap();
+
+    let mut command = tokio::process::Command::new(crate::bin_path!("live777"));
+    command
+        .arg("--config")
+        .arg(&config_path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::inherit())
+        .kill_on_drop(true);
+    for (key, _) in std::env::vars_os() {
+        if key.to_str().is_some_and(|key| key.starts_with("LIVE777__")) {
+            command.env_remove(key);
+        }
+    }
+    command
+        .env("LIVE777__HTTP__LISTEN", addr.to_string())
+        .env("LIVE777__AUTH__TOKENS", r#"["env-token"]"#)
+        .env("LIVE777__WEBRTC__ICE_ADDRS", r#"["udp://127.0.0.1:0"]"#)
+        .env("LIVE777__STREAM", r#"{"CameraA":{"on_demand":true}}"#);
+    let mut child = command.spawn().unwrap();
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(200))
+        .build()
+        .unwrap();
+    let url = format!("http://{addr}{}", api::path::streams(""));
+    let response = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("live777 exited before serving HTTP: {status}");
+            }
+            if let Ok(response) = client.get(&url).send().await {
+                break response;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(response.status(), http::StatusCode::UNAUTHORIZED);
+
+    let response = client
+        .get(&url)
+        .bearer_auth("file-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), http::StatusCode::UNAUTHORIZED);
+
+    let response = client
+        .get(&url)
+        .bearer_auth("env-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), http::StatusCode::OK);
+    let streams = response.json::<Vec<api::response::Stream>>().await.unwrap();
+    assert_eq!(streams.len(), 1);
+    assert_eq!(streams[0].id, "CameraA");
+    assert!(streams[0].on_demand);
+    assert!(streams[0].provisioned);
+
+    child.kill().await.unwrap();
+    child.wait().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_live777_env_config_binary_no_file_and_error_exit() {
+    let port = portpicker::pick_unused_port().unwrap();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let temp = tempfile::tempdir().unwrap();
+    let missing_config = temp.path().join("does-not-exist.toml");
+
+    let mut command = tokio::process::Command::new(crate::bin_path!("live777"));
+    command
+        .arg("--config")
+        .arg(&missing_config)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::inherit())
+        .kill_on_drop(true);
+    for (key, _) in std::env::vars_os() {
+        if key.to_str().is_some_and(|key| key.starts_with("LIVE777__")) {
+            command.env_remove(key);
+        }
+    }
+    command
+        .env("LIVE777__HTTP__LISTEN", addr.to_string())
+        .env("LIVE777__LOG__LEVEL", "off")
+        .env("LIVE777__AUTH__TOKENS__0", "env-token-0")
+        .env("LIVE777__AUTH__TOKENS__1", "env-token-1")
+        .env("LIVE777__WEBRTC__ICE_ADDRS__0", "udp://127.0.0.1:0");
+    #[cfg(feature = "rtsp")]
+    command.env("LIVE777__RTSP__LISTEN", "127.0.0.1:0");
+    let mut child = command.spawn().unwrap();
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(200))
+        .build()
+        .unwrap();
+    let url = format!("http://{addr}{}", api::path::streams(""));
+    let response = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("live777 exited before serving HTTP: {status}");
+            }
+            if let Ok(response) = client.get(&url).send().await {
+                break response;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(response.status(), http::StatusCode::UNAUTHORIZED);
+
+    for token in ["env-token-0", "env-token-1"] {
+        let response = client.get(&url).bearer_auth(token).send().await.unwrap();
+        assert_eq!(response.status(), http::StatusCode::OK);
+        let streams = response.json::<Vec<api::response::Stream>>().await.unwrap();
+        assert!(streams.is_empty());
+    }
+
+    child.kill().await.unwrap();
+    child.wait().await.unwrap();
+
+    let mut bad_command = tokio::process::Command::new(crate::bin_path!("live777"));
+    bad_command
+        .arg("--config")
+        .arg(&missing_config)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    for (key, _) in std::env::vars_os() {
+        if key.to_str().is_some_and(|key| key.starts_with("LIVE777__")) {
+            bad_command.env_remove(key);
+        }
+    }
+    bad_command
+        .env("LIVE777__AUTH__SECRET", "super-secret-value")
+        .env(
+            "LIVE777__ICE_SERVERS",
+            r#"[{"urls":["turn:x"],"credential":987654}]"#,
+        );
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10), bad_command.output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("LIVE777__ICE_SERVERS"), "{stderr}");
+    assert!(!stderr.contains("LIVE777__AUTH__SECRET"), "{stderr}");
+    assert!(!stderr.contains("987654"), "{stderr}");
+    assert!(!stderr.contains("super-secret-value"), "{stderr}");
+}
+
+#[tokio::test]
+async fn test_liveman_env_config_binary() {
+    let port = portpicker::pick_unused_port().unwrap();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let temp = tempfile::tempdir().unwrap();
+    let config_path = temp.path().join("liveman.toml");
+    std::fs::write(
+        &config_path,
+        r#"
+[http]
+listen = "127.0.0.1:1"
+[auth]
+tokens = ["file-token"]
+[log]
+level = "off"
+[[nodes]]
+alias = "file-node"
+url = "http://127.0.0.1:1"
+"#,
+    )
+    .unwrap();
+
+    let mut command = tokio::process::Command::new(crate::bin_path!("liveman"));
+    command
+        .current_dir(temp.path())
+        .arg("--config")
+        .arg(&config_path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::inherit())
+        .kill_on_drop(true);
+    for (key, _) in std::env::vars_os() {
+        if key.to_str().is_some_and(|key| key.starts_with("LIVEMAN__")) {
+            command.env_remove(key);
+        }
+    }
+    command
+        .env("LIVEMAN__HTTP__LISTEN", addr.to_string())
+        .env(
+            "LIVEMAN__DATABASE__URL",
+            "sqlite://./test-liveman.db?mode=rwc",
+        )
+        .env("LIVEMAN__AUTH__TOKENS__0", "env-token")
+        .env("LIVEMAN__NODES__0__ALIAS", "env-node")
+        .env("LIVEMAN__NODES__0__URL", "http://127.0.0.1:17777")
+        .env("LIVEMAN__NODES__0__MODE", "sse");
+    let mut child = command.spawn().unwrap();
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(200))
+        .build()
+        .unwrap();
+    let url = format!("http://{addr}/api/nodes/");
+    let response = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("liveman exited before serving HTTP: {status}");
+            }
+            if let Ok(response) = client.get(&url).send().await {
+                break response;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(response.status(), http::StatusCode::UNAUTHORIZED);
+
+    let response = client
+        .get(&url)
+        .bearer_auth("file-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), http::StatusCode::UNAUTHORIZED);
+
+    let response = client
+        .get(&url)
+        .bearer_auth("env-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), http::StatusCode::OK);
+    let nodes = response.json::<Vec<serde_json::Value>>().await.unwrap();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0]["alias"], "env-node");
+    assert_eq!(nodes[0]["url"], "http://127.0.0.1:17777");
+
+    child.kill().await.unwrap();
+    child.wait().await.unwrap();
+
+    let missing_config = temp.path().join("does-not-exist.toml");
+    let mut bad_command = tokio::process::Command::new(crate::bin_path!("liveman"));
+    bad_command
+        .current_dir(temp.path())
+        .arg("--config")
+        .arg(&missing_config)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    for (key, _) in std::env::vars_os() {
+        if key.to_str().is_some_and(|key| key.starts_with("LIVEMAN__")) {
+            bad_command.env_remove(key);
+        }
+    }
+    bad_command
+        .env("LIVEMAN__AUTH__SECRET", "super-secret-value")
+        .env("LIVEMAN__NODES__0__SUB_MAX", "not-an-int");
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10), bad_command.output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("LIVEMAN__NODES__0__SUB_MAX"), "{stderr}");
+    assert!(!stderr.contains("LIVEMAN__AUTH__SECRET"), "{stderr}");
+    assert!(!stderr.contains("super-secret-value"), "{stderr}");
 }
 
 #[tokio::test]
