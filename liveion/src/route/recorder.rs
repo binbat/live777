@@ -96,9 +96,13 @@ async fn record_stream(
 async fn record_status(
     State(_state): State<AppState>,
     Path(stream): Path<String>,
-) -> crate::result::Result<Json<serde_json::Value>> {
-    let recording = crate::recorder::is_recording(&stream).await;
-    Ok(Json(serde_json::json!({ "recording": recording })))
+) -> crate::result::Result<Json<api::recorder::RecordStatusResponse>> {
+    let info = crate::recorder::recording_info(&stream).await;
+    Ok(Json(api::recorder::RecordStatusResponse {
+        recording: info.is_some(),
+        audio: info.as_ref().map(|i| i.audio),
+        video: info.as_ref().map(|i| i.video),
+    }))
 }
 
 #[cfg(not(feature = "recorder"))]

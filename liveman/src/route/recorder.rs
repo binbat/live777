@@ -149,12 +149,15 @@ struct StartRecordQuery {
 struct StartRecordResponse {
     started: bool,
     mpd_path: String,
+    audio: bool,
+    video: bool,
 }
 
 async fn start_record(
     State(mut state): State<AppState>,
     Path(stream): Path<String>,
     Query(q): Query<StartRecordQuery>,
+    body: Option<Json<api::recorder::StartRecordRequest>>,
 ) -> Result<Json<StartRecordResponse>> {
     // Choose target server
     let streams = state.storage.stream_all().await;
@@ -170,36 +173,37 @@ async fn start_record(
 
     let server = target_server.ok_or(crate::error::AppError::NoAvailableNode)?;
 
-    // Build base_dir using configured base_prefix + current timestamp
+    // Preserve caller-supplied fields (audio, video, base_dir, and future additions).
+    let mut req_body = body.map(|Json(req)| req).unwrap_or_default();
     let requested_ts = crate::utils::timestamp_dir();
-    let base_prefix = state.config.auto_record.base_prefix.clone();
-    let base_dir = if base_prefix.is_empty() {
-        None
-    } else {
-        Some(format!("{base_prefix}/{requested_ts}"))
-    };
+    if req_body.base_dir.is_none() {
+        let base_prefix = state.config.auto_record.base_prefix.clone();
+        if !base_prefix.is_empty() {
+            req_body.base_dir = Some(format!("{base_prefix}/{requested_ts}"));
+        }
+    }
 
-    let body = api::recorder::StartRecordRequest {
-        base_dir,
-        audio: true,
-        video: true,
-    };
     let url = format!("{}{}", server.url, api::path::record(&stream));
     let resp = state
         .client
         .post(url)
         .header(header::AUTHORIZATION, format!("Bearer {}", server.token))
-        .json(&body)
+        .json(&req_body)
         .send()
         .await?;
 
     if !resp.status().is_success() {
-        return Err(crate::error::AppError::InternalServerError(
-            anyhow::anyhow!("record start failed: {}", resp.status()),
-        ));
+        let status = resp.status();
+        let message = resp
+            .text()
+            .await
+            .ok()
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or_else(|| format!("record start failed: {status}"));
+        return Err(crate::error::AppError::UpstreamError(status, message));
     }
 
-    let fallback_mpd_path = if let Some(prefix) = &body.base_dir {
+    let fallback_mpd_path = if let Some(prefix) = &req_body.base_dir {
         format!("{prefix}/manifest.mpd")
     } else {
         format!("{stream}/{requested_ts}/manifest.mpd")
@@ -207,6 +211,8 @@ async fn start_record(
 
     let mut record_ts = String::new();
     let mut mpd_path = fallback_mpd_path;
+    let mut audio = req_body.audio;
+    let mut video = req_body.video;
 
     if let Ok(v) = resp.json::<api::recorder::StartRecordResponse>().await {
         if !v.mpd_path.is_empty() {
@@ -214,6 +220,10 @@ async fn start_record(
         }
         if !v.record_id.is_empty() {
             record_ts = v.record_id;
+        }
+        if v.audio || v.video {
+            audio = v.audio;
+            video = v.video;
         }
     }
 
@@ -238,21 +248,17 @@ async fn start_record(
     Ok(Json(StartRecordResponse {
         started: true,
         mpd_path,
+        audio,
+        video,
     }))
-}
-
-#[derive(serde::Serialize)]
-struct RecordStatusResponse {
-    recording: bool,
 }
 
 async fn get_record_status(
     State(mut state): State<AppState>,
     Path(stream): Path<String>,
-) -> Result<Json<RecordStatusResponse>> {
+) -> Result<Json<api::recorder::RecordStatusResponse>> {
     let streams = state.storage.stream_all().await;
     let map_server = state.storage.get_map_server();
-    let mut recording = false;
     if let Some(nodes) = streams.get(&stream) {
         for alias in nodes {
             if let Some(server) = map_server.get(alias) {
@@ -263,18 +269,20 @@ async fn get_record_status(
                     .header(header::AUTHORIZATION, format!("Bearer {}", server.token))
                     .send()
                     .await
-                    && let Ok(v) = resp.json::<serde_json::Value>().await
-                    && v.get("recording")
-                        .and_then(|b| b.as_bool())
-                        .unwrap_or(false)
+                    && let Ok(node_status) =
+                        resp.json::<api::recorder::RecordStatusResponse>().await
+                    && node_status.recording
                 {
-                    recording = true;
-                    break;
+                    return Ok(Json(node_status));
                 }
             }
         }
     }
-    Ok(Json(RecordStatusResponse { recording }))
+    Ok(Json(api::recorder::RecordStatusResponse {
+        recording: false,
+        audio: None,
+        video: None,
+    }))
 }
 
 async fn stop_record(

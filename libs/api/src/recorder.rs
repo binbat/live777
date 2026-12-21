@@ -210,3 +210,15 @@ pub struct StartRecordResponse {
     #[serde(default)]
     pub video: bool,
 }
+
+/// Response body for querying recording status of a stream
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordStatusResponse {
+    pub recording: bool,
+    /// Whether the active recording session records audio.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<bool>,
+    /// Whether the active recording session records video.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<bool>,
+}

@@ -465,8 +465,10 @@ Response: [200]
 响应: [200]
 
 ```json
-{ "recording": true }
+{ "recording": true, "audio": true, "video": true }
 ```
+
+当 `recording` 为 `false` 时，省略 `audio` 和 `video` 字段。
 
 ### 停止录制
 

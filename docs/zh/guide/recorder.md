@@ -156,7 +156,7 @@ enable_virtual_host_style = false
   - 响应: `{ "id": ":streamId", "record_id": "<10位Unix时间戳>", "record_dir": "<path>", "mpd_path": "<path>/manifest.mpd", "audio": true, "video": true }`
   - 错误码：`400`（未启用任何轨道、在不支持的视频编码上设置 `video: true`，或流不包含所请求的轨道）；`409`（流已在录制中且 `audio`/`video` 选择不同）。
 - 录制状态: `GET` `/api/record/:streamId`
-  - 响应: `{ "recording": true }`
+  - 响应: `{ "recording": true, "audio": true, "video": true }`（`recording` 为 `false` 时省略 `audio` 和 `video`）
 - 停止录制: `DELETE` `/api/record/:streamId`
 
 ### 录制索引同步 API

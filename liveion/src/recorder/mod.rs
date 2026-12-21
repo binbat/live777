@@ -370,6 +370,12 @@ pub async fn is_recording(stream: &str) -> bool {
     map.contains_key(stream)
 }
 
+/// Return metadata for an active recording on this node, if any.
+pub async fn recording_info(stream: &str) -> Option<RecordingInfo> {
+    let map = TASKS.read().await;
+    map.get(stream).map(|task| task.info.clone())
+}
+
 // Query by stream id only
 
 fn should_record(patterns: &[String], stream: &str) -> bool {

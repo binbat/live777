@@ -458,9 +458,33 @@ async fn test_record_audio_only_skips_video_and_writes_audio_dash() {
     assert!(recording.audio);
     assert!(!recording.video);
 
+    let status: serde_json::Value = client
+        .get(&url)
+        .send()
+        .await
+        .expect("record status GET while recording")
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["recording"], true);
+    assert_eq!(status["audio"], true);
+    assert_eq!(status["video"], false);
+
     tokio::time::sleep(Duration::from_millis(100)).await;
     let res = client.delete(&url).send().await.expect("record DELETE");
     assert_eq!(http::StatusCode::OK, res.status());
+
+    let status: serde_json::Value = client
+        .get(&url)
+        .send()
+        .await
+        .expect("record status GET after stop")
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["recording"], false);
+    assert!(status.get("audio").is_none());
+    assert!(status.get("video").is_none());
 
     let record_dir = dir.path().join(&recording.record_dir);
     let manifest = std::fs::read_to_string(record_dir.join("manifest.mpd")).unwrap();
@@ -468,6 +492,125 @@ async fn test_record_audio_only_skips_video_and_writes_audio_dash() {
     assert!(!manifest.contains("contentType=\"video\""));
     assert!(record_dir.join("a_init.m4s").exists());
     assert!(!record_dir.join("v_init.m4s").exists());
+
+    peer.close().await.expect("close publish peer");
+}
+
+#[tokio::test]
+async fn test_record_liveman_forwards_track_selection_status_and_errors() {
+    let (node_addr, _dir) = start_recorder_liveion().await;
+    let mut cfg = liveman::config::Config::default();
+    let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let liveman_addr = listener.local_addr().unwrap();
+    cfg.http.listen = liveman_addr;
+    cfg.database.url = "sqlite::memory:".to_string();
+    cfg.nodes = vec![liveman::config::Node {
+        alias: "node0".to_string(),
+        url: format!("http://{node_addr}"),
+        ..Default::default()
+    }];
+    cfg.validate().unwrap();
+    tokio::spawn(liveman::serve(cfg, listener, common::shutdown_signal()));
+
+    let peer = publish_media(&node_addr, "video/VP8", true).await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .unwrap();
+
+    // Wait for liveman to observe stream "-" from node0.
+    let streams_url = format!("http://{liveman_addr}/api/streams/");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let streams = client
+            .get(&streams_url)
+            .send()
+            .await
+            .ok()
+            .filter(|r| r.status().is_success());
+        if let Some(resp) = streams
+            && let Ok(list) = resp.json::<Vec<serde_json::Value>>().await
+            && list.iter().any(|s| s["id"] == "-")
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for stream '-' to appear in liveman"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let url = format!("http://{liveman_addr}{}", api::path::record("-"));
+
+    // Invalid empty selection forwards 400 from liveion.
+    let res = client
+        .post(&url)
+        .json(&serde_json::json!({ "audio": false, "video": false }))
+        .send()
+        .await
+        .expect("liveman record POST disabled");
+    assert_eq!(http::StatusCode::BAD_REQUEST, res.status());
+
+    // Audio-only selection bypasses VP8 video and succeeds.
+    let res = client
+        .post(&url)
+        .json(&serde_json::json!({ "audio": true, "video": false }))
+        .send()
+        .await
+        .expect("liveman record POST audio-only");
+    assert_eq!(http::StatusCode::OK, res.status());
+    let started: serde_json::Value = res.json().await.unwrap();
+    assert_eq!(started["started"], true);
+    assert_eq!(started["audio"], true);
+    assert_eq!(started["video"], false);
+    assert!(!started["mpd_path"].as_str().unwrap_or("").is_empty());
+
+    // Status exposes active track selection.
+    let status: serde_json::Value = client
+        .get(&url)
+        .send()
+        .await
+        .expect("liveman record GET active")
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["recording"], true);
+    assert_eq!(status["audio"], true);
+    assert_eq!(status["video"], false);
+
+    // Mismatched track selection forwards 409 from liveion.
+    let res = client
+        .post(&url)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .expect("liveman record POST conflict");
+    assert_eq!(http::StatusCode::CONFLICT, res.status());
+
+    // Stop and confirm status omits audio/video.
+    let res = client
+        .delete(&url)
+        .send()
+        .await
+        .expect("liveman record DELETE");
+    assert_eq!(http::StatusCode::OK, res.status());
+    let stopped: serde_json::Value = res.json().await.unwrap();
+    assert_eq!(stopped["stopped"], true);
+
+    let status: serde_json::Value = client
+        .get(&url)
+        .send()
+        .await
+        .expect("liveman record GET stopped")
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["recording"], false);
+    assert!(status.get("audio").is_none());
+    assert!(status.get("video").is_none());
 
     peer.close().await.expect("close publish peer");
 }

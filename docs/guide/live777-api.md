@@ -486,8 +486,10 @@ When the output path does not end in a 10-digit Unix timestamp (for example, a c
 Response: [200]
 
 ```json
-{ "recording": true }
+{ "recording": true, "audio": true, "video": true }
 ```
+
+When `recording` is `false`, `audio` and `video` are omitted.
 
 ### Stop Recording
 

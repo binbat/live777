@@ -156,7 +156,7 @@ Requires `recorder` feature.
   - Response: `{ "id": ":streamId", "record_id": "<unix-timestamp>", "record_dir": "<path>", "mpd_path": "<path>/manifest.mpd", "audio": true, "video": true }`
   - Errors: `400` if neither track is enabled, if `video: true` on an unsupported video codec, or if the stream lacks any requested track; `409` if the stream is already recording with a different `audio`/`video` selection.
 - Recording status: `GET` `/api/record/:streamId`
-  - Response: `{ "recording": true }`
+  - Response: `{ "recording": true, "audio": true, "video": true }` (`audio` and `video` are omitted when `recording` is `false`)
 - Stop recording: `DELETE` `/api/record/:streamId`
 
 ### Recording Index Sync APIs
