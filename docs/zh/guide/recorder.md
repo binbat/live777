@@ -154,8 +154,6 @@ enable_virtual_host_style = false
 - 启动录制: `POST` `/api/record/:streamId`
   - 请求体（可选）: `{ "base_dir": "optional/path/prefix", "audio": true, "video": true }` —— `audio` 和 `video` 分别启用音轨和视频轨，默认均为 `false`，至少启用一项；仅录音频时使用 `audio: true, video: false`。
   - 响应: `{ "id": ":streamId", "record_id": "<10位Unix时间戳>", "record_dir": "<path>", "mpd_path": "<path>/manifest.mpd", "audio": true, "video": true }`
-- 录制能力: `GET` `/api/record/capabilities`
-  - 响应: `{ "audio": true, "video": true }`
 - 录制状态: `GET` `/api/record/:streamId`
   - 响应: `{ "recording": true }`
 - 停止录制: `DELETE` `/api/record/:streamId`

@@ -154,8 +154,6 @@ Requires `recorder` feature.
 - Start recording: `POST` `/api/record/:streamId`
   - Body (optional): `{ "base_dir": "optional/path/prefix", "audio": true, "video": true }` — `audio` and `video` independently enable tracks and both default to `false`; at least one must be enabled. Use `audio: true, video: false` for audio-only recording.
   - Response: `{ "id": ":streamId", "record_id": "<unix-timestamp>", "record_dir": "<path>", "mpd_path": "<path>/manifest.mpd", "audio": true, "video": true }`
-- Recorder capabilities: `GET` `/api/record/capabilities`
-  - Response: `{ "audio": true, "video": true }`
 - Recording status: `GET` `/api/record/:streamId`
   - Response: `{ "recording": true }`
 - Stop recording: `DELETE` `/api/record/:streamId`

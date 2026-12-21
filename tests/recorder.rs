@@ -294,17 +294,6 @@ async fn test_record_audio_only_skips_video_and_writes_audio_dash() {
         .build()
         .unwrap();
 
-    let capabilities: serde_json::Value = client
-        .get(format!("http://{addr}/api/record/capabilities"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(capabilities["audio"], true);
-    assert_eq!(capabilities["video"], true);
-
     let url = format!("http://{addr}{}", api::path::record("-"));
     let res = client
         .post(&url)

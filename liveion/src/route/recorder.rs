@@ -14,7 +14,6 @@ use crate::error::AppError;
 
 pub fn route() -> Router<AppState> {
     Router::new()
-        .route("/api/record/capabilities", get(recorder_capabilities))
         .route(
             &api::path::record("{stream}"),
             post(record_stream).get(record_status).delete(stop_record),
@@ -29,17 +28,6 @@ pub fn route() -> Router<AppState> {
         .route("/api/playback/{stream}", get(list_playback_entries))
         .route("/api/record/object/{*path}", get(get_record_object))
 }
-
-#[cfg(feature = "recorder")]
-async fn recorder_capabilities() -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "audio": true, "video": true }))
-}
-
-#[cfg(not(feature = "recorder"))]
-async fn recorder_capabilities() -> crate::result::Result<Response> {
-    Ok(recorder_not_enabled())
-}
-
 #[cfg(feature = "recorder")]
 async fn record_stream(
     State(state): State<AppState>,
