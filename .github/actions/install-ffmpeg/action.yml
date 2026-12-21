@@ -53,10 +53,17 @@ runs:
       shell: bash
       run: |
         brew untap aws/tap 2>/dev/null || true
-        brew install pkg-config libvpx x264 x265 svt-av1 dav1d opus openssl || {
-          brew link --overwrite python@3.15 || true
-          brew install pkg-config libvpx x264 x265 svt-av1 dav1d opus openssl
-        }
+        packages=(pkg-config libvpx x264 x265 svt-av1 dav1d opus openssl)
+        missing=()
+        for package in "${packages[@]}"; do
+          brew list --formula --versions "$package" >/dev/null 2>&1 || missing+=("$package")
+        done
+        if ((${#missing[@]})); then
+          brew install "${missing[@]}" || {
+            brew link --overwrite python@3.15 || true
+            brew install "${missing[@]}"
+          }
+        fi
 
     - name: Expose prebuilt FFmpeg to rsmpeg (macOS)
       if: runner.os == 'macOS'
