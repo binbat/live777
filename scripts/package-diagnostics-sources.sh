@@ -109,7 +109,14 @@ collect_linux_sources() {
         seen+="${key}"$'\n'
         destination=${SOURCE_DIR}/apt/${source_package}/${source_version}
         mkdir -p "${destination}"
-        (cd "${destination}" && apt-get source --download-only "${key}")
+        if ! (cd "${destination}" && apt-get source --download-only "${key}"); then
+            source_version=$(apt-cache showsrc "${source_package}" | sed -n 's/^Version: //p' | head -n 1)
+            [[ -n ${source_version} ]] || { echo "Unable to find an available source version for ${source_package}" >&2; return 1; }
+            key=${source_package}=${source_version}
+            destination=${SOURCE_DIR}/apt/${source_package}/${source_version}
+            mkdir -p "${destination}"
+            (cd "${destination}" && apt-get source --download-only "${key}")
+        fi
         compgen -G "${destination}/*.dsc" >/dev/null || {
             echo "apt-get source produced no .dsc for ${key}" >&2
             return 1
