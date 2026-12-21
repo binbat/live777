@@ -81,6 +81,20 @@ impl std::fmt::Display for UnsupportedVideoCodec {
 
 impl std::error::Error for UnsupportedVideoCodec {}
 
+/// Record start failed because the stream carries an audio track whose codec
+/// the recorder cannot write (supported: Opus). Surfaced as a client error
+/// (400) by the route layer.
+#[derive(Debug)]
+pub struct UnsupportedAudioCodec(pub String);
+
+impl std::fmt::Display for UnsupportedAudioCodec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "audio codec {} is not supported by the recorder", self.0)
+    }
+}
+
+impl std::error::Error for UnsupportedAudioCodec {}
+
 /// Record start failed because the stream does not expose any of the requested
 /// tracks (or timed out waiting for them). Surfaced as 400 by the route layer.
 #[derive(Debug)]
@@ -271,6 +285,9 @@ pub async fn init(manager: Arc<Manager>, cfg: RecorderConfig) {
 /// Stop and finalize the recording task for `stream`, if one is running.
 #[cfg(feature = "recorder")]
 async fn stop_task(stream: &str) {
+    let per_stream = stream_lock(stream);
+    let _stream_guard = per_stream.lock().await;
+
     let task_opt = {
         let mut map = TASKS.write().await;
         map.remove(stream)
@@ -391,6 +408,9 @@ fn should_record(patterns: &[String], stream: &str) -> bool {
 
 /// Stop recording for a given stream if running
 pub async fn stop(stream: String) -> anyhow::Result<()> {
+    let per_stream = stream_lock(&stream);
+    let _stream_guard = per_stream.lock().await;
+
     let task_opt = {
         let mut map = TASKS.write().await;
         map.remove(&stream)

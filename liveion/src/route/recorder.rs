@@ -51,6 +51,8 @@ async fn record_stream(
     .map_err(|e| {
         if let Some(codec_err) = e.downcast_ref::<crate::recorder::UnsupportedVideoCodec>() {
             AppError::BadRequest(codec_err.to_string())
+        } else if let Some(codec_err) = e.downcast_ref::<crate::recorder::UnsupportedAudioCodec>() {
+            AppError::BadRequest(codec_err.to_string())
         } else if let Some(track_err) = e.downcast_ref::<crate::recorder::MissingRequestedTrack>() {
             AppError::BadRequest(track_err.to_string())
         } else if let Some(conflict_err) = e.downcast_ref::<crate::recorder::RecordingConflict>() {
@@ -308,7 +310,11 @@ fn record_object_content_type(path: &str) -> &'static str {
     if path.ends_with(".mpd") {
         "application/dash+xml"
     } else if path.ends_with(".m4s") || path.ends_with(".mp4") {
-        if path.contains("audio_") {
+        let filename = path.rsplit('/').next().unwrap_or(path);
+        if filename.starts_with("a_init")
+            || filename.starts_with("a_seg_")
+            || filename.contains("audio_")
+        {
             "audio/mp4"
         } else {
             "video/mp4"
@@ -320,7 +326,7 @@ fn record_object_content_type(path: &str) -> &'static str {
 
 #[cfg(all(test, feature = "recorder"))]
 mod tests {
-    use super::{BytesRange, parse_bytes_range};
+    use super::{BytesRange, parse_bytes_range, record_object_content_type};
 
     fn satisfiable(value: &str, size: u64) -> std::ops::Range<u64> {
         match parse_bytes_range(value, size) {
@@ -360,5 +366,35 @@ mod tests {
         assert!(parse_bytes_range("bytes=0-1,3-4", 24).is_none());
         assert!(parse_bytes_range("bytes=5", 24).is_none());
         assert!(parse_bytes_range("bytes=0-", 0).is_none());
+    }
+
+    #[test]
+    fn record_object_content_type_matches_segment_names() {
+        assert_eq!(
+            record_object_content_type("s1/1/manifest.mpd"),
+            "application/dash+xml"
+        );
+        assert_eq!(record_object_content_type("s1/1/a_init.m4s"), "audio/mp4");
+        assert_eq!(
+            record_object_content_type("s1/1/a_seg_0001.m4s"),
+            "audio/mp4"
+        );
+        assert_eq!(
+            record_object_content_type("s1/1/audio_seg_0001.m4s"),
+            "audio/mp4"
+        );
+        assert_eq!(record_object_content_type("s1/1/v_init.m4s"), "video/mp4");
+        assert_eq!(
+            record_object_content_type("s1/1/v_seg_0001.m4s"),
+            "video/mp4"
+        );
+        assert_eq!(
+            record_object_content_type("audio_stream/1/v_seg_0001.m4s"),
+            "video/mp4"
+        );
+        assert_eq!(
+            record_object_content_type("s1/1/notes.txt"),
+            "application/octet-stream"
+        );
     }
 }

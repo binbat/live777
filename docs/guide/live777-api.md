@@ -476,7 +476,7 @@ Response: [200]
 
 When the output path does not end in a 10-digit Unix timestamp (for example, a custom `base_dir` without that suffix), `record_id` falls back to the recording start timestamp in seconds, so it is never empty.
 
-- [400] neither `audio` nor `video` is enabled, the stream's video codec is not supported by the recorder when `video: true` (supported video: H264/H265/VP9/AV1), or the stream does not have any requested track.
+- [400] neither `audio` nor `video` is enabled, the stream's video codec is not supported by the recorder when `video: true` (supported video: H264/H265/VP9/AV1), the stream's audio codec is not supported when `audio: true` (supported audio: Opus), or the stream does not have any requested track.
 - [409] the stream is already recording with a different `audio`/`video` selection.
 
 ### Recording Status (by id)

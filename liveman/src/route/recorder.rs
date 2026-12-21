@@ -52,19 +52,8 @@ async fn get_segment(State(state): State<AppState>, Path(path): Path<String>) ->
                 Ok(bytes) => {
                     tracing::info!("Successfully served segment: {}", path);
 
-                    // Determine content type based on file extension
-                    let content_type = if path.ends_with(".mpd") {
-                        "application/dash+xml"
-                    } else if path.ends_with(".m4s") || path.ends_with(".mp4") {
-                        // Heuristic: audio segments and init named with "audio_" prefix
-                        if path.contains("audio_") {
-                            "audio/mp4"
-                        } else {
-                            "video/mp4"
-                        }
-                    } else {
-                        "application/octet-stream"
-                    };
+                    // Determine content type based on file extension and filename prefix
+                    let content_type = record_object_content_type(&path);
 
                     Ok((
                         StatusCode::OK,
@@ -159,6 +148,14 @@ async fn start_record(
     Query(q): Query<StartRecordQuery>,
     body: Option<Json<api::recorder::StartRecordRequest>>,
 ) -> Result<Json<StartRecordResponse>> {
+    // Preserve caller-supplied fields (audio, video, base_dir, and future additions).
+    let mut req_body = body.map(|Json(req)| req).unwrap_or_default();
+    if !req_body.audio && !req_body.video {
+        return Err(crate::error::AppError::BadRequest(
+            "at least one of audio or video must be enabled".to_owned(),
+        ));
+    }
+
     // Choose target server
     let streams = state.storage.stream_all().await;
     let servers = state.storage.get_cluster();
@@ -173,8 +170,6 @@ async fn start_record(
 
     let server = target_server.ok_or(crate::error::AppError::NoAvailableNode)?;
 
-    // Preserve caller-supplied fields (audio, video, base_dir, and future additions).
-    let mut req_body = body.map(|Json(req)| req).unwrap_or_default();
     let requested_ts = crate::utils::timestamp_dir();
     if req_body.base_dir.is_none() {
         let base_prefix = state.config.auto_record.base_prefix.clone();
@@ -304,13 +299,16 @@ async fn stop_record(
                     .send()
                     .await
                 {
-                    Ok(resp) => match resp.json::<serde_json::Value>().await {
-                        Ok(v) => v
-                            .get("recording")
-                            .and_then(|b| b.as_bool())
-                            .unwrap_or(false),
-                        Err(_) => false,
-                    },
+                    Ok(resp) => {
+                        if resp.status().is_success() {
+                            resp.json::<api::recorder::RecordStatusResponse>()
+                                .await
+                                .map(|s| s.recording)
+                                .unwrap_or(false)
+                        } else {
+                            false
+                        }
+                    }
                     Err(_) => false,
                 };
                 if is_recording
@@ -328,4 +326,58 @@ async fn stop_record(
         }
     }
     Ok(Json(serde_json::json!({ "stopped": any_stopped })))
+}
+
+#[cfg(feature = "recorder")]
+fn record_object_content_type(path: &str) -> &'static str {
+    if path.ends_with(".mpd") {
+        "application/dash+xml"
+    } else if path.ends_with(".m4s") || path.ends_with(".mp4") {
+        let filename = path.rsplit('/').next().unwrap_or(path);
+        if filename.starts_with("a_init")
+            || filename.starts_with("a_seg_")
+            || filename.contains("audio_")
+        {
+            "audio/mp4"
+        } else {
+            "video/mp4"
+        }
+    } else {
+        "application/octet-stream"
+    }
+}
+
+#[cfg(all(test, feature = "recorder"))]
+mod tests {
+    use super::record_object_content_type;
+
+    #[test]
+    fn record_object_content_type_matches_segment_names() {
+        assert_eq!(
+            record_object_content_type("s1/1/manifest.mpd"),
+            "application/dash+xml"
+        );
+        assert_eq!(record_object_content_type("s1/1/a_init.m4s"), "audio/mp4");
+        assert_eq!(
+            record_object_content_type("s1/1/a_seg_0001.m4s"),
+            "audio/mp4"
+        );
+        assert_eq!(
+            record_object_content_type("s1/1/audio_seg_0001.m4s"),
+            "audio/mp4"
+        );
+        assert_eq!(record_object_content_type("s1/1/v_init.m4s"), "video/mp4");
+        assert_eq!(
+            record_object_content_type("s1/1/v_seg_0001.m4s"),
+            "video/mp4"
+        );
+        assert_eq!(
+            record_object_content_type("audio_stream/1/v_seg_0001.m4s"),
+            "video/mp4"
+        );
+        assert_eq!(
+            record_object_content_type("s1/1/notes.txt"),
+            "application/octet-stream"
+        );
+    }
 }

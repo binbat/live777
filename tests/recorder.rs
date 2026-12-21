@@ -34,6 +34,16 @@ async fn publish_media_with_audio_gate(
     with_audio: bool,
     audio_enabled: Option<Arc<AtomicBool>>,
 ) -> Arc<dyn PeerConnection> {
+    let audio_codec = with_audio.then_some(("audio/opus", 48_000, 2));
+    publish_media_with_options(addr, codec_mime, audio_codec, audio_enabled).await
+}
+
+async fn publish_media_with_options(
+    addr: &SocketAddr,
+    codec_mime: &str,
+    audio_codec: Option<(&str, u32, u16)>,
+    audio_enabled: Option<Arc<AtomicBool>>,
+) -> Arc<dyn PeerConnection> {
     let gather_complete = Arc::new(Notify::new());
     let publish = livetwo::whip::core::create_publish_peer(
         gather_complete.clone(),
@@ -74,7 +84,8 @@ async fn publish_media_with_audio_gate(
         .await
         .expect("add video track");
     let audio_ssrc = 0x5b5b_5b5b_u32;
-    let audio_track = with_audio.then(|| {
+    let audio_step = audio_codec.map(|(_, clock_rate, _)| (clock_rate / 50).max(1));
+    let audio_track = audio_codec.map(|(audio_mime, clock_rate, channels)| {
         Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
             "recorder-test".to_owned(),
             "recorder-test-audio".to_owned(),
@@ -86,9 +97,9 @@ async fn publish_media_with_audio_gate(
                     ..Default::default()
                 },
                 codec: RTCRtpCodec {
-                    mime_type: "audio/opus".to_owned(),
-                    clock_rate: 48_000,
-                    channels: 2,
+                    mime_type: audio_mime.to_owned(),
+                    clock_rate,
+                    channels,
                     sdp_fmtp_line: String::new(),
                     rtcp_feedback: Vec::new(),
                 },
@@ -151,7 +162,8 @@ async fn publish_media_with_audio_gate(
         }
     }
     let video_payload_type = video_payload_type.expect("negotiated video payload type");
-    let audio_payload_type = with_audio
+    let audio_payload_type = audio_codec
+        .is_some()
         .then(|| audio_payload_type.expect("negotiated audio payload type when audio is enabled"));
 
     let is_h264 = codec_mime.eq_ignore_ascii_case("video/H264");
@@ -234,7 +246,7 @@ async fn publish_media_with_audio_gate(
                     break;
                 }
                 audio_seq = audio_seq.wrapping_add(1);
-                audio_timestamp = audio_timestamp.wrapping_add(960);
+                audio_timestamp = audio_timestamp.wrapping_add(audio_step.unwrap_or(960));
             }
         }
     });
@@ -419,15 +431,7 @@ async fn test_record_captures_late_arriving_audio_track() {
 
     let record_dir = dir.path().join(&recording.record_dir);
     let audio_init = record_dir.join("a_init.m4s");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !audio_init.exists() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for late audio init segment at {}",
-            audio_init.display()
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    wait_for_path(&audio_init, Duration::from_secs(5)).await;
 
     let res = client.delete(&url).send().await.expect("record DELETE");
     assert_eq!(http::StatusCode::OK, res.status());
@@ -459,6 +463,65 @@ async fn test_record_start_rejects_unsupported_video_codec() {
     assert_eq!(http::StatusCode::BAD_REQUEST, res.status());
     let body = res.text().await.unwrap();
     assert!(body.contains("VP8"), "error should name the codec: {body}");
+
+    peer.close().await.expect("close publish peer");
+}
+
+#[tokio::test]
+async fn test_record_start_rejects_unsupported_audio_codec() {
+    let (addr, dir) = start_recorder_liveion().await;
+    let peer =
+        publish_media_with_options(&addr, "video/H264", Some(("audio/G722", 8_000, 0)), None).await;
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .unwrap();
+    let url = format!("http://{addr}{}", api::path::record("-"));
+
+    // Audio-only fails fast and guarantees the G722 on_track has fired before checking audio+video.
+    let res = client
+        .post(&url)
+        .json(&serde_json::json!({ "audio": true, "video": false }))
+        .send()
+        .await
+        .expect("record POST audio-only G722");
+    assert_eq!(http::StatusCode::BAD_REQUEST, res.status());
+    let body = res.text().await.unwrap();
+    assert!(body.contains("G722"), "error should name the codec: {body}");
+
+    // Audio+video also rejects the unsupported audio codec.
+    let res = client
+        .post(&url)
+        .json(&serde_json::json!({ "audio": true, "video": true }))
+        .send()
+        .await
+        .expect("record POST audio+video G722");
+    assert_eq!(http::StatusCode::BAD_REQUEST, res.status());
+    let body = res.text().await.unwrap();
+    assert!(body.contains("G722"), "error should name the codec: {body}");
+
+    // Disabling audio skips G722 and records video only.
+    let res = client
+        .post(&url)
+        .json(&serde_json::json!({ "audio": false, "video": true }))
+        .send()
+        .await
+        .expect("record POST video-only skipping G722");
+    assert_eq!(http::StatusCode::OK, res.status());
+    let recording: api::recorder::StartRecordResponse = res.json().await.unwrap();
+    assert!(!recording.audio);
+    assert!(recording.video);
+
+    let record_dir = dir.path().join(&recording.record_dir);
+    wait_for_path(&record_dir.join("v_init.m4s"), Duration::from_secs(5)).await;
+    let res = client.delete(&url).send().await.expect("record DELETE");
+    assert_eq!(http::StatusCode::OK, res.status());
+
+    let manifest = std::fs::read_to_string(record_dir.join("manifest.mpd")).unwrap();
+    assert!(manifest.contains("contentType=\"video\""));
+    assert!(!manifest.contains("contentType=\"audio\""));
+    assert!(!record_dir.join("a_init.m4s").exists());
 
     peer.close().await.expect("close publish peer");
 }
@@ -547,6 +610,26 @@ async fn test_record_audio_only_skips_video_and_writes_audio_dash() {
     assert!(record_dir.join("a_init.m4s").exists());
     assert!(record_dir.join("a_seg_0001.m4s").exists());
     assert!(!record_dir.join("v_init.m4s").exists());
+
+    for name in ["a_init.m4s", "a_seg_0001.m4s"] {
+        let obj_url = format!(
+            "http://{addr}/api/record/object/{}/{name}",
+            recording.record_dir
+        );
+        let res = client
+            .get(&obj_url)
+            .send()
+            .await
+            .expect("GET audio segment object");
+        assert_eq!(http::StatusCode::OK, res.status());
+        assert_eq!(
+            res.headers()
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("audio/mp4"),
+            "unexpected content-type for {name}"
+        );
+    }
 
     peer.close().await.expect("close publish peer");
 }
@@ -719,7 +802,7 @@ async fn test_record_liveman_forwards_track_selection_status_and_errors() {
 
     let url = format!("http://{liveman_addr}{}", api::path::record("-"));
 
-    // Invalid empty selection forwards 400 from liveion.
+    // Invalid empty selection is rejected locally with 400.
     let res = client
         .post(&url)
         .json(&serde_json::json!({ "audio": false, "video": false }))
@@ -727,6 +810,16 @@ async fn test_record_liveman_forwards_track_selection_status_and_errors() {
         .await
         .expect("liveman record POST disabled");
     assert_eq!(http::StatusCode::BAD_REQUEST, res.status());
+
+    // Empty POST (no body, no Content-Type) defaults to audio+video and forwards VP8 400.
+    let res = client
+        .post(&url)
+        .send()
+        .await
+        .expect("liveman record POST empty body");
+    assert_eq!(http::StatusCode::BAD_REQUEST, res.status());
+    let body = res.text().await.unwrap();
+    assert!(body.contains("VP8"), "error should name the codec: {body}");
 
     // Audio-only selection bypasses VP8 video and succeeds.
     let res = client
@@ -785,6 +878,107 @@ async fn test_record_liveman_forwards_track_selection_status_and_errors() {
     assert_eq!(status["recording"], false);
     assert!(status.get("audio").is_none());
     assert!(status.get("video").is_none());
+
+    peer.close().await.expect("close publish peer");
+}
+
+#[tokio::test]
+async fn test_record_liveman_rotation_preserves_track_selection() {
+    let (node_addr, dir) = start_recorder_liveion_with(|cfg| {
+        cfg.recorder.max_recording_seconds = 0;
+    })
+    .await;
+    let peer = publish_media(&node_addr, "video/VP8", true).await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .unwrap();
+
+    // Start audio-only recording directly on liveion so VP8 video is bypassed.
+    let node_record_url = format!("http://{node_addr}{}", api::path::record("-"));
+    let res = client
+        .post(&node_record_url)
+        .json(&serde_json::json!({ "audio": true, "video": false }))
+        .send()
+        .await
+        .expect("node record POST audio-only");
+    assert_eq!(http::StatusCode::OK, res.status());
+    let first: api::recorder::StartRecordResponse = res.json().await.unwrap();
+    wait_for_path(
+        &dir.path().join(&first.record_dir).join("a_init.m4s"),
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let mut cfg = liveman::config::Config::default();
+    let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let liveman_addr = listener.local_addr().unwrap();
+    cfg.http.listen = liveman_addr;
+    cfg.database.url = "sqlite::memory:".to_string();
+    cfg.auto_record.enabled = true;
+    cfg.auto_record.auto_streams = vec!["-".to_string()];
+    cfg.auto_record.tick_ms = 60_000;
+    cfg.auto_record.max_recording_seconds = 2;
+    cfg.nodes = vec![liveman::config::Node {
+        alias: "node0".to_string(),
+        url: format!("http://{node_addr}"),
+        ..Default::default()
+    }];
+    cfg.validate().unwrap();
+    tokio::spawn(liveman::serve(cfg, listener, common::shutdown_signal()));
+
+    let stream_dir = dir.path().join("-");
+    let audio_session_dirs = |root: &std::path::Path| -> Vec<std::path::PathBuf> {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            return Vec::new();
+        };
+        entries
+            .filter_map(|e| e.ok().map(|entry| entry.path()))
+            .filter(|p| p.is_dir() && p.join("a_init.m4s").exists())
+            .collect()
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while audio_session_dirs(&stream_dir).len() < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for liveman rotated audio-only recording under {}",
+            stream_dir.display()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let liveman_record_url = format!("http://{liveman_addr}{}", api::path::record("-"));
+    let status: serde_json::Value = client
+        .get(&liveman_record_url)
+        .send()
+        .await
+        .expect("liveman record GET after rotation")
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["recording"], true);
+    assert_eq!(status["audio"], true);
+    assert_eq!(status["video"], false);
+
+    let res = client
+        .delete(&liveman_record_url)
+        .send()
+        .await
+        .expect("liveman record DELETE");
+    assert_eq!(http::StatusCode::OK, res.status());
+
+    let dirs = audio_session_dirs(&stream_dir);
+    assert!(dirs.len() >= 2);
+    for session_dir in dirs {
+        let manifest = std::fs::read_to_string(session_dir.join("manifest.mpd")).unwrap();
+        assert!(manifest.contains("contentType=\"audio\""));
+        assert!(!manifest.contains("contentType=\"video\""));
+        assert!(session_dir.join("a_init.m4s").exists());
+        assert!(session_dir.join("a_seg_0001.m4s").exists());
+        assert!(!session_dir.join("v_init.m4s").exists());
+    }
 
     peer.close().await.expect("close publish peer");
 }
