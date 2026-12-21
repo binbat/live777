@@ -48,12 +48,17 @@ async fn record_stream(
         request.video,
     )
     .await
-    .map_err(
-        |e| match e.downcast_ref::<crate::recorder::UnsupportedVideoCodec>() {
-            Some(codec_err) => AppError::BadRequest(codec_err.to_string()),
-            None => AppError::InternalServerError(e),
-        },
-    )?;
+    .map_err(|e| {
+        if let Some(codec_err) = e.downcast_ref::<crate::recorder::UnsupportedVideoCodec>() {
+            AppError::BadRequest(codec_err.to_string())
+        } else if let Some(track_err) = e.downcast_ref::<crate::recorder::MissingRequestedTrack>() {
+            AppError::BadRequest(track_err.to_string())
+        } else if let Some(conflict_err) = e.downcast_ref::<crate::recorder::RecordingConflict>() {
+            AppError::Conflict(conflict_err.to_string())
+        } else {
+            AppError::InternalServerError(e)
+        }
+    })?;
 
     let mpd_path = format!("{}/manifest.mpd", recording.record_dir);
     let record_id_str = if recording.record_id > 0 {

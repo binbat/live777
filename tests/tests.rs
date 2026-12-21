@@ -98,9 +98,13 @@ async fn test_liveion_info() {
     assert!(!body.features.contains(&"cascade".to_string()));
 }
 
-/// `StartRecordRequest` is all-optional, but recording needs at least one
-/// enabled track. Missing and empty bodies reach handler validation, a JSON
-/// Content-Type still demands valid JSON, and other Content-Types stay a 415.
+/// Issue #523: `POST /api/record/{stream}` must accept a missing body —
+/// `StartRecordRequest` defaults to `audio: true, video: true`, so a plain
+/// empty POST is the natural "record with defaults" call. Setting both tracks
+/// to `false` returns 400, a JSON Content-Type still demands valid JSON, and
+/// any other Content-Type stays a 415. The stream does not exist here, so a
+/// request that passed extraction and validation deterministically fails
+/// inside the handler with 500.
 #[cfg(feature = "recorder")]
 #[tokio::test]
 async fn test_record_start_body_handling() {
@@ -115,9 +119,9 @@ async fn test_record_start_body_handling() {
     let client = reqwest::Client::new();
     let url = format!("http://{addr}{}", api::path::record("no-such-stream"));
 
-    // No body, no Content-Type: both tracks default to disabled.
+    // No body, no Content-Type: defaults to audio+video and passes validation.
     let res = client.post(&url).send().await.unwrap();
-    assert_eq!(http::StatusCode::BAD_REQUEST, res.status());
+    assert_eq!(http::StatusCode::INTERNAL_SERVER_ERROR, res.status());
 
     // An explicit empty JSON object takes the same path.
     let res = client
@@ -126,12 +130,21 @@ async fn test_record_start_body_handling() {
         .send()
         .await
         .unwrap();
-    assert_eq!(http::StatusCode::BAD_REQUEST, res.status());
+    assert_eq!(http::StatusCode::INTERNAL_SERVER_ERROR, res.status());
 
-    // An enabled track passes validation and reaches the missing-stream error.
+    // Disabling both tracks is rejected with 400.
     let res = client
         .post(&url)
-        .json(&serde_json::json!({ "audio": true }))
+        .json(&serde_json::json!({ "audio": false, "video": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(http::StatusCode::BAD_REQUEST, res.status());
+
+    // Disabling only one track passes validation and reaches the missing-stream error.
+    let res = client
+        .post(&url)
+        .json(&serde_json::json!({ "video": false }))
         .send()
         .await
         .unwrap();

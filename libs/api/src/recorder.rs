@@ -166,17 +166,31 @@ pub struct PullSegmentsResponse {
     pub last_ts: Option<i64>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Request body to start recording a stream (Live777 node)
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StartRecordRequest {
     /// Optional base directory for storing recordings, e.g. "web-0/2025/05/05"
     pub base_dir: Option<String>,
-    /// Record the audio track. Disabled by default.
-    #[serde(default)]
+    /// Record the audio track. Enabled by default.
+    #[serde(default = "default_true")]
     pub audio: bool,
-    /// Record the video track. Disabled by default.
-    #[serde(default)]
+    /// Record the video track. Enabled by default.
+    #[serde(default = "default_true")]
     pub video: bool,
+}
+
+impl Default for StartRecordRequest {
+    fn default() -> Self {
+        Self {
+            base_dir: None,
+            audio: true,
+            video: true,
+        }
+    }
 }
 
 /// Response body after starting recording

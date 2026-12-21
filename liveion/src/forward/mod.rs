@@ -745,6 +745,11 @@ impl PeerForward {
     }
 
     #[cfg(feature = "recorder")]
+    pub(crate) async fn negotiated_publish_track_counts(&self) -> Option<(usize, usize)> {
+        self.internal.negotiated_publish_track_counts().await
+    }
+
+    #[cfg(feature = "recorder")]
     pub async fn first_video_track(
         &self,
     ) -> Option<Arc<dyn webrtc::media_stream::track_remote::TrackRemote>> {

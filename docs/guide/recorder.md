@@ -152,8 +152,9 @@ enable_virtual_host_style = false
 Requires `recorder` feature.
 
 - Start recording: `POST` `/api/record/:streamId`
-  - Body (optional): `{ "base_dir": "optional/path/prefix", "audio": true, "video": true }` — `audio` and `video` independently enable tracks and both default to `false`; at least one must be enabled. Use `audio: true, video: false` for audio-only recording.
+  - Body (optional): `{ "base_dir": "optional/path/prefix", "audio": true, "video": true }` — the body may be omitted entirely (no `Content-Type` needed). `audio` and `video` independently enable tracks and both default to `true`; at least one must be enabled. Use `audio: true, video: false` for audio-only recording.
   - Response: `{ "id": ":streamId", "record_id": "<unix-timestamp>", "record_dir": "<path>", "mpd_path": "<path>/manifest.mpd", "audio": true, "video": true }`
+  - Errors: `400` if neither track is enabled, if `video: true` on an unsupported video codec, or if the stream lacks any requested track; `409` if the stream is already recording with a different `audio`/`video` selection.
 - Recording status: `GET` `/api/record/:streamId`
   - Response: `{ "recording": true }`
 - Stop recording: `DELETE` `/api/record/:streamId`

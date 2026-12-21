@@ -2,7 +2,7 @@ use glob::Pattern;
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::sync::{RwLock, broadcast};
 use tokio::time::{self, MissedTickBehavior};
@@ -38,6 +38,19 @@ use uploader::UploadManager;
 
 static TASKS: Lazy<RwLock<HashMap<String, RecordingTask>>> =
     Lazy::new(|| RwLock::new(HashMap::new()));
+static STREAM_LOCKS: Lazy<std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> =
+    Lazy::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn stream_lock(stream: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut map = STREAM_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, v| v.strong_count() > 0);
+    if let Some(lock) = map.get(stream).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    map.insert(stream.to_string(), Arc::downgrade(&lock));
+    lock
+}
 
 static STORAGE: Lazy<RwLock<Option<Operator>>> = Lazy::new(|| RwLock::new(None));
 static INDEX: Lazy<RwLock<Option<Arc<RecordingsIndex>>>> = Lazy::new(|| RwLock::new(None));
@@ -67,6 +80,54 @@ impl std::fmt::Display for UnsupportedVideoCodec {
 }
 
 impl std::error::Error for UnsupportedVideoCodec {}
+
+/// Record start failed because the stream does not expose any of the requested
+/// tracks (or timed out waiting for them). Surfaced as 400 by the route layer.
+#[derive(Debug)]
+pub struct MissingRequestedTrack {
+    pub audio: bool,
+    pub video: bool,
+}
+
+impl std::fmt::Display for MissingRequestedTrack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let msg = match (self.audio, self.video) {
+            (true, false) => "stream does not have an audio track to record",
+            (false, true) => "stream does not have a video track to record",
+            _ => "stream does not have any requested media track to record",
+        };
+        write!(f, "{msg}")
+    }
+}
+
+impl std::error::Error for MissingRequestedTrack {}
+
+/// Record start failed because the stream is already recording with a different
+/// audio/video track selection. Surfaced as 409 by the route layer.
+#[derive(Debug)]
+pub struct RecordingConflict {
+    pub stream: String,
+    pub active_audio: bool,
+    pub active_video: bool,
+    pub requested_audio: bool,
+    pub requested_video: bool,
+}
+
+impl std::fmt::Display for RecordingConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "stream {} is already recording with audio={}, video={} (requested audio={}, video={})",
+            self.stream,
+            self.active_audio,
+            self.active_video,
+            self.requested_audio,
+            self.requested_video
+        )
+    }
+}
+
+impl std::error::Error for RecordingConflict {}
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct PlaybackIndexEntry {
@@ -265,11 +326,27 @@ pub async fn start(
     audio: bool,
     video: bool,
 ) -> anyhow::Result<RecordingInfo> {
-    let mut map = TASKS.write().await;
-    if let Some(existing) = map.get(&stream) {
-        tracing::info!("[recorder] stream {} is already recording", stream);
-        return Ok(existing.info.clone());
+    let per_stream = stream_lock(&stream);
+    let _stream_guard = per_stream.lock().await;
+
+    {
+        let map = TASKS.read().await;
+        if let Some(existing) = map.get(&stream) {
+            if existing.info.audio == audio && existing.info.video == video {
+                tracing::info!("[recorder] stream {} is already recording", stream);
+                return Ok(existing.info.clone());
+            }
+            return Err(RecordingConflict {
+                stream,
+                active_audio: existing.info.audio,
+                active_video: existing.info.video,
+                requested_audio: audio,
+                requested_video: video,
+            }
+            .into());
+        }
     }
+
     let uploader = { UPLOADER.read().await.clone() };
     let local_dir = uploader.as_ref().map(|u| u.local_dir());
     let task = RecordingTask::spawn(
@@ -277,7 +354,10 @@ pub async fn start(
     )
     .await?;
     let info = task.info.clone();
-    map.insert(stream.clone(), task);
+    {
+        let mut map = TASKS.write().await;
+        map.insert(stream.clone(), task);
+    }
 
     tracing::info!("[recorder] spawn recording task for {}", stream);
     update_index_on_start(&stream, &info).await;

@@ -4,6 +4,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rtc::rtp_transceiver::rtp_sender::{
@@ -23,6 +24,15 @@ async fn publish_media(
     addr: &SocketAddr,
     codec_mime: &str,
     with_audio: bool,
+) -> Arc<dyn PeerConnection> {
+    publish_media_with_audio_gate(addr, codec_mime, with_audio, None).await
+}
+
+async fn publish_media_with_audio_gate(
+    addr: &SocketAddr,
+    codec_mime: &str,
+    with_audio: bool,
+    audio_enabled: Option<Arc<AtomicBool>>,
 ) -> Arc<dyn PeerConnection> {
     let gather_complete = Arc::new(Notify::new());
     let publish = livetwo::whip::core::create_publish_peer(
@@ -170,7 +180,11 @@ async fn publish_media(
             }
             video_seq = video_seq.wrapping_add(1);
             video_timestamp = video_timestamp.wrapping_add(3000);
-            if let (Some(track), Some(payload_type)) = (&audio_track, audio_payload_type) {
+            if let (Some(track), Some(payload_type)) = (&audio_track, audio_payload_type)
+                && audio_enabled
+                    .as_ref()
+                    .is_none_or(|flag| flag.load(Ordering::Acquire))
+            {
                 let packet = rtc::rtp::packet::Packet {
                     header: rtc::rtp::header::Header {
                         version: 2,
@@ -222,15 +236,153 @@ async fn test_record_start_requires_an_enabled_track() {
     let (addr, _dir) = start_recorder_liveion().await;
     let client = reqwest::Client::new();
     let url = format!("http://{addr}{}", api::path::record("-"));
-    for body in [None, Some(serde_json::json!({}))] {
-        let request = client.post(&url);
-        let response = match body {
-            Some(body) => request.json(&body).send().await.unwrap(),
-            None => request.send().await.unwrap(),
-        };
-        assert_eq!(http::StatusCode::BAD_REQUEST, response.status());
-        assert!(response.text().await.unwrap().contains("audio or video"));
+    let response = client
+        .post(&url)
+        .json(&serde_json::json!({ "audio": false, "video": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(http::StatusCode::BAD_REQUEST, response.status());
+    assert!(response.text().await.unwrap().contains("audio or video"));
+}
+
+#[tokio::test]
+async fn test_record_start_rejects_missing_requested_track() {
+    let (addr, _dir) = start_recorder_liveion().await;
+    let peer = publish_video(&addr, "video/H264").await;
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let url = format!("http://{addr}{}", api::path::record("-"));
+    let res = client
+        .post(&url)
+        .json(&serde_json::json!({ "audio": true, "video": false }))
+        .send()
+        .await
+        .expect("record POST should fail fast");
+    assert_eq!(http::StatusCode::BAD_REQUEST, res.status());
+    let body = res.text().await.unwrap();
+    assert!(
+        body.contains("audio track"),
+        "error should explain missing audio track: {body}"
+    );
+
+    // Must not leave the stream marked as recording or block status queries.
+    let status: serde_json::Value = client
+        .get(&url)
+        .send()
+        .await
+        .expect("record status GET")
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["recording"], false);
+
+    peer.close().await.expect("close publish peer");
+}
+
+#[tokio::test]
+async fn test_record_start_conflict_on_mismatched_tracks() {
+    let (addr, _dir) = start_recorder_liveion().await;
+    let peer = publish_media(&addr, "video/H264", true).await;
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .unwrap();
+    let url = format!("http://{addr}{}", api::path::record("-"));
+
+    let res = client
+        .post(&url)
+        .json(&serde_json::json!({ "audio": true, "video": false }))
+        .send()
+        .await
+        .expect("record POST audio-only");
+    assert_eq!(http::StatusCode::OK, res.status());
+    let first: api::recorder::StartRecordResponse = res.json().await.unwrap();
+    assert!(first.audio);
+    assert!(!first.video);
+
+    // Same track selection is idempotent.
+    let res = client
+        .post(&url)
+        .json(&serde_json::json!({ "audio": true, "video": false }))
+        .send()
+        .await
+        .expect("record POST same tracks");
+    assert_eq!(http::StatusCode::OK, res.status());
+    let second: api::recorder::StartRecordResponse = res.json().await.unwrap();
+    assert_eq!(first.record_id, second.record_id);
+
+    // Default (audio+video) conflicts with active audio-only recording.
+    let res = client
+        .post(&url)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .expect("record POST default tracks");
+    assert_eq!(http::StatusCode::CONFLICT, res.status());
+
+    // Video-only also conflicts with active audio-only recording.
+    let res = client
+        .post(&url)
+        .json(&serde_json::json!({ "audio": false, "video": true }))
+        .send()
+        .await
+        .expect("record POST video-only");
+    assert_eq!(http::StatusCode::CONFLICT, res.status());
+
+    let res = client.delete(&url).send().await.expect("record DELETE");
+    assert_eq!(http::StatusCode::OK, res.status());
+
+    peer.close().await.expect("close publish peer");
+}
+
+#[tokio::test]
+async fn test_record_captures_late_arriving_audio_track() {
+    let (addr, dir) = start_recorder_liveion().await;
+    let audio_enabled = Arc::new(AtomicBool::new(false));
+    let peer =
+        publish_media_with_audio_gate(&addr, "video/H264", true, Some(audio_enabled.clone())).await;
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .unwrap();
+    let url = format!("http://{addr}{}", api::path::record("-"));
+
+    // Start with empty body (default audio+video). Only video RTP is flowing so far.
+    let res = client.post(&url).send().await.expect("record POST");
+    assert_eq!(http::StatusCode::OK, res.status());
+    let recording: api::recorder::StartRecordResponse = res.json().await.unwrap();
+    assert!(recording.audio);
+    assert!(recording.video);
+
+    // Now let Opus audio packets flow so audio on_track fires after recording started.
+    audio_enabled.store(true, Ordering::Release);
+
+    let record_dir = dir.path().join(&recording.record_dir);
+    let audio_init = record_dir.join("a_init.m4s");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !audio_init.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for late audio init segment at {}",
+            audio_init.display()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
+
+    let res = client.delete(&url).send().await.expect("record DELETE");
+    assert_eq!(http::StatusCode::OK, res.status());
+
+    let manifest = std::fs::read_to_string(record_dir.join("manifest.mpd")).unwrap();
+    assert!(audio_init.exists());
+    assert!(manifest.contains("contentType=\"audio\""));
+
+    peer.close().await.expect("close publish peer");
 }
 
 /// Issue #524: a stream whose video codec the recorder cannot write must fail

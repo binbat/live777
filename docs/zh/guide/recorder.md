@@ -152,8 +152,9 @@ enable_virtual_host_style = false
 需要启用 `recorder` 特性。
 
 - 启动录制: `POST` `/api/record/:streamId`
-  - 请求体（可选）: `{ "base_dir": "optional/path/prefix", "audio": true, "video": true }` —— `audio` 和 `video` 分别启用音轨和视频轨，默认均为 `false`，至少启用一项；仅录音频时使用 `audio: true, video: false`。
+  - 请求体（可选）: `{ "base_dir": "optional/path/prefix", "audio": true, "video": true }` —— 请求体可完全省略（无需 `Content-Type`）。`audio` 和 `video` 分别启用音轨和视频轨，默认均为 `true`，至少启用一项；仅录音频时使用 `audio: true, video: false`。
   - 响应: `{ "id": ":streamId", "record_id": "<10位Unix时间戳>", "record_dir": "<path>", "mpd_path": "<path>/manifest.mpd", "audio": true, "video": true }`
+  - 错误码：`400`（未启用任何轨道、在不支持的视频编码上设置 `video: true`，或流不包含所请求的轨道）；`409`（流已在录制中且 `audio`/`video` 选择不同）。
 - 录制状态: `GET` `/api/record/:streamId`
   - 响应: `{ "recording": true }`
 - 停止录制: `DELETE` `/api/record/:streamId`
