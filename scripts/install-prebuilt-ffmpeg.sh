@@ -36,6 +36,9 @@ URL=${FFMPEG_ARCHIVE_URL:-"https://github.com/binbat/repo/releases/download/rele
 DOWNLOAD_DIR=$(mktemp -d)
 trap 'rm -rf "${DOWNLOAD_DIR}"' EXIT
 
+if [[ ${PLATFORM} == windows ]] && command -v cygpath >/dev/null 2>&1; then
+    DESTINATION=$(cygpath -u "${DESTINATION}")
+fi
 curl --fail --location --retry 3 --silent --show-error --output "${DOWNLOAD_DIR}/${ARCHIVE}" "${URL}"
 mkdir -p "${DESTINATION}"
 tar -xzf "${DOWNLOAD_DIR}/${ARCHIVE}" -C "${DESTINATION}"
