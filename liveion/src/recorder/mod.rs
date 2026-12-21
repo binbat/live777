@@ -49,6 +49,8 @@ pub struct RecordingInfo {
     pub record_dir: String,
     pub record_id: i64,
     pub start_ts_micros: i64,
+    pub audio: bool,
+    pub video: bool,
 }
 
 /// Record start failed because the stream carries a video track whose codec
@@ -155,7 +157,8 @@ pub async fn init(manager: Arc<Manager>, cfg: RecorderConfig) {
                         continue;
                     }
                     if should_record(&cfg_for_events.auto_streams, &stream)
-                        && let Err(e) = start(manager_clone.clone(), stream.clone(), None).await
+                        && let Err(e) =
+                            start(manager_clone.clone(), stream.clone(), None, true, true).await
                     {
                         tracing::error!("[recorder] start failed: {}", e);
                     }
@@ -165,7 +168,8 @@ pub async fn init(manager: Arc<Manager>, cfg: RecorderConfig) {
                     // (virtual source started or a publisher attached).
                     if manager_clone.is_on_demand_stream(&stream)
                         && should_record(&cfg_for_events.auto_streams, &stream)
-                        && let Err(e) = start(manager_clone.clone(), stream.clone(), None).await
+                        && let Err(e) =
+                            start(manager_clone.clone(), stream.clone(), None, true, true).await
                     {
                         tracing::error!("[recorder] start failed: {}", e);
                     }
@@ -246,7 +250,7 @@ async fn reconcile(manager: &Arc<Manager>, cfg: &RecorderConfig) {
             continue;
         }
         if should_record(&cfg.auto_streams, &stream.id)
-            && let Err(e) = start(manager.clone(), stream.id.clone(), None).await
+            && let Err(e) = start(manager.clone(), stream.id.clone(), None, true, true).await
         {
             tracing::error!("[recorder] start failed: {}", e);
         }
@@ -258,6 +262,8 @@ pub async fn start(
     manager: Arc<Manager>,
     stream: String,
     base_dir: Option<String>,
+    audio: bool,
+    video: bool,
 ) -> anyhow::Result<RecordingInfo> {
     let mut map = TASKS.write().await;
     if let Some(existing) = map.get(&stream) {
@@ -266,7 +272,10 @@ pub async fn start(
     }
     let uploader = { UPLOADER.read().await.clone() };
     let local_dir = uploader.as_ref().map(|u| u.local_dir());
-    let task = RecordingTask::spawn(manager, &stream, base_dir, uploader, local_dir).await?;
+    let task = RecordingTask::spawn(
+        manager, &stream, base_dir, audio, video, uploader, local_dir,
+    )
+    .await?;
     let info = task.info.clone();
     map.insert(stream.clone(), task);
 
@@ -548,12 +557,17 @@ async fn rotation_loop(manager: Arc<Manager>, cfg: Arc<RecorderConfig>) {
 #[cfg(feature = "recorder")]
 async fn enforce_max_duration(manager: Arc<Manager>, max_seconds: u64) -> anyhow::Result<()> {
     let max_duration = Duration::from_secs(max_seconds);
-    let candidates: Vec<(String, Option<String>)> = {
+    let candidates: Vec<(String, Option<String>, bool, bool)> = {
         let map = TASKS.read().await;
         map.iter()
             .filter_map(|(stream, task)| {
                 if task.has_exceeded(max_duration) {
-                    Some((stream.clone(), task.next_rotation_base_dir()))
+                    Some((
+                        stream.clone(),
+                        task.next_rotation_base_dir(),
+                        task.info.audio,
+                        task.info.video,
+                    ))
                 } else {
                     None
                 }
@@ -571,7 +585,7 @@ async fn enforce_max_duration(manager: Arc<Manager>, max_seconds: u64) -> anyhow
         max_seconds
     );
 
-    for (stream, _) in &candidates {
+    for (stream, _, _, _) in &candidates {
         if let Err(e) = stop(stream.clone()).await {
             tracing::error!(
                 "[recorder] failed to stop stream {} during rotation: {}",
@@ -581,8 +595,8 @@ async fn enforce_max_duration(manager: Arc<Manager>, max_seconds: u64) -> anyhow
         }
     }
 
-    for (stream, base_dir) in candidates {
-        if let Err(e) = start(manager.clone(), stream.clone(), base_dir).await {
+    for (stream, base_dir, audio, video) in candidates {
+        if let Err(e) = start(manager.clone(), stream.clone(), base_dir, audio, video).await {
             tracing::error!(
                 "[recorder] failed to restart stream {} during rotation: {}",
                 stream,

@@ -98,16 +98,12 @@ async fn test_liveion_info() {
     assert!(!body.features.contains(&"cascade".to_string()));
 }
 
-/// Issue #523: `POST /api/record/{stream}` must accept a missing body —
-/// `StartRecordRequest` is all-optional, so a plain empty POST is the
-/// natural "record with defaults" call. Extraction contract: no
-/// Content-Type falls back to the default body, a JSON Content-Type still
-/// demands valid JSON, and any other Content-Type stays a 415. The stream
-/// does not exist here, so a request that passed extraction deterministically
-/// fails inside the handler with 500 — a 4xx means the extractor rejected it.
+/// `StartRecordRequest` is all-optional, but recording needs at least one
+/// enabled track. Missing and empty bodies reach handler validation, a JSON
+/// Content-Type still demands valid JSON, and other Content-Types stay a 415.
 #[cfg(feature = "recorder")]
 #[tokio::test]
-async fn test_record_start_accepts_missing_body() {
+async fn test_record_start_body_handling() {
     let cfg = liveion::config::Config::default();
     let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
         .await
@@ -119,14 +115,23 @@ async fn test_record_start_accepts_missing_body() {
     let client = reqwest::Client::new();
     let url = format!("http://{addr}{}", api::path::record("no-such-stream"));
 
-    // No body, no Content-Type: must not die at the extractor with 415.
+    // No body, no Content-Type: both tracks default to disabled.
     let res = client.post(&url).send().await.unwrap();
-    assert_eq!(http::StatusCode::INTERNAL_SERVER_ERROR, res.status());
+    assert_eq!(http::StatusCode::BAD_REQUEST, res.status());
 
     // An explicit empty JSON object takes the same path.
     let res = client
         .post(&url)
         .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(http::StatusCode::BAD_REQUEST, res.status());
+
+    // An enabled track passes validation and reaches the missing-stream error.
+    let res = client
+        .post(&url)
+        .json(&serde_json::json!({ "audio": true }))
         .send()
         .await
         .unwrap();

@@ -525,7 +525,11 @@ async fn do_auto_record_check(mut state: AppState) -> Result<()> {
                     } else {
                         Some(format!("{base_prefix}/{requested_ts}"))
                     };
-                    let body = api::recorder::StartRecordRequest { base_dir };
+                    let body = api::recorder::StartRecordRequest {
+                        base_dir,
+                        audio: true,
+                        video: true,
+                    };
                     let start_url = format!("{}{}", server.url, api::path::record(&stream_id));
                     let resp = state
                         .client
@@ -864,6 +868,8 @@ async fn do_auto_record_rotate(mut state: AppState) -> Result<()> {
             let url = format!("{}{}", server.url, api::path::record(stream_id));
             let body = api::recorder::StartRecordRequest {
                 base_dir: base_dir.clone(),
+                audio: true,
+                video: true,
             };
             let resp = state
                 .client

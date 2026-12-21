@@ -8,7 +8,7 @@ liveion 的 Recorder 是一个可选功能，用于将实时流自动录制为 M
 | ---------------- | -------------------- | ------------ |
 | `Fragmented MP4` | `H264`, `H265`, `VP9`, `AV1` | `Opus`       |
 
-**Recorder 暂不支持 `VP8` 编码，因为 `VP8` 需要 `WebM` 容器。**对视频编码不受支持的流启动录制会立即返回 `400 Bad Request`，而不是静默地录出无视频的会话。
+**Recorder 暂不支持 `VP8` 编码，因为 `VP8` 需要 `WebM` 容器。**对视频编码不受支持的流设置 `video: true` 启动录制会立即返回 `400 Bad Request`，而不是静默地录出无视频的会话。设置 `video: false` 会跳过视频轨，仍可录制流中的 Opus 音频。
 
 ## Liveman 集成 {#liveman}
 
@@ -152,8 +152,10 @@ enable_virtual_host_style = false
 需要启用 `recorder` 特性。
 
 - 启动录制: `POST` `/api/record/:streamId`
-  - 请求体（可选）: `{ "base_dir": "optional/path/prefix" }` —— 请求体可完全省略（无需 `Content-Type`）
-  - 响应: `{ "id": ":streamId", "record_id": "<10位Unix时间戳>", "record_dir": "<path>", "mpd_path": "<path>/manifest.mpd" }`
+  - 请求体（可选）: `{ "base_dir": "optional/path/prefix", "audio": true, "video": true }` —— `audio` 和 `video` 分别启用音轨和视频轨，默认均为 `false`，至少启用一项；仅录音频时使用 `audio: true, video: false`。
+  - 响应: `{ "id": ":streamId", "record_id": "<10位Unix时间戳>", "record_dir": "<path>", "mpd_path": "<path>/manifest.mpd", "audio": true, "video": true }`
+- 录制能力: `GET` `/api/record/capabilities`
+  - 响应: `{ "audio": true, "video": true }`
 - 录制状态: `GET` `/api/record/:streamId`
   - 响应: `{ "recording": true }`
 - 停止录制: `DELETE` `/api/record/:streamId`

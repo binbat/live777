@@ -44,6 +44,8 @@ impl RecordingTask {
         manager: Arc<Manager>,
         stream: &str,
         path_prefix_override: Option<String>,
+        record_audio: bool,
+        record_video: bool,
         uploader: Option<Arc<crate::recorder::uploader::UploadManager>>,
         local_dir: Option<String>,
     ) -> Result<Self> {
@@ -143,23 +145,24 @@ impl RecordingTask {
         let mut audio_receiver_opt = None;
 
         loop {
-            if video_track_info_opt.is_none() {
+            if record_video && video_track_info_opt.is_none() {
                 video_track_info_opt = forward.first_video_track_info().await;
                 if let Some(info) = video_track_info_opt.as_ref() {
                     codec_mime_opt = Some(info.codec_mime.clone());
                 }
             }
 
-            if video_track_info_opt.is_some() && video_receiver_opt.is_none() {
+            if record_video && video_track_info_opt.is_some() && video_receiver_opt.is_none() {
                 video_receiver_opt = forward.subscribe_video_rtp().await;
             }
 
-            if audio_receiver_opt.is_none() {
+            if record_audio && audio_receiver_opt.is_none() {
                 audio_receiver_opt = forward.subscribe_audio_rtp().await;
             }
 
-            let have_video = codec_mime_opt.is_some() && video_receiver_opt.is_some();
-            let have_audio = audio_receiver_opt.is_some();
+            let have_video =
+                record_video && codec_mime_opt.is_some() && video_receiver_opt.is_some();
+            let have_audio = record_audio && audio_receiver_opt.is_some();
 
             if have_video || have_audio {
                 break;
@@ -366,7 +369,7 @@ impl RecordingTask {
                         }
                     },
 
-                    change = track_change_rx.recv(), if (video_rx_opt.is_none() || (had_audio && audio_rx_opt.is_none())) && !track_change_closed => {
+                    change = track_change_rx.recv(), if ((record_video && video_rx_opt.is_none()) || (had_audio && audio_rx_opt.is_none())) && !track_change_closed => {
                         if matches!(change, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
                             track_change_closed = true;
                             if video_rx_opt.is_none() && audio_rx_opt.is_none() {
@@ -375,7 +378,7 @@ impl RecordingTask {
                             continue;
                         }
 
-                        if codec_mime_opt.is_none() {
+                        if record_video && codec_mime_opt.is_none() {
                             if let Some(info) = forward_clone.first_video_track_info().await {
                                 codec_mime_opt = Some(info.codec_mime);
                             }
@@ -395,7 +398,8 @@ impl RecordingTask {
                             }
                         }
 
-                        if codec_mime_opt.is_some()
+                        if record_video
+                            && codec_mime_opt.is_some()
                             && video_rx_opt.is_none()
                             && let Some(rx) = forward_clone.subscribe_video_rtp().await
                         {
@@ -500,6 +504,8 @@ impl RecordingTask {
             record_dir: path_prefix,
             record_id,
             start_ts_micros: Utc::now().timestamp_micros(),
+            audio: record_audio,
+            video: record_video,
         };
 
         Ok(Self {

@@ -179,7 +179,11 @@ async fn start_record(
         Some(format!("{base_prefix}/{requested_ts}"))
     };
 
-    let body = api::recorder::StartRecordRequest { base_dir };
+    let body = api::recorder::StartRecordRequest {
+        base_dir,
+        audio: true,
+        video: true,
+    };
     let url = format!("{}{}", server.url, api::path::record(&stream));
     let resp = state
         .client

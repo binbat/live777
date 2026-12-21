@@ -17,10 +17,13 @@ use webrtc::peer_connection::{PeerConnection, RTCSessionDescription};
 
 mod common;
 
-/// Publish a single video track with the given codec MIME and pump synthetic
-/// RTP (never a valid bitstream — only the track metadata matters here),
-/// returning once the peer is connected and media is flowing.
-async fn publish_video(addr: &SocketAddr, codec_mime: &str) -> Arc<dyn PeerConnection> {
+/// Publish video and optional Opus audio with synthetic RTP, returning once
+/// the peer is connected and media is flowing.
+async fn publish_media(
+    addr: &SocketAddr,
+    codec_mime: &str,
+    with_audio: bool,
+) -> Arc<dyn PeerConnection> {
     let gather_complete = Arc::new(Notify::new());
     let publish = livetwo::whip::core::create_publish_peer(
         gather_complete.clone(),
@@ -35,28 +38,59 @@ async fn publish_video(addr: &SocketAddr, codec_mime: &str) -> Arc<dyn PeerConne
     .expect("create publish peer");
     let peer = publish.peer.clone();
 
-    let ssrc = 0x5a5a_5a5a_u32;
-    let track: Arc<dyn TrackLocal> = Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
-        "recorder-test".to_owned(),
-        "recorder-test-video".to_owned(),
-        "recorder-test-video".to_owned(),
-        RtpCodecKind::Video,
-        vec![RTCRtpEncodingParameters {
-            rtp_coding_parameters: RTCRtpCodingParameters {
-                ssrc: Some(ssrc),
+    let video_ssrc = 0x5a5a_5a5a_u32;
+    let video_track: Arc<dyn TrackLocal> =
+        Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
+            "recorder-test".to_owned(),
+            "recorder-test-video".to_owned(),
+            "recorder-test-video".to_owned(),
+            RtpCodecKind::Video,
+            vec![RTCRtpEncodingParameters {
+                rtp_coding_parameters: RTCRtpCodingParameters {
+                    ssrc: Some(video_ssrc),
+                    ..Default::default()
+                },
+                codec: RTCRtpCodec {
+                    mime_type: codec_mime.to_owned(),
+                    clock_rate: 90_000,
+                    channels: 0,
+                    sdp_fmtp_line: String::new(),
+                    rtcp_feedback: Vec::new(),
+                },
                 ..Default::default()
-            },
-            codec: RTCRtpCodec {
-                mime_type: codec_mime.to_owned(),
-                clock_rate: 90_000,
-                channels: 0,
-                sdp_fmtp_line: String::new(),
-                rtcp_feedback: Vec::new(),
-            },
-            ..Default::default()
-        }],
-    )));
-    peer.add_track(track.clone()).await.expect("add track");
+            }],
+        )));
+    peer.add_track(video_track.clone())
+        .await
+        .expect("add video track");
+    let audio_ssrc = 0x5b5b_5b5b_u32;
+    let audio_track = with_audio.then(|| {
+        Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
+            "recorder-test".to_owned(),
+            "recorder-test-audio".to_owned(),
+            "recorder-test-audio".to_owned(),
+            RtpCodecKind::Audio,
+            vec![RTCRtpEncodingParameters {
+                rtp_coding_parameters: RTCRtpCodingParameters {
+                    ssrc: Some(audio_ssrc),
+                    ..Default::default()
+                },
+                codec: RTCRtpCodec {
+                    mime_type: "audio/opus".to_owned(),
+                    clock_rate: 48_000,
+                    channels: 2,
+                    sdp_fmtp_line: String::new(),
+                    rtcp_feedback: Vec::new(),
+                },
+                ..Default::default()
+            }],
+        )))
+    });
+    if let Some(track) = &audio_track {
+        peer.add_track(track.clone())
+            .await
+            .expect("add audio track");
+    }
 
     let offer = peer.create_offer(None).await.expect("create offer");
     peer.set_local_description(offer)
@@ -91,23 +125,31 @@ async fn publish_video(addr: &SocketAddr, codec_mime: &str) -> Arc<dyn PeerConne
     .await
     .expect("publish peer did not connect");
 
-    // The answer may have remapped the dynamic payload type; write packets
-    // with the negotiated one.
-    let mut payload_type = None;
+    // The answer may have remapped the dynamic payload types.
+    let mut video_payload_type = None;
+    let mut audio_payload_type = None;
     for sender in peer.get_senders().await {
+        let kind = sender.track().kind().await;
         if let Ok(params) = sender.get_parameters().await
             && let Some(codec) = params.rtp_parameters.codecs.first()
         {
-            payload_type = Some(codec.payload_type);
+            match kind {
+                RtpCodecKind::Video => video_payload_type = Some(codec.payload_type),
+                RtpCodecKind::Audio => audio_payload_type = Some(codec.payload_type),
+                _ => {}
+            }
         }
     }
-    let payload_type = payload_type.expect("negotiated payload type");
+    let video_payload_type = video_payload_type.expect("negotiated video payload type");
+    let audio_payload_type = with_audio
+        .then(|| audio_payload_type.expect("negotiated audio payload type when audio is enabled"));
 
-    // Pump synthetic RTP so the server-side track fires on_track; the
-    // payload is never decoded by these tests.
+    // Pump synthetic RTP so the server-side tracks fire on_track.
     tokio::spawn(async move {
-        let mut seq: u16 = 0;
-        let mut timestamp: u32 = 0;
+        let mut video_seq: u16 = 0;
+        let mut video_timestamp: u32 = 0;
+        let mut audio_seq: u16 = 0;
+        let mut audio_timestamp: u32 = 0;
         let mut interval = tokio::time::interval(Duration::from_millis(20));
         loop {
             interval.tick().await;
@@ -115,24 +157,46 @@ async fn publish_video(addr: &SocketAddr, codec_mime: &str) -> Arc<dyn PeerConne
                 header: rtc::rtp::header::Header {
                     version: 2,
                     marker: true,
-                    payload_type,
-                    sequence_number: seq,
-                    timestamp,
-                    ssrc,
+                    payload_type: video_payload_type,
+                    sequence_number: video_seq,
+                    timestamp: video_timestamp,
+                    ssrc: video_ssrc,
                     ..Default::default()
                 },
                 payload: vec![0u8; 1000].into(),
             };
-            if track.write_rtp(packet).await.is_err() {
-                // The peer is closing; the test drives teardown.
+            if video_track.write_rtp(packet).await.is_err() {
                 break;
             }
-            seq = seq.wrapping_add(1);
-            timestamp = timestamp.wrapping_add(3000);
+            video_seq = video_seq.wrapping_add(1);
+            video_timestamp = video_timestamp.wrapping_add(3000);
+            if let (Some(track), Some(payload_type)) = (&audio_track, audio_payload_type) {
+                let packet = rtc::rtp::packet::Packet {
+                    header: rtc::rtp::header::Header {
+                        version: 2,
+                        marker: true,
+                        payload_type,
+                        sequence_number: audio_seq,
+                        timestamp: audio_timestamp,
+                        ssrc: audio_ssrc,
+                        ..Default::default()
+                    },
+                    payload: vec![0xf8, 0xff, 0xfe].into(),
+                };
+                if track.write_rtp(packet).await.is_err() {
+                    break;
+                }
+                audio_seq = audio_seq.wrapping_add(1);
+                audio_timestamp = audio_timestamp.wrapping_add(960);
+            }
         }
     });
 
     peer
+}
+
+async fn publish_video(addr: &SocketAddr, codec_mime: &str) -> Arc<dyn PeerConnection> {
+    publish_media(addr, codec_mime, false).await
 }
 
 /// Start liveion with the recorder writing into a temporary directory.
@@ -153,6 +217,22 @@ async fn start_recorder_liveion() -> (SocketAddr, tempfile::TempDir) {
     (addr, dir)
 }
 
+#[tokio::test]
+async fn test_record_start_requires_an_enabled_track() {
+    let (addr, _dir) = start_recorder_liveion().await;
+    let client = reqwest::Client::new();
+    let url = format!("http://{addr}{}", api::path::record("-"));
+    for body in [None, Some(serde_json::json!({}))] {
+        let request = client.post(&url);
+        let response = match body {
+            Some(body) => request.json(&body).send().await.unwrap(),
+            None => request.send().await.unwrap(),
+        };
+        assert_eq!(http::StatusCode::BAD_REQUEST, response.status());
+        assert!(response.text().await.unwrap().contains("audio or video"));
+    }
+}
+
 /// Issue #524: a stream whose video codec the recorder cannot write must fail
 /// fast with 400 instead of being accepted and silently recorded audio-only.
 #[tokio::test]
@@ -166,6 +246,7 @@ async fn test_record_start_rejects_unsupported_video_codec() {
         .unwrap();
     let res = client
         .post(format!("http://{addr}{}", api::path::record("-")))
+        .json(&serde_json::json!({ "audio": true, "video": true }))
         .send()
         .await
         .expect("record POST");
@@ -187,11 +268,65 @@ async fn test_record_start_accepts_supported_video_codec() {
         .build()
         .unwrap();
     let url = format!("http://{addr}{}", api::path::record("-"));
-    let res = client.post(&url).send().await.expect("record POST");
+    let res = client
+        .post(&url)
+        .json(&serde_json::json!({ "audio": false, "video": true }))
+        .send()
+        .await
+        .expect("record POST");
     assert_eq!(http::StatusCode::OK, res.status());
+    let recording: api::recorder::StartRecordResponse = res.json().await.unwrap();
+    assert!(!recording.audio);
+    assert!(recording.video);
 
     let res = client.delete(&url).send().await.expect("record DELETE");
     assert_eq!(http::StatusCode::OK, res.status());
+
+    peer.close().await.expect("close publish peer");
+}
+
+#[tokio::test]
+async fn test_record_audio_only_skips_video_and_writes_audio_dash() {
+    let (addr, dir) = start_recorder_liveion().await;
+    let peer = publish_media(&addr, "video/VP8", true).await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .unwrap();
+
+    let capabilities: serde_json::Value = client
+        .get(format!("http://{addr}/api/record/capabilities"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(capabilities["audio"], true);
+    assert_eq!(capabilities["video"], true);
+
+    let url = format!("http://{addr}{}", api::path::record("-"));
+    let res = client
+        .post(&url)
+        .json(&serde_json::json!({ "audio": true, "video": false }))
+        .send()
+        .await
+        .expect("record POST");
+    assert_eq!(http::StatusCode::OK, res.status());
+    let recording: api::recorder::StartRecordResponse = res.json().await.unwrap();
+    assert!(recording.audio);
+    assert!(!recording.video);
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let res = client.delete(&url).send().await.expect("record DELETE");
+    assert_eq!(http::StatusCode::OK, res.status());
+
+    let record_dir = dir.path().join(&recording.record_dir);
+    let manifest = std::fs::read_to_string(record_dir.join("manifest.mpd")).unwrap();
+    assert!(manifest.contains("contentType=\"audio\""));
+    assert!(!manifest.contains("contentType=\"video\""));
+    assert!(record_dir.join("a_init.m4s").exists());
+    assert!(!record_dir.join("v_init.m4s").exists());
 
     peer.close().await.expect("close publish peer");
 }

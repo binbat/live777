@@ -14,6 +14,7 @@ use crate::error::AppError;
 
 pub fn route() -> Router<AppState> {
     Router::new()
+        .route("/api/record/capabilities", get(recorder_capabilities))
         .route(
             &api::path::record("{stream}"),
             post(record_stream).get(record_status).delete(stop_record),
@@ -28,21 +29,43 @@ pub fn route() -> Router<AppState> {
         .route("/api/playback/{stream}", get(list_playback_entries))
         .route("/api/record/object/{*path}", get(get_record_object))
 }
+
+#[cfg(feature = "recorder")]
+async fn recorder_capabilities() -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "audio": true, "video": true }))
+}
+
+#[cfg(not(feature = "recorder"))]
+async fn recorder_capabilities() -> crate::result::Result<Response> {
+    Ok(recorder_not_enabled())
+}
+
 #[cfg(feature = "recorder")]
 async fn record_stream(
     State(state): State<AppState>,
     Path(stream): Path<String>,
     body: Option<Json<api::recorder::StartRecordRequest>>,
 ) -> crate::result::Result<Response<String>> {
-    let base_dir = body.and_then(|Json(req)| req.base_dir);
-    let recording = crate::recorder::start(state.stream_manager.clone(), stream.clone(), base_dir)
-        .await
-        .map_err(
-            |e| match e.downcast_ref::<crate::recorder::UnsupportedVideoCodec>() {
-                Some(codec_err) => AppError::BadRequest(codec_err.to_string()),
-                None => AppError::InternalServerError(e),
-            },
-        )?;
+    let request = body.map(|Json(request)| request).unwrap_or_default();
+    if !request.audio && !request.video {
+        return Err(AppError::BadRequest(
+            "at least one of audio or video must be enabled".to_owned(),
+        ));
+    }
+    let recording = crate::recorder::start(
+        state.stream_manager.clone(),
+        stream.clone(),
+        request.base_dir,
+        request.audio,
+        request.video,
+    )
+    .await
+    .map_err(
+        |e| match e.downcast_ref::<crate::recorder::UnsupportedVideoCodec>() {
+            Some(codec_err) => AppError::BadRequest(codec_err.to_string()),
+            None => AppError::InternalServerError(e),
+        },
+    )?;
 
     let mpd_path = format!("{}/manifest.mpd", recording.record_dir);
     let record_id_str = if recording.record_id > 0 {
@@ -56,6 +79,8 @@ async fn record_stream(
         record_id: record_id_str,
         record_dir: recording.record_dir,
         mpd_path,
+        audio: recording.audio,
+        video: recording.video,
     };
     match serde_json::to_string(&resp) {
         Ok(json_body) => Ok(Response::builder().status(StatusCode::OK).body(json_body)?),

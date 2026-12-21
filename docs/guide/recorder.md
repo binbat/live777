@@ -8,7 +8,7 @@ The Recorder in liveion is an optional feature that automatically records live s
 | ---------------- | -------------------- | ------------ |
 | `Fragmented MP4` | `H264`, `H265`, `VP9`, `AV1` | `Opus`       |
 
-**Recorder does not support the `VP8` codec because `VP8` requires a `WebM` container.** Starting a recording on a stream whose video codec is unsupported fails fast with `400 Bad Request` instead of silently recording without video.
+**Recorder does not support the `VP8` codec because `VP8` requires a `WebM` container.** Starting a recording with `video: true` on a stream whose video codec is unsupported fails fast with `400 Bad Request` instead of silently recording without video. Setting `video: false` skips the video track and can still record the stream's Opus audio.
 
 ## Liveman Integration {#liveman}
 
@@ -152,8 +152,10 @@ enable_virtual_host_style = false
 Requires `recorder` feature.
 
 - Start recording: `POST` `/api/record/:streamId`
-  - Body (optional): `{ "base_dir": "optional/path/prefix" }` — the body may be omitted entirely (no `Content-Type` needed)
-  - Response: `{ "id": ":streamId", "record_id": "<unix-timestamp>", "record_dir": "<path>", "mpd_path": "<path>/manifest.mpd" }`
+  - Body (optional): `{ "base_dir": "optional/path/prefix", "audio": true, "video": true }` — `audio` and `video` independently enable tracks and both default to `false`; at least one must be enabled. Use `audio: true, video: false` for audio-only recording.
+  - Response: `{ "id": ":streamId", "record_id": "<unix-timestamp>", "record_dir": "<path>", "mpd_path": "<path>/manifest.mpd", "audio": true, "video": true }`
+- Recorder capabilities: `GET` `/api/record/capabilities`
+  - Response: `{ "audio": true, "video": true }`
 - Recording status: `GET` `/api/record/:streamId`
   - Response: `{ "recording": true }`
 - Stop recording: `DELETE` `/api/record/:streamId`
