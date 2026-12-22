@@ -18,6 +18,17 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=lib/diagnostics.sh
 source "${SCRIPT_DIR}/lib/diagnostics.sh"
 
+target_arch() {
+    case "$1" in
+        x86_64-*) echo amd64 ;;
+        aarch64-*) echo arm64 ;;
+        *)
+            echo "Unsupported target architecture: $1" >&2
+            return 1
+            ;;
+    esac
+}
+
 add_source() {
     local kind=$1
     local name=$2
@@ -89,11 +100,24 @@ collect_ffmpeg_source() {
 
 collect_linux_sources() {
     local origin package metadata source_package source_version destination key
+    local source_input kind name path
+    local saw_external=false
     local found=false
     local seen=$'\n'
     [[ -s ${PROVENANCE} ]] || { echo "Missing copied-library provenance: ${PROVENANCE}" >&2; return 1; }
+    source_input=${DIST}/source-input/ffmpeg-webrtc
+    rm -rf "${source_input}"
+    mkdir -p "${source_input}"
+    FFMPEG_PLATFORM=linux FFMPEG_SOURCES=1 \
+        bash scripts/install-prebuilt-ffmpeg.sh "$(target_arch "${TARGET}")" "${source_input}"
+    cp -R "${source_input}/ffmpeg-webrtc" "${SOURCE_DIR}/"
+    while IFS=$'\t' read -r kind name source_version path; do
+        [[ ${kind} == kind ]] && continue
+        add_source "${kind}" "${name}" "${source_version}" "${path}"
+    done < "${source_input}/ffmpeg-webrtc/SOURCES.tsv"
     while IFS=$'\t' read -r _ origin; do
         [[ ${origin} == "${WORKSPACE}/ffmpeg-install/"* ]] && continue
+        saw_external=true
         package=$(linux_package_for_file "${origin}") || {
             echo "No Debian package owns copied library ${origin}" >&2
             return 1
@@ -109,14 +133,7 @@ collect_linux_sources() {
         seen+="${key}"$'\n'
         destination=${SOURCE_DIR}/apt/${source_package}/${source_version}
         mkdir -p "${destination}"
-        if ! (cd "${destination}" && apt-get source --download-only "${key}"); then
-            source_version=$(apt-cache showsrc "${source_package}" | sed -n 's/^Version: //p' | head -n 1)
-            [[ -n ${source_version} ]] || { echo "Unable to find an available source version for ${source_package}" >&2; return 1; }
-            key=${source_package}=${source_version}
-            destination=${SOURCE_DIR}/apt/${source_package}/${source_version}
-            mkdir -p "${destination}"
-            (cd "${destination}" && apt-get source --download-only "${key}")
-        fi
+        (cd "${destination}" && apt-get source --download-only "${key}")
         compgen -G "${destination}/*.dsc" >/dev/null || {
             echo "apt-get source produced no .dsc for ${key}" >&2
             return 1
@@ -128,16 +145,26 @@ collect_linux_sources() {
         add_source apt-source "${source_package}" "${source_version}" "apt/${source_package}/${source_version}"
         found=true
     done < "${PROVENANCE}"
-    [[ ${found} == true ]] || { echo "No Linux dependency source packages collected" >&2; return 1; }
+    if [[ ${saw_external} == true && ${found} != true ]]; then
+        echo "No Linux dependency source packages collected" >&2
+        return 1
+    fi
 }
 
 collect_macos_sources() {
-    local source_input kind name source_version path
+    local source_input origin kind name source_version path
+    [[ -s ${PROVENANCE} ]] || { echo "Missing copied-library provenance: ${PROVENANCE}" >&2; return 1; }
+    while IFS=$'\t' read -r _ origin; do
+        [[ ${origin} == "${WORKSPACE}/ffmpeg-install/"* ]] || {
+            echo "Copied library is outside prebuilt ffmpeg-install: ${origin}" >&2
+            return 1
+        }
+    done < "${PROVENANCE}"
     source_input=${DIST}/source-input/homebrew
     rm -rf "${source_input}"
     mkdir -p "${source_input}"
-    FFMPEG_PLATFORM=macos FFMPEG_HOMEBREW=1 \
-        bash scripts/install-prebuilt-ffmpeg.sh "$(uname -m)" "${source_input}"
+    FFMPEG_PLATFORM=macos FFMPEG_SOURCES=1 \
+        bash scripts/install-prebuilt-ffmpeg.sh "$(target_arch "${TARGET}")" "${source_input}"
     cp -R "${source_input}/homebrew" "${SOURCE_DIR}/"
     while IFS=$'\t' read -r kind name source_version path; do
         [[ ${kind} == kind ]] && continue
@@ -170,15 +197,22 @@ REBUILD
         Linux)
             cat >> "${SOURCE_DIR}/REBUILD.md" <<'REBUILD'
 
+## Prebuilt FFmpeg dependency sources
+
+`ffmpeg-webrtc/` contains the `Makefile`, `build.sh`, and `ffmpeg-webrtc.yaml`
+recipe used to build the prebuilt FFmpeg libraries, plus `downloads/` with the
+upstream codec/OpenSSL source tarballs and `rav1e`'s vendored Cargo crates that
+are statically linked into `libav*.so`.
+
 ## Debian/Ubuntu dependency sources
 
 Each `apt/<source>/<version>/` directory contains the exact `.dsc` and source
 archives downloaded with `apt-get source --download-only <source>=<version>`.
 Unpack one with `dpkg-source -x <file>.dsc` and follow its `debian/README.source`
-and `debian/rules`. These are source packages for the libraries actually copied
-into the binary bundle, including codec, TLS and compiler-runtime packages when
-present. The release workflow enables `deb-src` before collection; no missing
-source package is skipped.
+and `debian/rules`. These are source packages for the external Debian/Ubuntu
+runtime libraries actually copied into the binary bundle (such as `libgcc-s1`).
+The release workflow enables `deb-src` and upgrades runtime packages before
+linking and collection; no missing or mismatched source package is skipped.
 REBUILD
             ;;
         Darwin)
@@ -187,11 +221,10 @@ REBUILD
 ## Homebrew dependency sources
 
 `homebrew/formula/<name>/` contains the exact formula, JSON version metadata
-and install receipt. `homebrew/downloads/` contains the matching source cache,
-not a bottle. Restore those files to Homebrew's `downloads` cache, install the
-included formulas with `brew install --build-from-source`, and use the formula
-metadata to select the recorded version and revision. The prebuilt archive
-provides these files only for diagnostics source packaging.
+and install receipt. `homebrew/downloads/` contains the verified upstream source
+tarballs matching each formula (git-backed formulas such as `x264` are archived
+directly at the recorded commit revision). The prebuilt archive provides these
+files only for diagnostics source packaging.
 REBUILD
             ;;
     esac
@@ -280,7 +313,19 @@ verify_sources() {
                 return 1
             }
         fi
+        if [[ ${kind} == homebrew-source || ${kind} == prebuilt-source ]]; then
+            tar -tf "${bundle}/${path}" >/dev/null || {
+                echo "Corrupt or non-tar source archive: ${path}" >&2
+                return 1
+            }
+        fi
     done < "${bundle}/SOURCES.tsv"
+    if [[ $(uname -s) == Linux ]]; then
+        [[ -s ${bundle}/ffmpeg-webrtc/build.sh && -s ${bundle}/ffmpeg-webrtc/SOURCES.tsv ]] || {
+            echo "Prebuilt FFmpeg Linux dependency sources are missing" >&2
+            return 1
+        }
+    fi
     [[ -f ${bundle}/ffmpeg/ffmpeg-src/configure && -s ${bundle}/ffmpeg/configuration.txt ]] || {
         echo "Exact FFmpeg source or configuration is missing" >&2
         return 1

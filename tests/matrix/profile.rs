@@ -6,6 +6,36 @@
 //! codec or a combination is a one-line change for every source kind.
 
 use std::fmt;
+use std::process::Command;
+use std::sync::OnceLock;
+
+/// Pick the fastest available AV1 encoder in the `ffmpeg` binary on PATH.
+/// Prefer `libsvtav1` over `libaom-av1` when both are compiled in (for example
+/// the prebuilt Linux FFmpeg archive); fall back to the generic `av1` name.
+fn av1_ffmpeg_encoder() -> &'static str {
+    static ENCODER: OnceLock<&'static str> = OnceLock::new();
+    ENCODER.get_or_init(|| {
+        let Ok(output) = Command::new("ffmpeg")
+            .args(["-hide_banner", "-encoders"])
+            .output()
+        else {
+            return "av1";
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let has_encoder = |name: &str| {
+            stdout
+                .lines()
+                .any(|line| line.split_whitespace().nth(1) == Some(name))
+        };
+        if has_encoder("libsvtav1") {
+            "libsvtav1"
+        } else if has_encoder("libaom-av1") {
+            "libaom-av1"
+        } else {
+            "av1"
+        }
+    })
+}
 
 /// Supported video codecs for the test sources.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,10 +90,7 @@ impl VideoCodec {
             VideoCodec::H264 => "libx264",
             VideoCodec::H265 => "libx265",
             VideoCodec::Vp9 => "libvpx-vp9",
-            // Generic codec name so ffmpeg picks whatever AV1 encoder the
-            // build carries: libsvtav1 on Linux/macOS CI builds, libaom-av1
-            // in the Chocolatey Windows build (which has no libsvtav1).
-            VideoCodec::Av1 => "av1",
+            VideoCodec::Av1 => av1_ffmpeg_encoder(),
         }
     }
 
@@ -120,16 +147,27 @@ impl VideoCodec {
                 "-speed",
                 "4",
             ],
-            VideoCodec::Av1 => &[
+            VideoCodec::Av1 => {
                 // AV1 RTP packetization is experimental in the muxer; without
-                // this ffmpeg refuses to write the header. No encoder-preset
-                // flags: they differ between libsvtav1 (-preset) and
-                // libaom-av1 (-cpu-used), and the defaults are fine here.
-                "-strict",
-                "experimental",
-                "-pix_fmt",
-                "yuv420p",
-            ],
+                // this ffmpeg refuses to write the header. Add realtime flags
+                // when libaom-av1 is selected so encoding fits the test budget.
+                if self.ffmpeg_encoder() == "libaom-av1" {
+                    &[
+                        "-strict",
+                        "experimental",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-cpu-used",
+                        "8",
+                        "-threads",
+                        "4",
+                        "-row-mt",
+                        "1",
+                    ]
+                } else {
+                    &["-strict", "experimental", "-pix_fmt", "yuv420p"]
+                }
+            }
         }
     }
 

@@ -5,8 +5,10 @@ RUN apt update -y && apt install -y --no-install-recommends ca-certificates libg
 FROM debian:trixie-slim AS builder-ffmpeg
 ARG TARGETARCH
 ARG FFMPEG_VERSION=8.1.2
-ARG FFMPEG_RELEASE=1
+ARG FFMPEG_RELEASE=2
+ARG FFMPEG_ARCHIVE_BASE_URL
 ARG FFMPEG_ARCHIVE_URL
+ARG FFMPEG_ARCHIVE_SHA256
 
 COPY scripts/install-prebuilt-ffmpeg.sh /tmp/install-prebuilt-ffmpeg.sh
 RUN apt update -y && apt install -y --no-install-recommends ca-certificates curl \

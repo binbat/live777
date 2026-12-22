@@ -338,11 +338,12 @@ Notes:
   the AVCodec/AVFormatContext fields it touches). Linux, macOS and Windows CI
   plus Docker use prebuilt upstream FFmpeg 8.1.2 archives from `binbat/repo`,
   installed by `scripts/install-prebuilt-ffmpeg.sh` (`FFMPEG_PLATFORM` selects
-  the archive). Set `FFMPEG_LINK_MODE=dynamic` and the platform library paths
-  shown in `.github/actions/install-ffmpeg/action.yml`. macOS archives include
-  codec dylibs and license metadata; macOS diagnostics downloads a separate
-  Homebrew source archive only when packaging corresponding sources. Windows
-  diagnostics similarly uses a separate vcpkg source archive.
+  the archive, and SHA-256 digests are pinned and verified before extraction).
+  Set `FFMPEG_LINK_MODE=dynamic` and the platform library paths shown in
+  `.github/actions/install-ffmpeg/action.yml`. All three platforms ship bundled
+  codec license notices and separate corresponding-source archives (`-sources`
+  on Linux, `-homebrew` on macOS, `-vcpkg` on Windows) downloaded via
+  `FFMPEG_SOURCES=1` only when packaging diagnostics sources.
 
 ## Security Considerations
 

@@ -12,7 +12,6 @@ on:
       - '.github/workflows/diagnostics.yml'
       - '.github/actions/install-ffmpeg/**'
       - '.github/actions/release-version/**'
-      - '.github/vcpkg-overlays/**'
       - 'docker/Dockerfile.diagnostics-musl'
       - 'docker/smoke-test.sh'
       - 'scripts/package-diagnostics*'
@@ -69,14 +68,6 @@ jobs:
       - name: Install FFmpeg for rsmpeg
         uses: ./.github/actions/install-ffmpeg
 
-      - name: Build diagnostics tools
-        shell: bash
-        env:
-          RUSTFLAGS: ${{ runner.os != 'Windows' && format('-L native={0}/ffmpeg-install/lib', github.workspace) || '' }}
-        run: >-
-          cargo build --locked --release --target=${{ matrix.job.target }}
-          --bin=whipsynth --bin=whepprobe --bin=livewrk --features=rsmpeg
-
       - name: Enable Debian source repositories (Linux)
         if: runner.os == 'Linux'
         shell: bash
@@ -86,6 +77,15 @@ jobs:
           sudo sed -i -E 's/^Types: deb$/Types: deb deb-src/' "${SOURCES}"
           grep -q '^Types:.*deb-src' "${SOURCES}"
           sudo apt-get update -qq
+          sudo apt-get install -y --only-upgrade gcc-14-base libgcc-s1 libstdc++6
+
+      - name: Build diagnostics tools
+        shell: bash
+        env:
+          RUSTFLAGS: ${{ runner.os != 'Windows' && format('-L native={0}/ffmpeg-install/lib', github.workspace) || '' }}
+        run: >-
+          cargo build --locked --release --target=${{ matrix.job.target }}
+          --bin=whipsynth --bin=whepprobe --bin=livewrk --features=rsmpeg
 
       - name: Package and verify diagnostics (Unix)
         if: runner.os != 'Windows'

@@ -16,7 +16,7 @@ runs:
       shell: bash
       env:
         FFMPEG_VERSION: 8.1.2
-        FFMPEG_RELEASE: 1
+        FFMPEG_RELEASE: 2
         FFMPEG_PLATFORM: windows
       run: bash scripts/install-prebuilt-ffmpeg.sh "${RUNNER_ARCH}" "${{ github.workspace }}/ffmpeg-install"
 
@@ -25,6 +25,8 @@ runs:
       shell: bash
       run: |
         INSTALLED='${{ github.workspace }}/ffmpeg-install'
+        echo "FFMPEG_VERSION=8.1.2" >> "$GITHUB_ENV"
+        echo "FFMPEG_RELEASE=2" >> "$GITHUB_ENV"
         echo "LIBCLANG_PATH=$(cygpath -w '${{ github.workspace }}/clang/lib')" >> "$GITHUB_ENV"
         echo "LLVM_CONFIG_PATH=$(cygpath -w '${{ github.workspace }}/clang/bin/llvm-config')" >> "$GITHUB_ENV"
         echo "FFMPEG_INCLUDE_DIR=$(cygpath -w "$INSTALLED/include")" >> "$GITHUB_ENV"
@@ -44,7 +46,7 @@ runs:
       shell: bash
       env:
         FFMPEG_VERSION: 8.1.2
-        FFMPEG_RELEASE: 1
+        FFMPEG_RELEASE: 2
         FFMPEG_PLATFORM: macos
       run: bash scripts/install-prebuilt-ffmpeg.sh "${RUNNER_ARCH}" "${{ github.workspace }}/ffmpeg-install"
 
@@ -62,6 +64,8 @@ runs:
       run: |
         PREFIX="${{ github.workspace }}/ffmpeg-install"
         echo "$PREFIX/bin" >> "$GITHUB_PATH"
+        echo "FFMPEG_VERSION=8.1.2" >> "$GITHUB_ENV"
+        echo "FFMPEG_RELEASE=2" >> "$GITHUB_ENV"
         # rusty_ffmpeg (used by rsmpeg with link_system_ffmpeg) locates FFmpeg
         # via FFMPEG_PKG_CONFIG_PATH, not PKG_CONFIG_PATH — see rsmpeg's
         # doc/source-build.md. Set both so the diagnostics step and pkg-config
@@ -80,7 +84,7 @@ runs:
       shell: bash
       env:
         FFMPEG_VERSION: 8.1.2
-        FFMPEG_RELEASE: 1
+        FFMPEG_RELEASE: 2
       run: |
         set -euo pipefail
         sudo apt-get update -qq
@@ -93,6 +97,8 @@ runs:
       run: |
         PREFIX="${{ github.workspace }}/ffmpeg-install"
         echo "$PREFIX/bin" >> "$GITHUB_PATH"
+        echo "FFMPEG_VERSION=8.1.2" >> "$GITHUB_ENV"
+        echo "FFMPEG_RELEASE=2" >> "$GITHUB_ENV"
         # rusty_ffmpeg (used by rsmpeg with link_system_ffmpeg) locates FFmpeg
         # via FFMPEG_PKG_CONFIG_PATH, not PKG_CONFIG_PATH — see rsmpeg's
         # doc/source-build.md. Set both so the diagnostics step and pkg-config

@@ -66,12 +66,35 @@ function New-SourcePackage {
     Write-Utf8Lines -Path (Join-Path $ProjectDir "workspace-status.txt") -Lines @($WorkspaceStatus)
     Add-Source -Kind project -Name live777 -SourceVersion $ProjectCommit -Path project
 
+    $Arch = switch -Wildcard ($Target) {
+        "x86_64-*" { "amd64" }
+        "aarch64-*" { "arm64" }
+        default { throw "Unsupported target architecture: $Target" }
+    }
     $VcpkgRoot = if ($env:VCPKG_ROOT) { $env:VCPKG_ROOT } else { Join-Path $env:GITHUB_WORKSPACE "vcpkg" }
     if (-not (Test-Path -LiteralPath (Join-Path $VcpkgRoot "vcpkg.exe") -PathType Leaf)) {
-        $env:FFMPEG_PLATFORM = "windows"
-        $env:FFMPEG_VCPKG = "1"
-        & bash scripts/install-prebuilt-ffmpeg.sh "${env:RUNNER_ARCH}" "$VcpkgRoot"
-        if ($LASTEXITCODE -ne 0) { throw "Unable to install the prebuilt vcpkg source archive" }
+        $SavedEnv = @{
+            FFMPEG_PLATFORM = $env:FFMPEG_PLATFORM
+            FFMPEG_VCPKG = $env:FFMPEG_VCPKG
+            FFMPEG_SOURCES = $env:FFMPEG_SOURCES
+        }
+        try {
+            $env:FFMPEG_PLATFORM = "windows"
+            $env:FFMPEG_VCPKG = "1"
+            $env:FFMPEG_SOURCES = "1"
+            & bash scripts/install-prebuilt-ffmpeg.sh "$Arch" "$VcpkgRoot"
+            if ($LASTEXITCODE -ne 0) { throw "Unable to install the prebuilt vcpkg source archive" }
+        }
+        finally {
+            foreach ($Key in $SavedEnv.Keys) {
+                if ($null -eq $SavedEnv[$Key]) {
+                    Remove-Item -LiteralPath "Env:$Key" -ErrorAction SilentlyContinue
+                }
+                else {
+                    Set-Item -LiteralPath "Env:$Key" -Value $SavedEnv[$Key]
+                }
+            }
+        }
     }
     $Downloads = Join-Path $VcpkgRoot "downloads"
     $Ports = Join-Path $VcpkgRoot "ports"
@@ -96,15 +119,21 @@ function New-SourcePackage {
         throw "vcpkg downloads contain no nonempty x264 source archive"
     }
     if (-not (Test-Path -LiteralPath $Ports -PathType Container)) { throw "vcpkg ports are missing: $Ports" }
-    if (-not (Test-Path -LiteralPath ".github/vcpkg-overlays/x264/portfile.cmake" -PathType Leaf)) {
-        throw "The x264 overlay port is missing"
+    $Overlays = if (Test-Path -LiteralPath (Join-Path $VcpkgRoot "overlays/x264/portfile.cmake") -PathType Leaf) {
+        Join-Path $VcpkgRoot "overlays"
+    }
+    elseif (Test-Path -LiteralPath ".github/vcpkg-overlays/x264/portfile.cmake" -PathType Leaf) {
+        ".github/vcpkg-overlays"
+    }
+    else {
+        throw "The x264 overlay port is missing from $VcpkgRoot/overlays"
     }
 
     $VcpkgDestination = Join-Path $SourceDir "vcpkg"
     New-Item -ItemType Directory -Path $VcpkgDestination -Force | Out-Null
     Copy-Item -LiteralPath $Downloads -Destination $VcpkgDestination -Recurse
     Copy-Item -LiteralPath $Ports -Destination $VcpkgDestination -Recurse
-    Copy-Item -LiteralPath ".github/vcpkg-overlays" -Destination (Join-Path $VcpkgDestination "overlays") -Recurse
+    Copy-Item -LiteralPath $Overlays -Destination (Join-Path $VcpkgDestination "overlays") -Recurse
     Copy-Item -LiteralPath $InstalledMetadata -Destination (Join-Path $VcpkgDestination "installed") -Recurse
     $VcpkgCommit = (& git -C $VcpkgRoot rev-parse HEAD).Trim()
     if ($LASTEXITCODE -ne 0) { throw "Unable to resolve the vcpkg revision" }
@@ -115,7 +144,7 @@ function New-SourcePackage {
     Write-Utf8Lines -Path (Join-Path $VcpkgDestination "revision.tsv") -Lines @("commit`t$VcpkgCommit", "triplet`tx64-windows")
     Add-Source -Kind vcpkg-sources -Name downloads -SourceVersion $VcpkgCommit -Path vcpkg/downloads
     Add-Source -Kind vcpkg-ports -Name ports -SourceVersion $VcpkgCommit -Path vcpkg/ports
-    Add-Source -Kind vcpkg-overlay -Name overlays -SourceVersion $ProjectCommit -Path vcpkg/overlays
+    Add-Source -Kind vcpkg-overlay -Name overlays -SourceVersion $VcpkgCommit -Path vcpkg/overlays
     Add-Source -Kind vcpkg-metadata -Name installed -SourceVersion $VcpkgCommit -Path vcpkg/installed
 
     Write-Utf8Lines -Path "$SourceDir/REBUILD.md" -Lines @(

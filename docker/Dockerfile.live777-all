@@ -10,8 +10,10 @@ RUN apt update -y && apt install -y --no-install-recommends ca-certificates curl
 FROM debian:trixie-slim AS builder-ffmpeg
 ARG TARGETARCH
 ARG FFMPEG_VERSION=8.1.2
-ARG FFMPEG_RELEASE=1
+ARG FFMPEG_RELEASE=2
+ARG FFMPEG_ARCHIVE_BASE_URL
 ARG FFMPEG_ARCHIVE_URL
+ARG FFMPEG_ARCHIVE_SHA256
 
 COPY scripts/install-prebuilt-ffmpeg.sh /tmp/install-prebuilt-ffmpeg.sh
 RUN apt update -y && apt install -y --no-install-recommends ca-certificates curl \
@@ -71,7 +73,7 @@ RUN LIBCLANG_PATH="$(dirname "$(find /usr/lib -name 'libclang*.so*' | sort | hea
 FROM common
 
 # FFmpeg shared runtime: the same build the rsmpeg tools linked against.
-COPY --from=builder-ffmpeg /opt/ffmpeg /opt/ffmpeg
+COPY --from=builder-ffmpeg /opt/ffmpeg/lib /opt/ffmpeg/lib
 RUN echo "/opt/ffmpeg/lib" > /etc/ld.so.conf.d/live777-ffmpeg.conf && ldconfig
 
 COPY --from=builder-ffmpeg /opt/ffmpeg/bin/ffmpeg /usr/local/bin/ffmpeg
