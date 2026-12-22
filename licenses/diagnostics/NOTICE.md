@@ -5,10 +5,11 @@ enabled codec libraries. FFmpeg is configured with `--enable-gpl`; the FFmpeg
 build and components including x264 and x265 are distributed under GPL terms,
 not under Live777's MPL-2.0 license. Other libraries retain their own licenses.
 
-This directory contains the common license texts and notices. The `packages/`
-or `vcpkg/` subdirectory, where present, contains the copyright and license
-notice shipped by each actual packaged dependency. The archive's
-`third-party/copied-files.tsv` records the origin of every copied dynamic library.
+This directory contains the common license texts and notices. The `packages/`,
+`ffmpeg-webrtc/`, `homebrew/` or `vcpkg/` subdirectory, where present, contains
+the copyright and license notice shipped by each actual packaged dependency. The
+archive's `third-party/copied-files.tsv` records the origin of every copied
+dynamic library.
 
 The matching `live777-diagnostics-sources-<version>-<target>` release archive
 contains the Live777 source snapshot, the exact FFmpeg source and build

@@ -21,10 +21,19 @@ record_copied_file() {
 
 copy_linux_notices() {
     local stage_dir=$1
+    local prebuilt_notices=${GITHUB_WORKSPACE:-$PWD}/ffmpeg-install/share/doc/ffmpeg-webrtc
     local copied origin package document destination
+    local saw_external=false
     local found=false
+    [[ -n $(find "${prebuilt_notices}" -type f -print -quit 2>/dev/null) ]] || {
+        echo "No packaged prebuilt FFmpeg license notices found in ${prebuilt_notices}" >&2
+        return 1
+    }
+    mkdir -p "${stage_dir}/licenses"
+    cp -R "${prebuilt_notices}" "${stage_dir}/licenses/"
     while IFS=$'\t' read -r copied origin; do
         [[ ${origin} == "${GITHUB_WORKSPACE:-$PWD}/ffmpeg-install/"* ]] && continue
+        saw_external=true
         package=$(linux_package_for_file "${origin}") || {
             echo "No Debian package owns copied library ${origin}" >&2
             return 1
@@ -36,7 +45,10 @@ copy_linux_notices() {
         cp -L "${document}" "${destination}"
         found=true
     done < "${stage_dir}/third-party/copied-files.tsv"
-    [[ ${found} == true ]] || { echo "No packaged Linux dependency notices found" >&2; return 1; }
+    if [[ ${saw_external} == true && ${found} != true ]]; then
+        echo "No packaged Linux dependency notices found" >&2
+        return 1
+    fi
 }
 
 copy_linux_dependencies() {
@@ -92,9 +104,7 @@ copy_macos_dependencies() {
     local lib_dir=$2
     local queue=("$source")
     local current dependency name resolved candidate
-    local homebrew_lib
     local seen=$'\n'
-    homebrew_lib=$(brew --prefix)/lib
 
     while ((${#queue[@]})); do
         current=${queue[0]}
@@ -115,7 +125,7 @@ copy_macos_dependencies() {
                 /usr/lib/*|/System/*) continue ;;
                 @rpath/*|@executable_path/*)
                     name=${dependency#*/}
-                    for candidate in "${lib_dir}/${name}" "${GITHUB_WORKSPACE}/ffmpeg-install/lib/${name}" "${homebrew_lib}/${name}"; do
+                    for candidate in "${lib_dir}/${name}" "${GITHUB_WORKSPACE:-$PWD}/ffmpeg-install/lib/${name}"; do
                         if [[ -f ${candidate} ]]; then
                             resolved=${candidate}
                             break
@@ -146,31 +156,17 @@ copy_macos_dependencies() {
 
 copy_macos_notices() {
     local stage_dir=$1
-    local copied origin resolved relative formula prefix candidate destination
-    local cellar found
-    local seen=$'\n'
-    cellar=$(brew --cellar)
+    local workspace=${GITHUB_WORKSPACE:-$PWD}
+    local source=${workspace}/ffmpeg-install/licenses/homebrew
+    local copied origin
     while IFS=$'\t' read -r copied origin; do
-        [[ ${origin} == "${GITHUB_WORKSPACE:-$PWD}/ffmpeg-install/"* ]] && continue
-        resolved=$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "${origin}")
-        [[ ${resolved} == "${cellar}/"* ]] || { echo "Copied library is not from Homebrew: ${resolved}" >&2; return 1; }
-        relative=${resolved#"${cellar}"/}
-        formula=${relative%%/*}
-        [[ ${seen} == *$'\n'"${formula}"$'\n'* ]] && continue
-        seen+="${formula}"$'\n'
-        prefix=$(brew --prefix "${formula}")
-        found=false
-        while IFS= read -r candidate; do
-            destination=${stage_dir}/licenses/homebrew/${formula}/${candidate#"${prefix}"/}
-            mkdir -p "${destination%/*}"
-            cp -L "${candidate}" "${destination}"
-            found=true
-        done < <(find -L "${prefix}" -type f \( -iname 'COPYING*' -o -iname 'LICENSE*' -o -iname 'NOTICE*' \) -print)
-        [[ ${found} == true ]] || { echo "No license notice installed for Homebrew formula ${formula}" >&2; return 1; }
-        if [[ -f ${prefix}/INSTALL_RECEIPT.json ]]; then
-            cp "${prefix}/INSTALL_RECEIPT.json" "${stage_dir}/licenses/homebrew/${formula}/INSTALL_RECEIPT.json"
-        fi
+        [[ ${origin} == "${workspace}/ffmpeg-install/"* ]] || {
+            echo "Copied library is outside prebuilt ffmpeg-install: ${origin}" >&2
+            return 1
+        }
     done < "${stage_dir}/third-party/copied-files.tsv"
+    [[ -n $(find "${source}" -type f -print -quit 2>/dev/null) ]] || { echo "No packaged Homebrew license notices found" >&2; return 1; }
+    cp -R "${source}" "${stage_dir}/licenses/"
 }
 
 sign_macos_bundle() {
@@ -267,10 +263,16 @@ verify_unix() {
     [[ -s ${bundle}/third-party/copied-files.tsv ]] || { echo "Missing copied-library provenance" >&2; return 1; }
     case $(uname -s) in
         Linux)
-            compgen -G "${bundle}/licenses/packages/*.copyright" >/dev/null || {
-                echo "Missing Debian dependency copyright notices" >&2
+            [[ -n $(find "${bundle}/licenses/ffmpeg-webrtc" -type f -print -quit 2>/dev/null) ]] || {
+                echo "Missing prebuilt FFmpeg license notices" >&2
                 return 1
             }
+            if awk -F '\t' '$2 !~ /\/ffmpeg-install\// {found=1} END {exit !found}' "${bundle}/third-party/copied-files.tsv"; then
+                compgen -G "${bundle}/licenses/packages/*.copyright" >/dev/null || {
+                    echo "Missing Debian dependency copyright notices" >&2
+                    return 1
+                }
+            fi
             ;;
         Darwin)
             [[ -n $(find "${bundle}/licenses/homebrew" -type f -print -quit) ]] || {

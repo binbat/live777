@@ -7,7 +7,7 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
-shadow-rs = "2.0"
+shadow-rs = { version = "2.0", default-features = false }
 
 [build-dependencies]
 shadow-rs = "2.0"

@@ -359,11 +359,15 @@ Notes:
   encode at ~0.03x realtime; same for the `whep_source_livetwo_*` relay
   matrix; the shared `runner::windows_ci()` helper carries the check).
 - rsmpeg 0.18 only compiles against FFmpeg ≤ 8 headers (FFmpeg 9 privatized
-  the AVCodec/AVFormatContext fields it touches); on newer distros build a
-  minimal n8.0 — all 7 av libs, `--disable-everything
-  --enable-decoder=h264 --enable-parser=h264` — into `target/ffmpeg8/install`
-  and export `FFMPEG_PKG_CONFIG_PATH`/`PKG_CONFIG_PATH` to its
-  `lib/pkgconfig` and `LD_LIBRARY_PATH` to its `lib`.
+  the AVCodec/AVFormatContext fields it touches). Linux, macOS and Windows CI
+  plus Docker use prebuilt upstream FFmpeg 8.1.2 archives from `binbat/repo`,
+  installed by `scripts/install-prebuilt-ffmpeg.sh` (`FFMPEG_PLATFORM` selects
+  the archive, and SHA-256 digests are pinned and verified before extraction).
+  Set `FFMPEG_LINK_MODE=dynamic` and the platform library paths shown in
+  `.github/actions/install-ffmpeg/action.yml`. All three platforms ship bundled
+  codec license notices and separate corresponding-source archives (`-sources`
+  on Linux, `-homebrew` on macOS, `-vcpkg` on Windows) downloaded via
+  `FFMPEG_SOURCES=1` only when packaging diagnostics sources.
 
 ## Security Considerations
 
@@ -384,7 +388,7 @@ Notes:
   `live777-client`, `live777-all`, `liveion`, `liveman`, `whipinto`,
   `whepfrom`, `net4mqtt`, `ffmpeg`, `gstreamer`), published to
   `ghcr.io/binbat/<app>`; `live777-client` is the self-contained FFmpeg +
-  whipinto + whepfrom image (its FFmpeg build mirrors `Dockerfile.ffmpeg`).
+  whipinto + whepfrom image (both use the same prebuilt FFmpeg archive).
   One app × architecture matrix builds each image once on a native
   amd64/arm64 runner, exporting a Docker tar for `docker load` and
   `scripts/docker-smoke.sh`, and pushes by digest only on version tags; PRs
@@ -397,10 +401,10 @@ Notes:
   `smoke-test --standalone` for a zero-setup first run, tuned by
   `SMOKE_SERVER_URL`/`SMOKE_TOKEN`/`SMOKE_PORT`). Because
   whepprobe/whipsynth need rsmpeg 0.18 — which cannot compile against
-  Debian's field-privatized libav*-dev — the image builds upstream FFmpeg 8.1
-  *shared* into `/opt/ffmpeg` (codec set mirrors `Dockerfile.live777-client`)
-  with `FFMPEG_PKG_CONFIG_PATH` for the rust builder and `/opt/ffmpeg/lib`
-  registered with ldconfig, so one build serves both the CLIs and the rsmpeg
+  Debian's field-privatized libav*-dev — the image installs the prebuilt
+  upstream FFmpeg 8.1.2 *shared* archive into `/opt/ffmpeg`, with
+  `FFMPEG_PKG_CONFIG_PATH` for the rust builder and `/opt/ffmpeg/lib`
+  registered with ldconfig, so one package serves both the CLIs and the rsmpeg
   tools. The slim `live777-server`/`live777-client` images stay the pick for
   size-sensitive or production deployments.
 - **systemd**: service units in `conf/live777.service` and
