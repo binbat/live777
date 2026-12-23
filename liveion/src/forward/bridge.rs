@@ -79,7 +79,17 @@ impl SourceBridge {
     pub fn new(
         source_id: String,
         forward: PeerForward,
+        #[cfg(any(
+            feature = "source-rtsp",
+            feature = "source-sdp",
+            feature = "source-whep"
+        ))]
         has_video: bool,
+        #[cfg(any(
+            feature = "source-rtsp",
+            feature = "source-sdp",
+            feature = "source-whep"
+        ))]
         has_audio: bool,
         #[cfg(any(
             feature = "source-rtsp",
@@ -94,12 +104,6 @@ impl SourceBridge {
             feature = "source-whep"
         ))]
         let channel_mapping = ChannelMapping::new(has_video, has_audio);
-        #[cfg(not(any(
-            feature = "source-rtsp",
-            feature = "source-sdp",
-            feature = "source-whep"
-        )))]
-        let _ = (has_video, has_audio);
         #[cfg(any(
             feature = "source-rtsp",
             feature = "source-sdp",
@@ -214,16 +218,16 @@ impl SourceBridge {
                 feature = "source-rtsp",
                 feature = "source-sdp",
                 feature = "source-whep",
-                feature = "native-source",
-                feature = "source-wayland"
+                feature = "encoder-opus",
+                all(feature = "source-wayland", target_os = "linux")
             ))]
             let mut audio_count = 0u64;
             #[cfg(not(any(
                 feature = "source-rtsp",
                 feature = "source-sdp",
                 feature = "source-whep",
-                feature = "native-source",
-                feature = "source-wayland"
+                feature = "encoder-opus",
+                all(feature = "source-wayland", target_os = "linux")
             )))]
             let audio_count = 0u64;
             #[cfg(any(
@@ -271,7 +275,10 @@ impl SourceBridge {
                                             .await
                                             .map_err(|e| anyhow::anyhow!("{:?}", e))
                                     }
-                                    #[cfg(any(feature = "native-source", feature = "source-wayland"))]
+                                    #[cfg(any(
+                                        feature = "encoder-opus",
+                                        all(feature = "source-wayland", target_os = "linux")
+                                    ))]
                                     MediaPacket::AudioRtpPacket(packet) => {
                                         audio_count += 1;
                                         if audio_count % LOG_PACKET_INTERVAL == 1 {

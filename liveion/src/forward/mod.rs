@@ -1283,7 +1283,10 @@ impl PeerForward {
     /// Pre-packetized audio counterpart of [`Self::inject_video_rtp_packet`]
     /// (a native source's or the wayland source's Opus pipeline hands over
     /// ready-made packets).
-    #[cfg(any(feature = "native-source", feature = "source-wayland"))]
+    #[cfg(any(
+        feature = "encoder-opus",
+        all(feature = "source-wayland", target_os = "linux")
+    ))]
     pub async fn inject_audio_rtp_packet(&self, packet: Arc<Packet>) -> Result<()> {
         let tracks = self.internal.publish_tracks.read().await;
         let audio_track = tracks.iter().find(|t| t.kind() == RtpCodecKind::Audio);

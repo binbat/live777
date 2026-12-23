@@ -167,10 +167,6 @@ public:
         while (!queue_.empty()) queue_.pop();
     }
 
-    bool isRunning() const {
-        return capture_ && capture_->isRunning();
-    }
-
     void requestKeyframe() {
         if (encoder_) encoder_->requestKeyframe();
     }
@@ -391,15 +387,6 @@ void source_pipeline_stop(SourcePipelineHandle* h) noexcept {
         fprintf(stderr, "[SourcePipeline] stop threw: %s\n", e.what());
     } catch (...) {
         fprintf(stderr, "[SourcePipeline] stop threw: unknown exception\n");
-    }
-}
-
-bool source_pipeline_is_running(SourcePipelineHandle* h) noexcept {
-    if (!h) return false;
-    try {
-        return reinterpret_cast<SourcePipeline*>(h)->isRunning();
-    } catch (...) {
-        return false;
     }
 }
 

@@ -1,4 +1,8 @@
-pub fn set<W>(env_filter: String, writer: W)
+pub fn set(env_filter: String) {
+    set_with(env_filter, std::io::stdout);
+}
+
+pub fn set_with<W>(env_filter: String, writer: W)
 where
     W: for<'writer> tracing_subscriber::fmt::writer::MakeWriter<'writer> + Send + Sync + 'static,
 {

@@ -83,13 +83,10 @@ async fn run() -> Result<()> {
         _ => (Level::TRACE, Level::DEBUG),
     };
 
-    log::set(
-        format!(
-            "whipsynth={},livetwo={},webrtc={}",
-            log_level, log_level, webrtc_level,
-        ),
-        std::io::stdout,
-    );
+    log::set(format!(
+        "whipsynth={},livetwo={},webrtc={}",
+        log_level, log_level, webrtc_level,
+    ));
 
     let video_codec_cli = cli::codec_from_str(&args.video_codec)
         .with_context(|| format!("Invalid video codec: {}", args.video_codec))?;

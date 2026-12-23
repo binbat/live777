@@ -83,6 +83,8 @@ jobs:
         run: cargo clippy --all-targets --no-default-features --workspace -- -D warnings
       - name: Cargo clippy default-features
         run: cargo clippy --all-targets --workspace -- -D warnings
+      - name: Cargo clippy native video-only
+        run: cargo clippy --all-targets --no-default-features --features=native-generic-v4l2 --workspace -- -D warnings
       - name: Cargo clippy no webui
         run: cargo clippy --all-targets --features=net4mqtt,recorder,cascade,rsmpeg,source-all,target-whip,target-rtp,target-rtsp --workspace -- -D warnings
 

@@ -34,7 +34,7 @@ async fn main() -> Result<()> {
         eprintln!("=== No any config file, use default config ===");
         Default::default()
     };
-    let mut cfg = config::apply_env(cfg, "LIVEMAN__")?;
+    let mut cfg = config::apply_env(cfg)?;
 
     cfg.validate()?;
 
@@ -50,19 +50,16 @@ async fn main() -> Result<()> {
     };
 
     #[cfg(debug_assertions)]
-    log::set(
-        format!(
-            "liveman={},net4mqtt={},http_log={},webrtc=error",
-            log_level, log_level, log_level
-        ),
-        std::io::stdout,
-    );
+    log::set(format!(
+        "liveman={},net4mqtt={},http_log={},webrtc=error",
+        log_level, log_level, log_level
+    ));
 
     #[cfg(not(debug_assertions))]
-    log::set(
-        format!("liveman={},http_log={},webrtc=error", log_level, log_level),
-        std::io::stdout,
-    );
+    log::set(format!(
+        "liveman={},http_log={},webrtc=error",
+        log_level, log_level
+    ));
 
     warn!("set log level: [{}]", log_level);
     debug!("config loaded");

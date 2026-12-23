@@ -51,13 +51,10 @@ async fn main() -> Result<()> {
         _ => Level::TRACE,
     };
 
-    log::set(
-        format!(
-            "whepfrom={},livetwo={},rtsp={},webrtc=error",
-            log_level, log_level, log_level,
-        ),
-        std::io::stdout,
-    );
+    log::set(format!(
+        "whepfrom={},livetwo={},rtsp={},webrtc=error",
+        log_level, log_level, log_level,
+    ));
 
     let ct = CancellationToken::new();
     let handle = tokio::spawn(livetwo::whep::from(

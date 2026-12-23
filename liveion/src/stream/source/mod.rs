@@ -75,7 +75,10 @@ pub enum MediaPacket {
     /// Packetized audio (Opus) from a native source's audio leg or the
     /// Wayland source's PipeWire leg, separated at the type level so the
     /// bridge injects it into the audio track without inspecting payloads.
-    #[cfg(any(feature = "native-source", feature = "source-wayland"))]
+    #[cfg(any(
+        feature = "encoder-opus",
+        all(feature = "source-wayland", target_os = "linux")
+    ))]
     AudioRtpPacket(Arc<Packet>),
     // Placeholder when no concrete source implementation is enabled.
     // The `source` feature alone has no active source types, so this
@@ -102,10 +105,10 @@ pub enum MediaPacket {
 ))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ChannelMapping {
-    pub(crate) video_rtp: Option<u8>,
-    pub(crate) video_rtcp: Option<u8>,
+    video_rtp: Option<u8>,
+    video_rtcp: Option<u8>,
     pub(crate) audio_rtp: Option<u8>,
-    pub(crate) audio_rtcp: Option<u8>,
+    audio_rtcp: Option<u8>,
 }
 
 #[cfg(any(

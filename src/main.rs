@@ -54,7 +54,7 @@ async fn main() -> Result<()> {
         eprintln!("=== No any config file, use default config ===");
         Default::default()
     };
-    let cfg = config::apply_env(cfg, "LIVE777__")?;
+    let cfg = config::apply_env(cfg)?;
 
     cfg.validate()?;
 
@@ -69,13 +69,10 @@ async fn main() -> Result<()> {
         cfg.log.level.to_ascii_uppercase()
     };
 
-    log::set(
-        format!(
-            "live777={},liveion={},net4mqtt={},http_log={},webrtc=error",
-            log_level, log_level, log_level, log_level
-        ),
-        std::io::stdout,
-    );
+    log::set(format!(
+        "live777={},liveion={},net4mqtt={},http_log={},webrtc=error",
+        log_level, log_level, log_level, log_level
+    ));
     warn!("set log level: [{}]", log_level);
     debug!("config loaded");
     let listener = tokio::net::TcpListener::bind(&cfg.http.listen)
