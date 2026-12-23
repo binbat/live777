@@ -87,13 +87,13 @@ pub struct CompositorHandle {
     /// Set by the event-loop thread once GL compositing is up (dmabuf
     /// advertised); false when running the CPU blit fallback.
     /// Read by the compositor integration tests.
-    #[allow(dead_code)]
+    #[cfg(test)]
     gl_active: Arc<AtomicBool>,
     /// The X11 display number once XWayland is ready (`DISPLAY=:N` for X11
     /// clients); `None` while XWayland is starting or when it is
     /// disabled/unavailable.
     /// Read by the compositor integration tests.
-    #[allow(dead_code)]
+    #[cfg(test)]
     x11_display: Arc<Mutex<Option<u32>>>,
     /// Remote-input sink (`input=1`): parsed events from subscriber
     /// datachannels are injected into the seat by the event loop.
@@ -108,7 +108,7 @@ impl CompositorHandle {
 
     /// Whether the compositor initialized GL compositing (dmabuf support).
     /// Read by the compositor integration tests.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn gl_active(&self) -> bool {
         self.gl_active.load(Ordering::Relaxed)
     }
@@ -116,7 +116,7 @@ impl CompositorHandle {
     /// X11 display number for X11 clients (`DISPLAY=:N`), once XWayland is
     /// up. `None` when X11 support is off or XWayland is not ready (yet).
     /// Read by the compositor integration tests.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn x11_display(&self) -> Option<u32> {
         *self.x11_display.lock().unwrap()
     }
@@ -167,6 +167,7 @@ pub fn spawn(
         Display::new().map_err(|e| anyhow::anyhow!("failed to create Wayland display: {e}"))?;
     let dh = display.handle();
     let state = WaylandState::new(&dh, config, frame_tx, repaint_request);
+    #[cfg(test)]
     let x11_display = state.x11_display.clone();
 
     let listener = ListeningSocketSource::with_name(&config.socket_name).map_err(|e| {
@@ -213,7 +214,9 @@ pub fn spawn(
         socket_name,
         thread: Some(thread),
         cancel,
+        #[cfg(test)]
         gl_active,
+        #[cfg(test)]
         x11_display,
         input_tx,
     })

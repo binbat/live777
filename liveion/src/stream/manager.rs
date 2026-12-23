@@ -755,7 +755,7 @@ impl Manager {
             .clone()
     }
 
-    #[cfg(feature = "source")]
+    #[cfg(feature = "source-whep")]
     pub(crate) fn outgoing_ice_addrs(&self) -> api::webrtc::IceClientAddrs {
         self.config.outgoing_ice_addrs.clone()
     }
@@ -1959,7 +1959,9 @@ impl Manager {
                     url,
                     source_cfg,
                     crate::stream::source::SourceNetConfig {
+                        #[cfg(feature = "source-whep")]
                         ice_servers: self.config.ice_servers.clone(),
+                        #[cfg(feature = "source-whep")]
                         ice_addrs: self.config.outgoing_ice_addrs.clone(),
                     },
                 )

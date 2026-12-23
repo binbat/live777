@@ -710,7 +710,6 @@ mod rtcp_egress_probe {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) struct EgressSnapshot {
         pub twcc: u64,
         pub rr: u64,
@@ -825,7 +824,7 @@ mod rtcp_egress_probe {
             if cnt % 3000 == 1 {
                 let snap = self.counters.snapshot();
                 tracing::trace!(
-                    "[{}] [rtcp-egress-probe] poll_write_calls={} non_empty={} rtp={} twcc={} rr={} sr={} pli={} fir={} nack={} remb={} other={}",
+                    "[{}] [rtcp-egress-probe] poll_write_calls={} non_empty={} rtp={} twcc={} rr={} sr={} pli={} fir={} nack={} remb={} other={} last_twcc={:?}",
                     self.stream,
                     snap.poll_write_calls,
                     snap.poll_write_non_empty,
@@ -838,6 +837,7 @@ mod rtcp_egress_probe {
                     snap.nack,
                     snap.remb,
                     snap.other,
+                    snap.last_twcc,
                 );
             }
             out

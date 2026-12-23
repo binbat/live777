@@ -100,9 +100,9 @@ async fn run() -> Result<bool> {
         log_level, log_level, webrtc_level,
     );
     if matches!(args.output, OutputFormat::Json) {
-        log::set_stderr(filter);
+        log::set(filter, std::io::stderr);
     } else {
-        log::set(filter);
+        log::set(filter, std::io::stdout);
     }
 
     let headless = args.headless.unwrap_or(true);

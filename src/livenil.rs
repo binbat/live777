@@ -65,10 +65,13 @@ async fn main() -> Result<()> {
 
     cfg.validate()?;
 
-    log::set(format!(
-        "livenil={},liveman={},liveion={},http_log={},webrtc=error",
-        cfg.log.level, cfg.log.level, cfg.log.level, cfg.log.level
-    ));
+    log::set(
+        format!(
+            "livenil={},liveman={},liveion={},http_log={},webrtc=error",
+            cfg.log.level, cfg.log.level, cfg.log.level, cfg.log.level
+        ),
+        std::io::stdout,
+    );
 
     debug!("config : {:?}", cfg);
 

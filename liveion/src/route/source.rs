@@ -158,7 +158,9 @@ async fn create_source(
         &req.url,
         &config,
         crate::stream::source::SourceNetConfig {
+            #[cfg(feature = "source-whep")]
             ice_servers: iceserver::to_rtc_ice_servers(state.config.ice_servers.clone()),
+            #[cfg(feature = "source-whep")]
             ice_addrs: state.stream_manager.outgoing_ice_addrs(),
         },
     )

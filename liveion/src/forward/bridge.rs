@@ -6,7 +6,13 @@ use super::PeerForward;
 ))]
 use crate::forward::av1_repacketizer::Av1Repacketizer;
 use crate::forward::rtcp::RtcpMessage;
-use crate::stream::source::{ChannelMapping, MediaPacket, StateChangeEvent};
+#[cfg(any(
+    feature = "source-rtsp",
+    feature = "source-sdp",
+    feature = "source-whep"
+))]
+use crate::stream::source::ChannelMapping;
+use crate::stream::source::{MediaPacket, StateChangeEvent};
 use anyhow::Result;
 #[cfg(any(
     feature = "source-rtsp",
@@ -47,6 +53,11 @@ pub struct SourceBridge {
     tasks: Arc<tokio::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     shutdown_tx: Option<tokio::sync::broadcast::Sender<()>>,
 
+    #[cfg(any(
+        feature = "source-rtsp",
+        feature = "source-sdp",
+        feature = "source-whep"
+    ))]
     channel_mapping: ChannelMapping,
     #[cfg(any(
         feature = "source-rtsp",
@@ -77,7 +88,18 @@ impl SourceBridge {
         ))]
         video_codec_name: Option<String>,
     ) -> Self {
+        #[cfg(any(
+            feature = "source-rtsp",
+            feature = "source-sdp",
+            feature = "source-whep"
+        ))]
         let channel_mapping = ChannelMapping::new(has_video, has_audio);
+        #[cfg(not(any(
+            feature = "source-rtsp",
+            feature = "source-sdp",
+            feature = "source-whep"
+        )))]
+        let _ = (has_video, has_audio);
         #[cfg(any(
             feature = "source-rtsp",
             feature = "source-sdp",
@@ -94,6 +116,11 @@ impl SourceBridge {
             forward,
             tasks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             shutdown_tx: None,
+            #[cfg(any(
+                feature = "source-rtsp",
+                feature = "source-sdp",
+                feature = "source-whep"
+            ))]
             channel_mapping,
             #[cfg(any(
                 feature = "source-rtsp",
@@ -137,6 +164,11 @@ impl SourceBridge {
         let forward_clone = self.forward.clone();
         let source_id_clone = self.source_id.clone();
         let mut shutdown_rx1 = shutdown_tx.subscribe();
+        #[cfg(any(
+            feature = "source-rtsp",
+            feature = "source-sdp",
+            feature = "source-whep"
+        ))]
         let channel_mapping = self.channel_mapping;
         #[cfg(any(
             feature = "source-rtsp",
@@ -146,10 +178,21 @@ impl SourceBridge {
         let mut av1_repacketizer = self.av1_repacketizer.take();
 
         let rtp_task = tokio::spawn(async move {
+            #[cfg(any(
+                feature = "source-rtsp",
+                feature = "source-sdp",
+                feature = "source-whep"
+            ))]
             info!(
                 "[{}] RTP bridging task started with mapping: {:?}",
                 source_id_clone, channel_mapping
             );
+            #[cfg(not(any(
+                feature = "source-rtsp",
+                feature = "source-sdp",
+                feature = "source-whep"
+            )))]
+            info!("[{}] RTP bridging task started", source_id_clone);
             let mut packet_count = 0u64;
             #[cfg(any(
                 feature = "source-rtsp",

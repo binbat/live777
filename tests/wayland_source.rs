@@ -59,7 +59,7 @@ fn init_liveion_test_environment() {
 struct InboundRtp {
     payload: Vec<u8>,
     /// Only the rsmpeg-gated e2e test depacketizes (and needs the marker).
-    #[allow(dead_code)]
+    #[cfg(feature = "rsmpeg")]
     marker: bool,
 }
 
@@ -84,6 +84,7 @@ impl PeerConnectionEventHandler for SubscriberHandler {
                 if let TrackRemoteEvent::OnRtpPacket(packet) = event {
                     let _ = payload_tx.send(InboundRtp {
                         payload: packet.payload.to_vec(),
+                        #[cfg(feature = "rsmpeg")]
                         marker: packet.header.marker,
                     });
                 }

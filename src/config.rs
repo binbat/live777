@@ -33,8 +33,7 @@ impl EnvSpec {
     }
 }
 
-#[allow(dead_code)]
-pub const LIVE777_SPEC: EnvSpec = EnvSpec {
+const LIVE777_SPEC: EnvSpec = EnvSpec {
     prefix: "LIVE777__",
     whole_value_only: &[
         (
@@ -59,8 +58,7 @@ pub const LIVE777_SPEC: EnvSpec = EnvSpec {
     ],
 };
 
-#[allow(dead_code)]
-pub const LIVEMAN_SPEC: EnvSpec = EnvSpec {
+const LIVEMAN_SPEC: EnvSpec = EnvSpec {
     prefix: "LIVEMAN__",
     whole_value_only: &[
         #[cfg(feature = "recorder")]
@@ -84,10 +82,14 @@ pub const LIVEMAN_SPEC: EnvSpec = EnvSpec {
     ],
 };
 
-pub fn apply_env<T>(config: T, spec: &'static EnvSpec) -> Result<T>
+pub fn apply_env<T>(config: T, prefix: &str) -> Result<T>
 where
     T: Serialize + DeserializeOwned,
 {
+    let spec = [&LIVE777_SPEC, &LIVEMAN_SPEC]
+        .into_iter()
+        .find(|spec| spec.prefix == prefix)
+        .with_context(|| format!("unsupported environment prefix: {prefix}"))?;
     apply_env_from(config, std::env::vars_os(), spec)
 }
 

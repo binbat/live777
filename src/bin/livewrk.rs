@@ -216,9 +216,9 @@ async fn run(args: Args) -> Result<bool> {
         log_level, log_level, webrtc_level,
     );
     if matches!(args.acceptance.output, OutputFormat::Json) {
-        log::set_stderr(filter);
+        log::set(filter, std::io::stderr);
     } else {
-        log::set(filter);
+        log::set(filter, std::io::stdout);
     }
 
     let acceptance = args.acceptance;

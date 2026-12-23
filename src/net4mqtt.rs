@@ -85,15 +85,18 @@ enum Commands {
 async fn main() {
     let args = Cli::parse();
 
-    log::set(format!(
-        "net4mqtt={}",
-        match args.verbose {
-            0 => Level::WARN,
-            1 => Level::INFO,
-            2 => Level::DEBUG,
-            _ => Level::TRACE,
-        }
-    ));
+    log::set(
+        format!(
+            "net4mqtt={}",
+            match args.verbose {
+                0 => Level::WARN,
+                1 => Level::INFO,
+                2 => Level::DEBUG,
+                _ => Level::TRACE,
+            }
+        ),
+        std::io::stdout,
+    );
 
     trace!("{:?}", args);
     match args.command {
