@@ -107,7 +107,7 @@ pub enum MediaPacket {
 pub(crate) struct ChannelMapping {
     video_rtp: Option<u8>,
     video_rtcp: Option<u8>,
-    pub(crate) audio_rtp: Option<u8>,
+    audio_rtp: Option<u8>,
     audio_rtcp: Option<u8>,
 }
 
