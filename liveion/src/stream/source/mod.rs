@@ -11,6 +11,7 @@ use rtc::rtp::packet::Packet;
 #[cfg(any(feature = "native-source", feature = "source-wayland"))]
 use std::sync::Arc;
 use tokio::sync::broadcast;
+#[cfg(feature = "source-whep")]
 use webrtc::peer_connection::RTCIceServer;
 
 #[cfg(feature = "source-rtsp")]
@@ -62,7 +63,6 @@ pub struct StateChangeEvent {
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub enum MediaPacket {
     #[cfg(any(
         feature = "source-rtsp",
@@ -75,7 +75,10 @@ pub enum MediaPacket {
     /// Packetized audio (Opus) from a native source's audio leg or the
     /// Wayland source's PipeWire leg, separated at the type level so the
     /// bridge injects it into the audio track without inspecting payloads.
-    #[cfg(any(feature = "native-source", feature = "source-wayland"))]
+    #[cfg(any(
+        feature = "encoder-opus",
+        all(feature = "source-wayland", target_os = "linux")
+    ))]
     AudioRtpPacket(Arc<Packet>),
     // Placeholder when no concrete source implementation is enabled.
     // The `source` feature alone has no active source types, so this
@@ -95,16 +98,24 @@ pub enum MediaPacket {
 /// channels, WHEP synthesized channels) and the bridge must agree on one
 /// mapping, so it lives here next to `MediaPacket` instead of being
 /// mirrored on both sides.
+#[cfg(any(
+    feature = "source-rtsp",
+    feature = "source-sdp",
+    feature = "source-whep"
+))]
 #[derive(Debug, Clone, Copy)]
-#[allow(dead_code)]
 pub(crate) struct ChannelMapping {
-    pub(crate) video_rtp: Option<u8>,
-    pub(crate) video_rtcp: Option<u8>,
-    pub(crate) audio_rtp: Option<u8>,
-    pub(crate) audio_rtcp: Option<u8>,
+    video_rtp: Option<u8>,
+    video_rtcp: Option<u8>,
+    audio_rtp: Option<u8>,
+    audio_rtcp: Option<u8>,
 }
 
-#[allow(dead_code)]
+#[cfg(any(
+    feature = "source-rtsp",
+    feature = "source-sdp",
+    feature = "source-whep"
+))]
 impl ChannelMapping {
     pub(crate) fn new(has_video: bool, has_audio: bool) -> Self {
         match (has_video, has_audio) {
@@ -352,11 +363,12 @@ pub trait StreamSource: Send + Sync {
 /// an upstream (currently only the WHEP source; RTSP/SDP sources ignore
 /// them).
 #[derive(Debug, Clone, Default)]
-#[allow(dead_code)] // fields are only read by the source-whep feature
 pub struct SourceNetConfig {
     /// ICE servers for the outgoing peer's ICE gathering.
+    #[cfg(feature = "source-whep")]
     pub ice_servers: Vec<RTCIceServer>,
     /// Local UDP/TCP bind addresses ICE binds to.
+    #[cfg(feature = "source-whep")]
     pub ice_addrs: api::webrtc::IceClientAddrs,
 }
 

@@ -144,7 +144,7 @@ mod noop {
         pub fn dec(&self) {}
         pub fn set(&self, _: f64) {}
         /// Only tests read counters back; the lib itself never does.
-        #[allow(dead_code)]
+        #[cfg(test)]
         pub fn get(&self) -> u64 {
             0
         }

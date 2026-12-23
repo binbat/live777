@@ -54,7 +54,7 @@ async fn main() -> Result<()> {
         eprintln!("=== No any config file, use default config ===");
         Default::default()
     };
-    let cfg = config::apply_env(cfg, &config::LIVE777_SPEC)?;
+    let cfg = config::apply_env(cfg)?;
 
     cfg.validate()?;
 

@@ -426,7 +426,17 @@ impl SourceManager {
             .await;
         };
 
+        #[cfg(any(
+            feature = "source-rtsp",
+            feature = "source-sdp",
+            feature = "source-whep"
+        ))]
         let has_video = video_codec.is_some();
+        #[cfg(any(
+            feature = "source-rtsp",
+            feature = "source-sdp",
+            feature = "source-whep"
+        ))]
         let has_audio = audio_codec.is_some();
         #[cfg(any(
             feature = "source-rtsp",
@@ -508,7 +518,17 @@ impl SourceManager {
         let mut bridge = SourceBridge::new(
             stream_id.to_string(),
             forward.clone(),
+            #[cfg(any(
+                feature = "source-rtsp",
+                feature = "source-sdp",
+                feature = "source-whep"
+            ))]
             has_video,
+            #[cfg(any(
+                feature = "source-rtsp",
+                feature = "source-sdp",
+                feature = "source-whep"
+            ))]
             has_audio,
             #[cfg(any(
                 feature = "source-rtsp",

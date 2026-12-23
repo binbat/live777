@@ -105,7 +105,6 @@ bool source_pipeline_start(SourcePipelineHandle* h,
                            char* errbuf,
                            size_t errbuf_len) noexcept;
 void source_pipeline_stop(SourcePipelineHandle* h) noexcept;
-bool source_pipeline_is_running(SourcePipelineHandle* h) noexcept;
 void source_pipeline_request_keyframe(SourcePipelineHandle* h) noexcept;
 
 /// Change the encoder target bitrate at runtime (adaptive bitrate control).

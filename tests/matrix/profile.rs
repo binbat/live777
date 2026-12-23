@@ -58,17 +58,6 @@ impl VideoCodec {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn mime_type(&self) -> &'static str {
-        match self {
-            VideoCodec::Vp8 => "video/VP8",
-            VideoCodec::H264 => "video/H264",
-            VideoCodec::H265 => "video/H265",
-            VideoCodec::Vp9 => "video/VP9",
-            VideoCodec::Av1 => "video/AV1",
-        }
-    }
-
     /// RTP payload type used in the source SDP and FFmpeg output.
     ///
     /// These values are taken from the `rtc` media engine defaults so that

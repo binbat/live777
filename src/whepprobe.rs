@@ -89,12 +89,12 @@ async fn run() -> Result<bool> {
     if args.decode_worker {
         // The worker reserves stdout for binary framing; all diagnostics,
         // including verbose decoder logs, belong exclusively on stderr.
-        log::set_stderr(filter);
+        log::set_with(filter, std::io::stderr);
         livetwo::probe::worker::run_stdio().await?;
         return Ok(true);
     }
     if matches!(args.output, OutputFormat::Json) {
-        log::set_stderr(filter);
+        log::set_with(filter, std::io::stderr);
     } else {
         log::set(filter);
     }

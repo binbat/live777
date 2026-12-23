@@ -216,7 +216,7 @@ async fn run(args: Args) -> Result<bool> {
         log_level, log_level, webrtc_level,
     );
     if matches!(args.acceptance.output, OutputFormat::Json) {
-        log::set_stderr(filter);
+        log::set_with(filter, std::io::stderr);
     } else {
         log::set(filter);
     }

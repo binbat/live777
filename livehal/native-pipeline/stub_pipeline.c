@@ -59,11 +59,6 @@ bool source_pipeline_start(SourcePipelineHandle *h,
 
 void source_pipeline_stop(SourcePipelineHandle *h) { (void)h; }
 
-bool source_pipeline_is_running(SourcePipelineHandle *h) {
-    (void)h;
-    return false;
-}
-
 void source_pipeline_request_keyframe(SourcePipelineHandle *h) { (void)h; }
 
 bool source_pipeline_set_bitrate(SourcePipelineHandle *h, unsigned int bps) {

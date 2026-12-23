@@ -756,8 +756,13 @@ impl Manager {
     }
 
     #[cfg(feature = "source")]
-    pub(crate) fn outgoing_ice_addrs(&self) -> api::webrtc::IceClientAddrs {
-        self.config.outgoing_ice_addrs.clone()
+    pub(crate) fn source_net_config(&self) -> crate::stream::source::SourceNetConfig {
+        crate::stream::source::SourceNetConfig {
+            #[cfg(feature = "source-whep")]
+            ice_servers: self.config.ice_servers.clone(),
+            #[cfg(feature = "source-whep")]
+            ice_addrs: self.config.outgoing_ice_addrs.clone(),
+        }
     }
 
     fn build_forward(&self, stream: &str) -> PeerForward {
@@ -1958,10 +1963,7 @@ impl Manager {
                     stream_id,
                     url,
                     source_cfg,
-                    crate::stream::source::SourceNetConfig {
-                        ice_servers: self.config.ice_servers.clone(),
-                        ice_addrs: self.config.outgoing_ice_addrs.clone(),
-                    },
+                    self.source_net_config(),
                 )
                 .await
                 {

@@ -10,10 +10,10 @@ use serde::de::{
 };
 use serde_json::Value;
 
-pub struct EnvSpec {
-    pub prefix: &'static str,
-    pub whole_value_only: &'static [(&'static str, &'static str)],
-    pub disabled_features: &'static [&'static str],
+pub(crate) struct EnvSpec {
+    prefix: &'static str,
+    whole_value_only: &'static [(&'static str, &'static str)],
+    disabled_features: &'static [&'static str],
 }
 
 impl EnvSpec {
@@ -33,62 +33,65 @@ impl EnvSpec {
     }
 }
 
-#[allow(dead_code)]
-pub const LIVE777_SPEC: EnvSpec = EnvSpec {
-    prefix: "LIVE777__",
-    whole_value_only: &[
-        (
-            "stream",
-            "per-stream paths are not supported; set LIVE777__STREAM to a JSON object",
-        ),
-        #[cfg(feature = "recorder")]
-        (
-            "recorder.storage",
-            "nested recorder.storage paths are not supported; set LIVE777__RECORDER__STORAGE to a JSON object",
-        ),
-    ],
-    disabled_features: &[
-        #[cfg(not(feature = "usage"))]
-        "usage",
-        #[cfg(not(feature = "net4mqtt"))]
-        "net4mqtt",
-        #[cfg(not(feature = "recorder"))]
-        "recorder",
-        #[cfg(not(feature = "rtsp"))]
-        "rtsp",
-    ],
-};
+pub(crate) trait EnvConfig: Serialize + DeserializeOwned {
+    const ENV_SPEC: EnvSpec;
+}
 
-#[allow(dead_code)]
-pub const LIVEMAN_SPEC: EnvSpec = EnvSpec {
-    prefix: "LIVEMAN__",
-    whole_value_only: &[
-        #[cfg(feature = "recorder")]
-        (
-            "recorder.storage",
-            "nested recorder.storage paths are not supported; set LIVEMAN__RECORDER__STORAGE to a JSON object",
-        ),
-        #[cfg(feature = "usage")]
-        (
-            "usage.turns",
-            "nested usage.turns paths are not supported; set LIVEMAN__USAGE__TURNS to a JSON array",
-        ),
-    ],
-    disabled_features: &[
-        #[cfg(not(feature = "usage"))]
-        "usage",
-        #[cfg(not(feature = "net4mqtt"))]
-        "net4mqtt",
-        #[cfg(not(feature = "recorder"))]
-        "recorder",
-    ],
-};
+impl EnvConfig for liveion::config::Config {
+    const ENV_SPEC: EnvSpec = EnvSpec {
+        prefix: "LIVE777__",
+        whole_value_only: &[
+            (
+                "stream",
+                "per-stream paths are not supported; set LIVE777__STREAM to a JSON object",
+            ),
+            #[cfg(feature = "recorder")]
+            (
+                "recorder.storage",
+                "nested recorder.storage paths are not supported; set LIVE777__RECORDER__STORAGE to a JSON object",
+            ),
+        ],
+        disabled_features: &[
+            #[cfg(not(feature = "usage"))]
+            "usage",
+            #[cfg(not(feature = "net4mqtt"))]
+            "net4mqtt",
+            #[cfg(not(feature = "recorder"))]
+            "recorder",
+            #[cfg(not(feature = "rtsp"))]
+            "rtsp",
+        ],
+    };
+}
 
-pub fn apply_env<T>(config: T, spec: &'static EnvSpec) -> Result<T>
-where
-    T: Serialize + DeserializeOwned,
-{
-    apply_env_from(config, std::env::vars_os(), spec)
+impl EnvConfig for liveman::config::Config {
+    const ENV_SPEC: EnvSpec = EnvSpec {
+        prefix: "LIVEMAN__",
+        whole_value_only: &[
+            #[cfg(feature = "recorder")]
+            (
+                "recorder.storage",
+                "nested recorder.storage paths are not supported; set LIVEMAN__RECORDER__STORAGE to a JSON object",
+            ),
+            #[cfg(feature = "usage")]
+            (
+                "usage.turns",
+                "nested usage.turns paths are not supported; set LIVEMAN__USAGE__TURNS to a JSON array",
+            ),
+        ],
+        disabled_features: &[
+            #[cfg(not(feature = "usage"))]
+            "usage",
+            #[cfg(not(feature = "net4mqtt"))]
+            "net4mqtt",
+            #[cfg(not(feature = "recorder"))]
+            "recorder",
+        ],
+    };
+}
+
+pub(crate) fn apply_env<T: EnvConfig>(config: T) -> Result<T> {
+    apply_env_from(config, std::env::vars_os(), &T::ENV_SPEC)
 }
 
 struct Override {
@@ -959,21 +962,29 @@ on_demand = false
         config: liveion::config::Config,
         entries: &[(&str, &str)],
     ) -> Result<liveion::config::Config> {
-        apply_env_from(config, vars(entries), &LIVE777_SPEC)
+        apply_env_from(
+            config,
+            vars(entries),
+            &<liveion::config::Config as EnvConfig>::ENV_SPEC,
+        )
     }
 
     fn apply_liveman(
         config: liveman::config::Config,
         entries: &[(&str, &str)],
     ) -> Result<liveman::config::Config> {
-        apply_env_from(config, vars(entries), &LIVEMAN_SPEC)
+        apply_env_from(
+            config,
+            vars(entries),
+            &<liveman::config::Config as EnvConfig>::ENV_SPEC,
+        )
     }
 
     fn assert_all_value_paths_supported(path: &[String], value: &Value) {
         if !path.is_empty() {
             let key = format!(
                 "{}{}",
-                LIVE777_SPEC.prefix,
+                <liveion::config::Config as EnvConfig>::ENV_SPEC.prefix,
                 path.join("__").to_ascii_uppercase()
             );
             let raw = match value {
@@ -1704,7 +1715,7 @@ mqtt_url = "mqtt://file-broker:1883"
         if !path.is_empty() {
             let key = format!(
                 "{}{}",
-                LIVEMAN_SPEC.prefix,
+                <liveman::config::Config as EnvConfig>::ENV_SPEC.prefix,
                 path.join("__").to_ascii_uppercase()
             );
             let raw = match value {

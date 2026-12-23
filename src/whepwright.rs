@@ -100,7 +100,7 @@ async fn run() -> Result<bool> {
         log_level, log_level, webrtc_level,
     );
     if matches!(args.output, OutputFormat::Json) {
-        log::set_stderr(filter);
+        log::set_with(filter, std::io::stderr);
     } else {
         log::set(filter);
     }

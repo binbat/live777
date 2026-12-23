@@ -1284,11 +1284,8 @@ impl PeerForward {
     /// (a native source's or the wayland source's Opus pipeline hands over
     /// ready-made packets).
     #[cfg(any(
-        feature = "source-rtsp",
-        feature = "source-sdp",
-        feature = "source-whep",
-        feature = "native-source",
-        feature = "source-wayland"
+        feature = "encoder-opus",
+        all(feature = "source-wayland", target_os = "linux")
     ))]
     pub async fn inject_audio_rtp_packet(&self, packet: Arc<Packet>) -> Result<()> {
         let tracks = self.internal.publish_tracks.read().await;

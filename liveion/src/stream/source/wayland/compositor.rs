@@ -14,8 +14,10 @@
 //! buffers), and falls back to a CPU blit of SHM buffers otherwise.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -86,14 +88,14 @@ pub struct CompositorHandle {
     cancel: CancellationToken,
     /// Set by the event-loop thread once GL compositing is up (dmabuf
     /// advertised); false when running the CPU blit fallback.
-    /// Read by the compositor integration tests.
-    #[allow(dead_code)]
+    /// Read by the compositor unit tests.
+    #[cfg(test)]
     gl_active: Arc<AtomicBool>,
     /// The X11 display number once XWayland is ready (`DISPLAY=:N` for X11
     /// clients); `None` while XWayland is starting or when it is
     /// disabled/unavailable.
-    /// Read by the compositor integration tests.
-    #[allow(dead_code)]
+    /// Read by the compositor unit tests.
+    #[cfg(test)]
     x11_display: Arc<Mutex<Option<u32>>>,
     /// Remote-input sink (`input=1`): parsed events from subscriber
     /// datachannels are injected into the seat by the event loop.
@@ -107,16 +109,16 @@ impl CompositorHandle {
     }
 
     /// Whether the compositor initialized GL compositing (dmabuf support).
-    /// Read by the compositor integration tests.
-    #[allow(dead_code)]
+    /// Read by the compositor unit tests.
+    #[cfg(test)]
     pub fn gl_active(&self) -> bool {
         self.gl_active.load(Ordering::Relaxed)
     }
 
     /// X11 display number for X11 clients (`DISPLAY=:N`), once XWayland is
     /// up. `None` when X11 support is off or XWayland is not ready (yet).
-    /// Read by the compositor integration tests.
-    #[allow(dead_code)]
+    /// Read by the compositor unit tests.
+    #[cfg(test)]
     pub fn x11_display(&self) -> Option<u32> {
         *self.x11_display.lock().unwrap()
     }
@@ -167,6 +169,7 @@ pub fn spawn(
         Display::new().map_err(|e| anyhow::anyhow!("failed to create Wayland display: {e}"))?;
     let dh = display.handle();
     let state = WaylandState::new(&dh, config, frame_tx, repaint_request);
+    #[cfg(test)]
     let x11_display = state.x11_display.clone();
 
     let listener = ListeningSocketSource::with_name(&config.socket_name).map_err(|e| {
@@ -180,7 +183,9 @@ pub fn spawn(
     let period = Duration::from_secs_f64(1.0 / f64::from(config.fps));
     let socket_name = config.socket_name.clone();
     let thread_cancel = cancel.clone();
+    #[cfg(test)]
     let gl_active = Arc::new(AtomicBool::new(false));
+    #[cfg(test)]
     let thread_gl_active = gl_active.clone();
     let (input_tx, input_rx) = match config.input {
         true => {
@@ -198,6 +203,7 @@ pub fn spawn(
                 listener,
                 period,
                 thread_cancel,
+                #[cfg(test)]
                 thread_gl_active,
                 input_rx,
             )
@@ -213,7 +219,9 @@ pub fn spawn(
         socket_name,
         thread: Some(thread),
         cancel,
+        #[cfg(test)]
         gl_active,
+        #[cfg(test)]
         x11_display,
         input_tx,
     })
@@ -228,7 +236,7 @@ fn run(
     listener: ListeningSocketSource,
     period: Duration,
     cancel: CancellationToken,
-    gl_active: Arc<AtomicBool>,
+    #[cfg(test)] gl_active: Arc<AtomicBool>,
     input_rx: Option<channel::Channel<InputEvent>>,
 ) {
     let socket_name = state.socket_name.clone();
@@ -310,6 +318,7 @@ fn run(
             }
         }
     }
+    #[cfg(test)]
     gl_active.store(gl.is_some(), Ordering::Relaxed);
 
     // X11 support: spawn XWayland as a client of this compositor. Optional —
@@ -361,7 +370,10 @@ fn run(
                                         state.socket_name,
                                         display_number
                                     );
-                                    *state.x11_display.lock().unwrap() = Some(display_number);
+                                    #[cfg(test)]
+                                    {
+                                        *state.x11_display.lock().unwrap() = Some(display_number);
+                                    }
                                     state.xwm = Some(wm);
                                 }
                                 Err(e) => {
@@ -514,6 +526,7 @@ struct WaylandState {
     /// The running X11 window manager; set when XWayland reports ready.
     xwm: Option<X11Wm>,
     /// The ready XWayland display number, shared with `CompositorHandle`.
+    #[cfg(test)]
     x11_display: Arc<Mutex<Option<u32>>>,
     logged_unsupported_scale: bool,
     logged_unsupported_transform: bool,
@@ -608,6 +621,7 @@ impl WaylandState {
             xwayland_enabled: config.xwayland,
             xdisplay: config.xdisplay,
             xwm: None,
+            #[cfg(test)]
             x11_display: Arc::new(Mutex::new(None)),
             logged_unsupported_scale: false,
             logged_unsupported_transform: false,

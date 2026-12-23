@@ -15,24 +15,6 @@ pub struct PlaywrightWhepPlayer {
     pub browser: Browser,
 }
 
-impl PlaywrightWhepPlayer {
-    #[allow(dead_code)]
-    pub fn webkit() -> Self {
-        Self {
-            browser: Browser::Webkit,
-            ..Default::default()
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn firefox() -> Self {
-        Self {
-            browser: Browser::Firefox,
-            ..Default::default()
-        }
-    }
-}
-
 impl Default for PlaywrightWhepPlayer {
     fn default() -> Self {
         Self {

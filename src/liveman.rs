@@ -34,7 +34,7 @@ async fn main() -> Result<()> {
         eprintln!("=== No any config file, use default config ===");
         Default::default()
     };
-    let mut cfg = config::apply_env(cfg, &config::LIVEMAN_SPEC)?;
+    let mut cfg = config::apply_env(cfg)?;
 
     cfg.validate()?;
 
