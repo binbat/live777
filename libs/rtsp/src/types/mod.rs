@@ -406,52 +406,47 @@ impl From<VideoCodecParams> for rtc::rtp_transceiver::rtp_sender::RTCRtpCodec {
             } => {
                 let profile = profile_level_id.as_deref().unwrap_or("42001f");
                 let mode = packetization_mode.unwrap_or(1);
-                rtc::rtp_transceiver::rtp_sender::RTCRtpCodec {
-                    mime_type: "video/H264".to_string(),
-                    clock_rate,
-                    channels: 0,
-                    sdp_fmtp_line: format!(
+                rtc::rtp_transceiver::rtp_sender::RTCRtpCodec::default()
+                    .with_mime_type("video/H264".to_string())
+                    .with_clock_rate(clock_rate)
+                    .with_channels(0)
+                    .with_sdp_fmtp_line(format!(
                         "level-asymmetry-allowed=1;packetization-mode={};profile-level-id={}",
                         mode, profile
-                    ),
-                    rtcp_feedback: video_rtcp_feedback(),
-                }
+                    ))
+                    .with_rtcp_feedback(video_rtcp_feedback())
             }
             VideoCodecParams::H265 { clock_rate, .. } => {
-                rtc::rtp_transceiver::rtp_sender::RTCRtpCodec {
-                    mime_type: "video/H265".to_string(),
-                    clock_rate,
-                    channels: 0,
-                    sdp_fmtp_line: "".to_string(),
-                    rtcp_feedback: video_rtcp_feedback(),
-                }
+                rtc::rtp_transceiver::rtp_sender::RTCRtpCodec::default()
+                    .with_mime_type("video/H265".to_string())
+                    .with_clock_rate(clock_rate)
+                    .with_channels(0)
+                    .with_sdp_fmtp_line("".to_string())
+                    .with_rtcp_feedback(video_rtcp_feedback())
             }
             VideoCodecParams::VP8 { clock_rate, .. } => {
-                rtc::rtp_transceiver::rtp_sender::RTCRtpCodec {
-                    mime_type: "video/VP8".to_string(),
-                    clock_rate,
-                    channels: 0,
-                    sdp_fmtp_line: "".to_string(),
-                    rtcp_feedback: video_rtcp_feedback(),
-                }
+                rtc::rtp_transceiver::rtp_sender::RTCRtpCodec::default()
+                    .with_mime_type("video/VP8".to_string())
+                    .with_clock_rate(clock_rate)
+                    .with_channels(0)
+                    .with_sdp_fmtp_line("".to_string())
+                    .with_rtcp_feedback(video_rtcp_feedback())
             }
             VideoCodecParams::VP9 { clock_rate, .. } => {
-                rtc::rtp_transceiver::rtp_sender::RTCRtpCodec {
-                    mime_type: "video/VP9".to_string(),
-                    clock_rate,
-                    channels: 0,
-                    sdp_fmtp_line: "profile-id=0".to_string(),
-                    rtcp_feedback: video_rtcp_feedback(),
-                }
+                rtc::rtp_transceiver::rtp_sender::RTCRtpCodec::default()
+                    .with_mime_type("video/VP9".to_string())
+                    .with_clock_rate(clock_rate)
+                    .with_channels(0)
+                    .with_sdp_fmtp_line("profile-id=0".to_string())
+                    .with_rtcp_feedback(video_rtcp_feedback())
             }
             VideoCodecParams::AV1 { clock_rate, .. } => {
-                rtc::rtp_transceiver::rtp_sender::RTCRtpCodec {
-                    mime_type: "video/AV1".to_string(),
-                    clock_rate,
-                    channels: 0,
-                    sdp_fmtp_line: "profile-id=0".to_string(),
-                    rtcp_feedback: video_rtcp_feedback(),
-                }
+                rtc::rtp_transceiver::rtp_sender::RTCRtpCodec::default()
+                    .with_mime_type("video/AV1".to_string())
+                    .with_clock_rate(clock_rate)
+                    .with_channels(0)
+                    .with_sdp_fmtp_line("profile-id=0".to_string())
+                    .with_rtcp_feedback(video_rtcp_feedback())
             }
         }
     }
@@ -459,42 +454,36 @@ impl From<VideoCodecParams> for rtc::rtp_transceiver::rtp_sender::RTCRtpCodec {
 
 pub fn video_rtcp_feedback() -> Vec<rtc::rtp_transceiver::rtp_sender::RTCPFeedback> {
     vec![
-        rtc::rtp_transceiver::rtp_sender::RTCPFeedback {
-            typ: "goog-remb".to_string(),
-            parameter: "".to_string(),
-        },
-        rtc::rtp_transceiver::rtp_sender::RTCPFeedback {
-            typ: "transport-cc".to_string(),
-            parameter: "".to_string(),
-        },
-        rtc::rtp_transceiver::rtp_sender::RTCPFeedback {
-            typ: "ccm".to_string(),
-            parameter: "fir".to_string(),
-        },
-        rtc::rtp_transceiver::rtp_sender::RTCPFeedback {
-            typ: "nack".to_string(),
-            parameter: "".to_string(),
-        },
-        rtc::rtp_transceiver::rtp_sender::RTCPFeedback {
-            typ: "nack".to_string(),
-            parameter: "pli".to_string(),
-        },
+        rtc::rtp_transceiver::rtp_sender::RTCPFeedback::default()
+            .with_typ("goog-remb".to_string())
+            .with_parameter("".to_string()),
+        rtc::rtp_transceiver::rtp_sender::RTCPFeedback::default()
+            .with_typ("transport-cc".to_string())
+            .with_parameter("".to_string()),
+        rtc::rtp_transceiver::rtp_sender::RTCPFeedback::default()
+            .with_typ("ccm".to_string())
+            .with_parameter("fir".to_string()),
+        rtc::rtp_transceiver::rtp_sender::RTCPFeedback::default()
+            .with_typ("nack".to_string())
+            .with_parameter("".to_string()),
+        rtc::rtp_transceiver::rtp_sender::RTCPFeedback::default()
+            .with_typ("nack".to_string())
+            .with_parameter("pli".to_string()),
     ]
 }
 
 impl From<AudioCodecParams> for rtc::rtp_transceiver::rtp_sender::RTCRtpCodec {
     fn from(params: AudioCodecParams) -> Self {
-        rtc::rtp_transceiver::rtp_sender::RTCRtpCodec {
-            mime_type: format!("audio/{}", params.codec),
-            clock_rate: params.clock_rate,
-            channels: params.channels,
-            sdp_fmtp_line: if params.codec.eq_ignore_ascii_case("opus") {
+        rtc::rtp_transceiver::rtp_sender::RTCRtpCodec::default()
+            .with_mime_type(format!("audio/{}", params.codec))
+            .with_clock_rate(params.clock_rate)
+            .with_channels(params.channels)
+            .with_sdp_fmtp_line(if params.codec.eq_ignore_ascii_case("opus") {
                 "minptime=10;useinbandfec=1".to_string()
             } else {
                 "".to_string()
-            },
-            rtcp_feedback: vec![],
-        }
+            })
+            .with_rtcp_feedback(vec![])
     }
 }
 

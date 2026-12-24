@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::metrics;
-use rtc::interceptor::{Interceptor, Packet, StreamInfo, TaggedPacket};
+use rtc::interceptor::{Interceptor, Packet, StreamInfo, TaggedInterceptorEvent, TaggedPacket};
 use rtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
 use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use rtc::rtcp::payload_feedbacks::receiver_estimated_maximum_bitrate::ReceiverEstimatedMaximumBitrate;
@@ -238,10 +238,10 @@ impl SubscribeQualityInterceptor {
     }
 }
 
-impl Protocol<TaggedPacket, TaggedPacket, ()> for SubscribeQualityInterceptor {
+impl Protocol<TaggedPacket, TaggedPacket, TaggedInterceptorEvent> for SubscribeQualityInterceptor {
     type Rout = TaggedPacket;
     type Wout = TaggedPacket;
-    type Eout = ();
+    type Eout = TaggedInterceptorEvent;
     type Time = Instant;
     type Error = Error;
 
@@ -264,10 +264,10 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for SubscribeQualityInterceptor {
     fn poll_write(&mut self) -> Option<TaggedPacket> {
         self.write_queue.pop_front()
     }
-    fn handle_event(&mut self, _evt: ()) -> Result<(), Error> {
+    fn handle_event(&mut self, _evt: TaggedInterceptorEvent) -> Result<(), Error> {
         Ok(())
     }
-    fn poll_event(&mut self) -> Option<()> {
+    fn poll_event(&mut self) -> Option<TaggedInterceptorEvent> {
         None
     }
     fn handle_timeout(&mut self, _now: Instant) -> Result<(), Error> {
@@ -276,7 +276,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for SubscribeQualityInterceptor {
     fn poll_timeout(&mut self) -> Option<Instant> {
         None
     }
-    fn close(&mut self) -> Result<(), Error> {
+    fn close(&mut self, _now: Instant) -> Result<(), Error> {
         self.read_queue.clear();
         self.write_queue.clear();
         Ok(())
@@ -315,10 +315,10 @@ mod tests {
     #[test]
     fn twcc_feedback_drives_loss() {
         let stats = SubscribeRtcpStats::new();
-        let twcc = TransportLayerCc {
-            media_ssrc: 42,
-            packet_status_count: 10,
-            recv_deltas: vec![
+        let twcc = TransportLayerCc::default()
+            .with_media_ssrc(42)
+            .with_packet_status_count(10)
+            .with_recv_deltas(vec![
                 Default::default(),
                 Default::default(),
                 Default::default(),
@@ -326,9 +326,7 @@ mod tests {
                 Default::default(),
                 Default::default(),
                 Default::default(),
-            ],
-            ..Default::default()
-        };
+            ]);
         let q = sample_after(&stats, vec![Box::new(twcc)]);
         assert!(q.twcc);
         // 3 of 10 packets lost.
@@ -338,14 +336,11 @@ mod tests {
     #[test]
     fn rr_fraction_used_without_twcc() {
         let stats = SubscribeRtcpStats::new();
-        let rr = ReceiverReport {
-            reports: vec![ReceptionReport {
-                ssrc: 7,
-                fraction_lost: 128, // 50%
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
+        let rr = ReceiverReport::default().with_reports(vec![
+            ReceptionReport::default()
+                .with_ssrc(7)
+                .with_fraction_lost(128),
+        ]);
         let q = sample_after(&stats, vec![Box::new(rr)]);
         assert!(!q.twcc);
         assert!((q.loss - 0.5).abs() < 1e-6);
@@ -354,18 +349,16 @@ mod tests {
     #[test]
     fn nack_and_pli_counted() {
         let stats = SubscribeRtcpStats::new();
-        let nack = TransportLayerNack {
-            media_ssrc: 1,
-            nacks: vec![NackPair {
-                packet_id: 100,
-                lost_packets: 0b101, // 3 packets total
-            }],
-            ..Default::default()
-        };
-        let pli = PictureLossIndication {
-            sender_ssrc: 0,
-            media_ssrc: 1,
-        };
+        let nack = TransportLayerNack::default()
+            .with_media_ssrc(1)
+            .with_nacks(vec![
+                NackPair::default()
+                    .with_packet_id(100)
+                    .with_lost_packets(0b101),
+            ]);
+        let pli = PictureLossIndication::default()
+            .with_sender_ssrc(0)
+            .with_media_ssrc(1);
         let q = sample_after(&stats, vec![Box::new(nack), Box::new(pli)]);
         assert_eq!(q.pli_fir, 1);
         // Window duration ~0s in tests, so only check the count moved via a
@@ -378,12 +371,10 @@ mod tests {
         let stats = SubscribeRtcpStats::new();
         stats.video_ssrcs.lock().unwrap().insert(100);
         // Feedback for an unknown (audio) SSRC must not move the counters.
-        let twcc = TransportLayerCc {
-            media_ssrc: 200,
-            packet_status_count: 10,
-            recv_deltas: vec![],
-            ..Default::default()
-        };
+        let twcc = TransportLayerCc::default()
+            .with_media_ssrc(200)
+            .with_packet_status_count(10)
+            .with_recv_deltas(vec![]);
         let q = sample_after(&stats, vec![Box::new(twcc)]);
         assert!(!q.twcc);
         assert_eq!(q.loss, 0.0);
@@ -392,11 +383,10 @@ mod tests {
     #[test]
     fn fir_remb_and_other_kinds_counted() {
         let stats = SubscribeRtcpStats::new();
-        let fir = FullIntraRequest {
-            sender_ssrc: 0,
-            media_ssrc: 1,
-            fir: vec![],
-        };
+        let fir = FullIntraRequest::default()
+            .with_sender_ssrc(0)
+            .with_media_ssrc(1)
+            .with_fir(vec![]);
         let remb = ReceiverEstimatedMaximumBitrate::default();
         // No dedicated arm in observe(): unclassified packets land in the
         // "other" metric kind (a SenderReport as a convenient example).

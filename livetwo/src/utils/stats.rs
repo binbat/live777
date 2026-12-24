@@ -367,7 +367,7 @@ pub async fn start_stats_monitor(
         loop {
             tokio::select! {
                 _ = interval.tick() => {
-                    // In the new API, stats are accessed via get_stats(now, selector)
+                    // In the new API, stats are accessed via get_stats(selector)
                     // which returns RTCStatsReport. This needs to be re-implemented
                     // with the new stats API.
                     debug!("Stats tick (not yet implemented for new API)");

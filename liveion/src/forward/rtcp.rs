@@ -25,19 +25,22 @@ impl RtcpMessage {
 
     pub(crate) fn to_rtcp_packet(self, ssrc: u32) -> Box<dyn Packet + Send + Sync> {
         match self {
-            RtcpMessage::_FullIntraRequest => Box::new(FullIntraRequest {
-                sender_ssrc: 0,
-                media_ssrc: ssrc,
-                fir: vec![],
-            }),
-            RtcpMessage::PictureLossIndication => Box::new(PictureLossIndication {
-                sender_ssrc: 0,
-                media_ssrc: ssrc,
-            }),
-            RtcpMessage::_SliceLossIndication => Box::new(SliceLossIndication {
-                sender_ssrc: 0,
-                media_ssrc: ssrc,
-                sli_entries: vec![],
+            RtcpMessage::_FullIntraRequest => Box::new(
+                FullIntraRequest::default()
+                    .with_sender_ssrc(0)
+                    .with_media_ssrc(ssrc)
+                    .with_fir(vec![]),
+            ),
+            RtcpMessage::PictureLossIndication => Box::new(
+                PictureLossIndication::default()
+                    .with_sender_ssrc(0)
+                    .with_media_ssrc(ssrc),
+            ),
+            RtcpMessage::_SliceLossIndication => Box::new({
+                let mut packet = SliceLossIndication::default();
+                packet.sender_ssrc = 0;
+                packet.media_ssrc = ssrc;
+                packet
             }),
         }
     }
@@ -53,25 +56,28 @@ mod tests {
     #[test]
     fn bridge_accepts_keyframe_feedback() {
         assert!(matches!(
-            RtcpMessage::_from_rtcp_packet(Box::new(PictureLossIndication {
-                sender_ssrc: 1,
-                media_ssrc: 2,
-            })),
+            RtcpMessage::_from_rtcp_packet(Box::new(
+                PictureLossIndication::default()
+                    .with_sender_ssrc(1)
+                    .with_media_ssrc(2)
+            )),
             Some(RtcpMessage::PictureLossIndication)
         ));
         assert!(matches!(
-            RtcpMessage::_from_rtcp_packet(Box::new(FullIntraRequest {
-                sender_ssrc: 1,
-                media_ssrc: 2,
-                fir: vec![],
-            })),
+            RtcpMessage::_from_rtcp_packet(Box::new(
+                FullIntraRequest::default()
+                    .with_sender_ssrc(1)
+                    .with_media_ssrc(2)
+                    .with_fir(vec![])
+            )),
             Some(RtcpMessage::_FullIntraRequest)
         ));
         assert!(matches!(
-            RtcpMessage::_from_rtcp_packet(Box::new(SliceLossIndication {
-                sender_ssrc: 1,
-                media_ssrc: 2,
-                sli_entries: vec![],
+            RtcpMessage::_from_rtcp_packet(Box::new({
+                let mut packet = SliceLossIndication::default();
+                packet.sender_ssrc = 1;
+                packet.media_ssrc = 2;
+                packet
             })),
             Some(RtcpMessage::_SliceLossIndication)
         ));

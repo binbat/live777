@@ -277,14 +277,11 @@ pub async fn setup_video_track(
         video_track_id.clone(),
         video_track_id.clone(),
         RtpCodecKind::Video,
-        vec![RTCRtpEncodingParameters {
-            rtp_coding_parameters: RTCRtpCodingParameters {
-                ssrc: Some(video_ssrc),
-                ..Default::default()
-            },
-            codec: video_codec.clone(),
-            ..Default::default()
-        }],
+        vec![
+            RTCRtpEncodingParameters::default()
+                .with_rtp_coding_parameters(RTCRtpCodingParameters::default().with_ssrc(video_ssrc))
+                .with_codec(video_codec.clone()),
+        ],
     );
     let video_track = Arc::new(TrackLocalStaticRTP::new(media_track));
 
@@ -394,14 +391,11 @@ pub async fn setup_audio_track(
         audio_track_id.clone(),
         audio_track_id.clone(),
         RtpCodecKind::Audio,
-        vec![RTCRtpEncodingParameters {
-            rtp_coding_parameters: RTCRtpCodingParameters {
-                ssrc: Some(audio_ssrc),
-                ..Default::default()
-            },
-            codec: audio_codec.clone(),
-            ..Default::default()
-        }],
+        vec![
+            RTCRtpEncodingParameters::default()
+                .with_rtp_coding_parameters(RTCRtpCodingParameters::default().with_ssrc(audio_ssrc))
+                .with_codec(audio_codec.clone()),
+        ],
     );
     let audio_track = Arc::new(TrackLocalStaticRTP::new(media_track));
 

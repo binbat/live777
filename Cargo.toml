@@ -101,15 +101,13 @@ repository = "https://github.com/binbat/live777"
 
 [workspace.dependencies]
 async-trait = "0.1"
-# Pinned to webrtc-rs/webrtc becba1fd (rtc submodule 321f5ac3);
-# return to crates.io once a release includes these changes.
-webrtc = { git = "https://github.com/webrtc-rs/webrtc", rev = "becba1fd2a2a1514431eda19d4c4fbbbfc8ebad0", features = ["runtime-tokio"] }
-rtc = { git = "https://github.com/webrtc-rs/webrtc", rev = "becba1fd2a2a1514431eda19d4c4fbbbfc8ebad0" }
-rtc-ice = { git = "https://github.com/webrtc-rs/webrtc", rev = "becba1fd2a2a1514431eda19d4c4fbbbfc8ebad0" }
-rtc-interceptor = { git = "https://github.com/webrtc-rs/webrtc", rev = "becba1fd2a2a1514431eda19d4c4fbbbfc8ebad0" }
-rtc-rtcp = { git = "https://github.com/webrtc-rs/webrtc", rev = "becba1fd2a2a1514431eda19d4c4fbbbfc8ebad0" }
-rtc-rtp = { git = "https://github.com/webrtc-rs/webrtc", rev = "becba1fd2a2a1514431eda19d4c4fbbbfc8ebad0" }
-rtc-shared = { git = "https://github.com/webrtc-rs/webrtc", rev = "becba1fd2a2a1514431eda19d4c4fbbbfc8ebad0" }
+webrtc = { version = "0.22.0-alpha.1", features = ["runtime-tokio"] }
+rtc = "0.22.0-alpha.1"
+rtc-ice = "0.22.0-alpha.1"
+rtc-interceptor = "0.22.0-alpha.1"
+rtc-rtcp = "0.22.0-alpha.1"
+rtc-rtp = "0.22.0-alpha.1"
+rtc-shared = "0.22.0-alpha.1"
 sdp = "0.17.4"
 
 axum = "0.8"

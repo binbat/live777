@@ -114,8 +114,8 @@ pub struct WebRtc {
     /// - `"udp://auto"` or port `0` (e.g. `["udp://127.0.0.1:0"]`): each session
     ///   binds its own ephemeral socket/listener.
     /// - Fixed non-zero port (e.g. `["udp://0.0.0.0:8189"]`,
-    ///   `["tcp://0.0.0.0:8189"]`): binds one shared `UDPMuxDefault` /
-    ///   `TCPMuxDefault` at startup and multiplexes every server-side WHIP/WHEP
+    ///   `["tcp://0.0.0.0:8189"]`): binds one shared `UdpMuxDefault` /
+    ///   `TcpMuxDefault` at startup and multiplexes every server-side WHIP/WHEP
     ///   session over it by ICE ufrag (single-port mode). UDP and TCP can
     ///   share the same port number. UDP-muxed sessions gather host candidates
     ///   only, so `[[ice_servers]]` do not apply to them.

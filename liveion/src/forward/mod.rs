@@ -32,8 +32,8 @@ use tracing::trace;
 ))]
 use tracing::warn;
 use webrtc::peer_connection::crypto::RTCCryptoProvider;
-use webrtc::peer_connection::transport::tcp_mux::TCPMux;
-use webrtc::peer_connection::transport::udp_mux::UDPMux;
+use webrtc::peer_connection::transport::tcp_mux::TcpMux;
+use webrtc::peer_connection::transport::udp_mux::UdpMux;
 use webrtc::peer_connection::{
     PeerConnection, RTCIceCandidateInit, RTCIceServer, RTCPeerConnectionState,
     RTCSessionDescription,
@@ -175,15 +175,15 @@ pub(crate) struct IceConfig {
     /// Single shared UDP socket every server-side session multiplexes over
     /// (fixed `udp://` port in `[webrtc] ice_addrs`); overrides `ice_udp_addrs`
     /// when set.
-    pub udp_mux: Option<Arc<dyn UDPMux>>,
+    pub udp_mux: Option<Arc<dyn UdpMux>>,
     /// Per-connection ICE-TCP bind addresses (ephemeral `tcp://` port in
     /// `[webrtc] ice_addrs`).
     pub ice_tcp_addrs: Vec<SocketAddr>,
     /// Single shared ICE-TCP listener every server-side session accepts on
     /// (fixed `tcp://` port in `[webrtc] ice_addrs`); adds passive TCP host
     /// candidates when set.
-    pub tcp_mux: Option<Arc<dyn TCPMux>>,
-    /// Shared crypto provider (reused with `UDPMuxDefault` when UDP muxed).
+    pub tcp_mux: Option<Arc<dyn TcpMux>>,
+    /// Shared crypto provider (reused with `UdpMuxDefault` when UDP muxed).
     pub crypto_provider: Option<Arc<dyn RTCCryptoProvider>>,
     /// Server-side sessions run as an ICE Lite agent (RFC 8445 section 2.7):
     /// answer with `a=ice-lite`, respond to connectivity checks but never
@@ -1144,13 +1144,12 @@ fn parse_ice_candidate(content: String) -> Result<Vec<RTCIceCandidateInit>> {
                     tracing::warn!("Skipping unusable remote ICE candidate: {value}");
                     continue;
                 }
-                ice_candidates.push(RTCIceCandidateInit {
-                    candidate: value,
-                    sdp_mid: Some(mid.clone()),
-                    sdp_mline_index: Some(mline_index),
-                    username_fragment: None,
-                    url: None,
-                });
+                ice_candidates.push(
+                    RTCIceCandidateInit::default()
+                        .with_candidate(value)
+                        .with_sdp_mid(mid.clone())
+                        .with_sdp_mline_index(mline_index),
+                );
             }
         }
     }
@@ -1495,11 +1494,11 @@ a=end-of-candidates";
             .try_init();
         let (dc_tx, mut dc_rx) = tokio::sync::mpsc::unbounded_channel();
         let offer_peer: Arc<dyn PeerConnection> = Arc::new(
-            PeerConnectionBuilder::<std::net::SocketAddr>::new()
+            PeerConnectionBuilder::new()
                 .with_media_engine(MediaEngine::default())
                 .with_handler(Arc::new(ChannelCapturingHandler { tx: dc_tx }))
                 .with_configuration(RTCConfigurationBuilder::new().build())
-                .with_udp_addrs(vec!["127.0.0.1:0".parse().unwrap()])
+                .with_udp_addrs(vec!["127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()])
                 .build()
                 .await?,
         );
@@ -1518,7 +1517,11 @@ a=end-of-candidates";
         };
         let forward = PeerForward::new(
             "server-cable-test",
-            super::IceConfig::unmuxed(vec![], vec!["127.0.0.1:0".parse().unwrap()], true),
+            super::IceConfig::unmuxed(
+                vec![],
+                vec!["127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()],
+                true,
+            ),
             std::sync::Arc::new(crate::stream::cable::CableHub::from_configs(&[cable])),
             api::strategy::Strategy::default(),
             tokio::sync::broadcast::channel(4).0,
@@ -1560,11 +1563,11 @@ a=end-of-candidates";
     async fn client_channel_matching_a_server_cable_is_closed() -> crate::result::Result<()> {
         let (_dc_tx, mut dc_rx) = tokio::sync::mpsc::unbounded_channel::<Arc<dyn DataChannel>>();
         let offer_peer: Arc<dyn PeerConnection> = Arc::new(
-            PeerConnectionBuilder::<std::net::SocketAddr>::new()
+            PeerConnectionBuilder::new()
                 .with_media_engine(MediaEngine::default())
                 .with_handler(Arc::new(ChannelCapturingHandler { tx: _dc_tx }))
                 .with_configuration(RTCConfigurationBuilder::new().build())
-                .with_udp_addrs(vec!["127.0.0.1:0".parse().unwrap()])
+                .with_udp_addrs(vec!["127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()])
                 .build()
                 .await?,
         );
@@ -1575,7 +1578,11 @@ a=end-of-candidates";
 
         let forward = PeerForward::new(
             "cable-dedupe-test",
-            super::IceConfig::unmuxed(vec![], vec!["127.0.0.1:0".parse().unwrap()], true),
+            super::IceConfig::unmuxed(
+                vec![],
+                vec!["127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()],
+                true,
+            ),
             std::sync::Arc::new(crate::stream::cable::CableHub::from_configs(&[
                 crate::config::CableConfig::new("control"),
             ])),
@@ -1615,18 +1622,18 @@ a=end-of-candidates";
         let mut media_engine = MediaEngine::default();
         media_engine.register_default_codecs()?;
         let registry = Registry::new();
-        let registry = configure_nack(registry, &mut media_engine);
-        let registry = configure_rtcp_reports(registry);
+        let registry = configure_nack(registry, &mut media_engine)?;
+        let registry = configure_rtcp_reports(registry)?;
         configure_simulcast_extension_headers(&mut media_engine)?;
         let registry = configure_twcc_sender_only(registry, &mut media_engine)?;
 
         let offer_peer: std::sync::Arc<dyn PeerConnection> = std::sync::Arc::new(
-            PeerConnectionBuilder::<std::net::SocketAddr>::new()
+            PeerConnectionBuilder::new()
                 .with_media_engine(media_engine)
                 .with_interceptor_registry(registry)
                 .with_handler(std::sync::Arc::new(TestPeerHandler))
                 .with_configuration(RTCConfigurationBuilder::new().build())
-                .with_udp_addrs(vec!["127.0.0.1:0".parse().unwrap()])
+                .with_udp_addrs(vec!["127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()])
                 .build()
                 .await?,
         );
@@ -1635,20 +1642,18 @@ a=end-of-candidates";
             "video".to_owned(),
             "video".to_owned(),
             RtpCodecKind::Video,
-            vec![RTCRtpEncodingParameters {
-                rtp_coding_parameters: RTCRtpCodingParameters {
-                    ssrc: Some(1),
-                    ..Default::default()
-                },
-                codec: RTCRtpCodec {
-                    mime_type: MIME_TYPE_VP8.to_owned(),
-                    clock_rate: 90000,
-                    channels: 0,
-                    sdp_fmtp_line: "".to_owned(),
-                    rtcp_feedback: vec![],
-                },
-                ..Default::default()
-            }],
+            vec![
+                RTCRtpEncodingParameters::default()
+                    .with_rtp_coding_parameters(RTCRtpCodingParameters::default().with_ssrc(1))
+                    .with_codec(
+                        RTCRtpCodec::default()
+                            .with_mime_type(MIME_TYPE_VP8.to_owned())
+                            .with_clock_rate(90000)
+                            .with_channels(0)
+                            .with_sdp_fmtp_line("".to_owned())
+                            .with_rtcp_feedback(vec![]),
+                    ),
+            ],
         );
         offer_peer
             .add_track(std::sync::Arc::new(TrackLocalStaticRTP::new(media_track)))
@@ -1657,7 +1662,11 @@ a=end-of-candidates";
         let offer = offer_peer.create_offer(None).await?;
         let forward = PeerForward::new(
             "bwe-contract-test",
-            super::IceConfig::unmuxed(vec![], vec!["127.0.0.1:0".parse().unwrap()], true),
+            super::IceConfig::unmuxed(
+                vec![],
+                vec!["127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()],
+                true,
+            ),
             std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
             api::strategy::Strategy::default(),
             tokio::sync::broadcast::channel(4).0,
@@ -1704,11 +1713,11 @@ a=end-of-candidates";
         media_engine.register_default_codecs()?;
 
         let offer_peer: std::sync::Arc<dyn PeerConnection> = std::sync::Arc::new(
-            PeerConnectionBuilder::<std::net::SocketAddr>::new()
+            PeerConnectionBuilder::new()
                 .with_media_engine(media_engine)
                 .with_handler(std::sync::Arc::new(TestPeerHandler))
                 .with_configuration(RTCConfigurationBuilder::new().build())
-                .with_udp_addrs(vec!["127.0.0.1:0".parse().unwrap()])
+                .with_udp_addrs(vec!["127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()])
                 .build()
                 .await?,
         );
@@ -1717,20 +1726,18 @@ a=end-of-candidates";
             "video".to_owned(),
             "video".to_owned(),
             RtpCodecKind::Video,
-            vec![RTCRtpEncodingParameters {
-                rtp_coding_parameters: RTCRtpCodingParameters {
-                    ssrc: Some(1),
-                    ..Default::default()
-                },
-                codec: RTCRtpCodec {
-                    mime_type: MIME_TYPE_VP8.to_owned(),
-                    clock_rate: 90000,
-                    channels: 0,
-                    sdp_fmtp_line: "".to_owned(),
-                    rtcp_feedback: vec![],
-                },
-                ..Default::default()
-            }],
+            vec![
+                RTCRtpEncodingParameters::default()
+                    .with_rtp_coding_parameters(RTCRtpCodingParameters::default().with_ssrc(1))
+                    .with_codec(
+                        RTCRtpCodec::default()
+                            .with_mime_type(MIME_TYPE_VP8.to_owned())
+                            .with_clock_rate(90000)
+                            .with_channels(0)
+                            .with_sdp_fmtp_line("".to_owned())
+                            .with_rtcp_feedback(vec![]),
+                    ),
+            ],
         );
         offer_peer
             .add_track(std::sync::Arc::new(TrackLocalStaticRTP::new(media_track)))
@@ -1740,7 +1747,11 @@ a=end-of-candidates";
         let (event_tx, mut event_rx) = tokio::sync::broadcast::channel(16);
         let forward = PeerForward::new(
             "lifecycle-test",
-            super::IceConfig::unmuxed(vec![], vec!["127.0.0.1:0".parse().unwrap()], true),
+            super::IceConfig::unmuxed(
+                vec![],
+                vec!["127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()],
+                true,
+            ),
             std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
             api::strategy::Strategy::default(),
             event_tx,
@@ -1795,11 +1806,11 @@ a=end-of-candidates";
         media_engine.register_default_codecs()?;
 
         let offer_peer: std::sync::Arc<dyn PeerConnection> = std::sync::Arc::new(
-            PeerConnectionBuilder::<std::net::SocketAddr>::new()
+            PeerConnectionBuilder::new()
                 .with_media_engine(media_engine)
                 .with_handler(std::sync::Arc::new(TestPeerHandler))
                 .with_configuration(RTCConfigurationBuilder::new().build())
-                .with_udp_addrs(vec!["127.0.0.1:0".parse().unwrap()])
+                .with_udp_addrs(vec!["127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()])
                 .build()
                 .await?,
         );
@@ -1808,20 +1819,18 @@ a=end-of-candidates";
             "video".to_owned(),
             "video".to_owned(),
             RtpCodecKind::Video,
-            vec![RTCRtpEncodingParameters {
-                rtp_coding_parameters: RTCRtpCodingParameters {
-                    ssrc: Some(1),
-                    ..Default::default()
-                },
-                codec: RTCRtpCodec {
-                    mime_type: MIME_TYPE_VP8.to_owned(),
-                    clock_rate: 90000,
-                    channels: 0,
-                    sdp_fmtp_line: "".to_owned(),
-                    rtcp_feedback: vec![],
-                },
-                ..Default::default()
-            }],
+            vec![
+                RTCRtpEncodingParameters::default()
+                    .with_rtp_coding_parameters(RTCRtpCodingParameters::default().with_ssrc(1))
+                    .with_codec(
+                        RTCRtpCodec::default()
+                            .with_mime_type(MIME_TYPE_VP8.to_owned())
+                            .with_clock_rate(90000)
+                            .with_channels(0)
+                            .with_sdp_fmtp_line("".to_owned())
+                            .with_rtcp_feedback(vec![]),
+                    ),
+            ],
         );
         offer_peer
             .add_track(std::sync::Arc::new(TrackLocalStaticRTP::new(media_track)))
@@ -1833,13 +1842,13 @@ a=end-of-candidates";
         answer_media_engine.register_default_codecs()?;
         let gather_complete = std::sync::Arc::new(tokio::sync::Notify::new());
         let answer_peer: std::sync::Arc<dyn PeerConnection> = std::sync::Arc::new(
-            PeerConnectionBuilder::<std::net::SocketAddr>::new()
+            PeerConnectionBuilder::new()
                 .with_media_engine(answer_media_engine)
                 .with_handler(std::sync::Arc::new(GatherCompleteHandler(
                     gather_complete.clone(),
                 )))
                 .with_configuration(RTCConfigurationBuilder::new().build())
-                .with_udp_addrs(vec!["127.0.0.1:0".parse().unwrap()])
+                .with_udp_addrs(vec!["127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()])
                 .build()
                 .await?,
         );
@@ -1909,16 +1918,16 @@ a=end-of-candidates";
         forward
             .add_virtual_track(
                 RtpCodecKind::Video,
-                rtc::rtp_transceiver::rtp_sender::RTCRtpCodecParameters {
-                    rtp_codec: RTCRtpCodec {
-                        mime_type: "video/H264".to_string(),
-                        clock_rate: 90000,
-                        channels: 0,
-                        sdp_fmtp_line: String::new(),
-                        rtcp_feedback: vec![],
-                    },
-                    payload_type: 102,
-                },
+                rtc::rtp_transceiver::rtp_sender::RTCRtpCodecParameters::default()
+                    .with_rtp_codec(
+                        RTCRtpCodec::default()
+                            .with_mime_type("video/H264".to_string())
+                            .with_clock_rate(90000)
+                            .with_channels(0)
+                            .with_sdp_fmtp_line(String::new())
+                            .with_rtcp_feedback(vec![]),
+                    )
+                    .with_payload_type(102),
             )
             .await
             .unwrap();
@@ -1937,11 +1946,11 @@ a=end-of-candidates";
         let mut media_engine = MediaEngine::default();
         media_engine.register_default_codecs()?;
         let offer_peer: std::sync::Arc<dyn PeerConnection> = std::sync::Arc::new(
-            PeerConnectionBuilder::<std::net::SocketAddr>::new()
+            PeerConnectionBuilder::new()
                 .with_media_engine(media_engine)
                 .with_handler(std::sync::Arc::new(TestPeerHandler))
                 .with_configuration(RTCConfigurationBuilder::new().build())
-                .with_udp_addrs(vec!["127.0.0.1:0".parse().unwrap()])
+                .with_udp_addrs(vec!["127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()])
                 .build()
                 .await?,
         );
@@ -1950,20 +1959,18 @@ a=end-of-candidates";
             "video".to_owned(),
             "video".to_owned(),
             RtpCodecKind::Video,
-            vec![RTCRtpEncodingParameters {
-                rtp_coding_parameters: RTCRtpCodingParameters {
-                    ssrc: Some(1),
-                    ..Default::default()
-                },
-                codec: RTCRtpCodec {
-                    mime_type: MIME_TYPE_VP8.to_owned(),
-                    clock_rate: 90000,
-                    channels: 0,
-                    sdp_fmtp_line: "".to_owned(),
-                    rtcp_feedback: vec![],
-                },
-                ..Default::default()
-            }],
+            vec![
+                RTCRtpEncodingParameters::default()
+                    .with_rtp_coding_parameters(RTCRtpCodingParameters::default().with_ssrc(1))
+                    .with_codec(
+                        RTCRtpCodec::default()
+                            .with_mime_type(MIME_TYPE_VP8.to_owned())
+                            .with_clock_rate(90000)
+                            .with_channels(0)
+                            .with_sdp_fmtp_line("".to_owned())
+                            .with_rtcp_feedback(vec![]),
+                    ),
+            ],
         );
         offer_peer
             .add_track(std::sync::Arc::new(TrackLocalStaticRTP::new(media_track)))
@@ -1980,7 +1987,11 @@ a=end-of-candidates";
         let (event_tx, mut event_rx) = tokio::sync::broadcast::channel(16);
         let forward = PeerForward::new(
             "replace-test",
-            super::IceConfig::unmuxed(vec![], vec!["127.0.0.1:0".parse().unwrap()], true),
+            super::IceConfig::unmuxed(
+                vec![],
+                vec!["127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()],
+                true,
+            ),
             std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
             api::strategy::Strategy::default(),
             event_tx,
@@ -2055,7 +2066,11 @@ a=end-of-candidates";
         };
         let forward = PeerForward::new(
             "no-override-test",
-            super::IceConfig::unmuxed(vec![], vec!["127.0.0.1:0".parse().unwrap()], true),
+            super::IceConfig::unmuxed(
+                vec![],
+                vec!["127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()],
+                true,
+            ),
             std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
             strategy,
             tokio::sync::broadcast::channel(4).0,
@@ -2090,7 +2105,11 @@ a=end-of-candidates";
     async fn cascade_pull_incumbent_is_not_displaced() -> crate::result::Result<()> {
         let forward = PeerForward::new(
             "cascade-incumbent-test",
-            super::IceConfig::unmuxed(vec![], vec!["127.0.0.1:0".parse().unwrap()], true),
+            super::IceConfig::unmuxed(
+                vec![],
+                vec!["127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()],
+                true,
+            ),
             std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
             api::strategy::Strategy::default(),
             tokio::sync::broadcast::channel(4).0,
@@ -2143,7 +2162,11 @@ a=end-of-candidates";
     async fn connecting_incumbents_are_not_replaced() -> crate::result::Result<()> {
         let forward = PeerForward::new(
             "cascade-connecting-incumbent-test",
-            super::IceConfig::unmuxed(vec![], vec!["127.0.0.1:0".parse().unwrap()], true),
+            super::IceConfig::unmuxed(
+                vec![],
+                vec!["127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()],
+                true,
+            ),
             std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
             api::strategy::Strategy::default(),
             tokio::sync::broadcast::channel(4).0,
@@ -2202,10 +2225,11 @@ a=end-of-candidates";
         let setters: Vec<Box<dyn StunSetter>> = vec![
             Box::new(req.transaction_id),
             Box::new(BINDING_SUCCESS),
-            Box::new(XorMappedAddress {
-                ip: peer.ip(),
-                port: peer.port(),
-            }),
+            Box::new(
+                XorMappedAddress::default()
+                    .with_ip(peer.ip())
+                    .with_port(peer.port()),
+            ),
         ];
         resp.build(&setters).ok()?;
         Some(resp.raw)
@@ -2235,17 +2259,19 @@ a=end-of-candidates";
         let (stun_addr, stun_task) = spawn_mock_stun_server().await;
         let (offer_peer, offer) = new_offer_peer("ice-499-srflx").await?;
 
-        let mut udp_addrs: Vec<std::net::SocketAddr> = vec!["127.0.0.1:0".parse().unwrap()];
+        let mut udp_addrs: Vec<std::net::SocketAddr> =
+            vec!["127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()];
         if std::net::UdpSocket::bind("[::1]:0").is_ok() {
             udp_addrs.push("[::1]:0".parse().unwrap());
         }
 
         let config = RTCConfigurationBuilder::new()
-            .with_ice_servers(vec![RTCIceServer {
-                urls: vec![format!("stun:{stun_addr}")],
-                username: "u".to_owned(),
-                credential: "p".to_owned(),
-            }])
+            .with_ice_servers(vec![
+                RTCIceServer::default()
+                    .with_urls(vec![format!("stun:{stun_addr}")])
+                    .with_username("u".to_owned())
+                    .with_credential("p".to_owned()),
+            ])
             .build();
 
         let setting_engine = SettingEngineBuilder::new()
@@ -2257,7 +2283,7 @@ a=end-of-candidates";
         answer_media_engine.register_default_codecs()?;
         let gather_complete = std::sync::Arc::new(tokio::sync::Notify::new());
         let answer_peer: std::sync::Arc<dyn PeerConnection> = std::sync::Arc::new(
-            PeerConnectionBuilder::<std::net::SocketAddr>::new()
+            PeerConnectionBuilder::new()
                 .with_media_engine(answer_media_engine)
                 .with_setting_engine(setting_engine)
                 .with_handler(std::sync::Arc::new(GatherCompleteHandler(
@@ -2307,16 +2333,14 @@ a=end-of-candidates";
 
         let config = RTCConfigurationBuilder::new()
             .with_ice_servers(vec![
-                RTCIceServer {
-                    urls: vec![format!("stun:{stun_addr}")],
-                    username: String::new(),
-                    credential: String::new(),
-                },
-                RTCIceServer {
-                    urls: vec![format!("turn:{silent_addr}?transport=udp")],
-                    username: "u".to_owned(),
-                    credential: "p".to_owned(),
-                },
+                RTCIceServer::default()
+                    .with_urls(vec![format!("stun:{stun_addr}")])
+                    .with_username(String::new())
+                    .with_credential(String::new()),
+                RTCIceServer::default()
+                    .with_urls(vec![format!("turn:{silent_addr}?transport=udp")])
+                    .with_username("u".to_owned())
+                    .with_credential("p".to_owned()),
             ])
             .build();
 
@@ -2329,14 +2353,14 @@ a=end-of-candidates";
         answer_media_engine.register_default_codecs()?;
         let gather_complete = std::sync::Arc::new(tokio::sync::Notify::new());
         let answer_peer: std::sync::Arc<dyn PeerConnection> = std::sync::Arc::new(
-            PeerConnectionBuilder::<std::net::SocketAddr>::new()
+            PeerConnectionBuilder::new()
                 .with_media_engine(answer_media_engine)
                 .with_setting_engine(setting_engine)
                 .with_handler(std::sync::Arc::new(GatherCompleteHandler(
                     gather_complete.clone(),
                 )))
                 .with_configuration(config)
-                .with_udp_addrs(vec!["127.0.0.1:0".parse().unwrap()])
+                .with_udp_addrs(vec!["127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()])
                 .build()
                 .await?,
         );
@@ -2408,8 +2432,13 @@ a=end-of-candidates";
             (request_line, auth, body)
         }
 
-        let ice_cfg =
-            || super::IceConfig::unmuxed(vec![], vec!["127.0.0.1:0".parse().unwrap()], true);
+        let ice_cfg = || {
+            super::IceConfig::unmuxed(
+                vec![],
+                vec!["127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()],
+                true,
+            )
+        };
         let upstream = PeerForward::new(
             "cascade-push-auth-up",
             ice_cfg(),

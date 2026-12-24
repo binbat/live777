@@ -26,93 +26,80 @@ pub enum Codec {
 impl From<Codec> for RTCRtpCodec {
     fn from(val: Codec) -> Self {
         let video_rtcp_feedback = vec![
-            RTCPFeedback {
-                typ: "goog-remb".to_owned(),
-                parameter: "".to_owned(),
-            },
-            RTCPFeedback {
-                typ: "transport-cc".to_owned(),
-                parameter: "".to_owned(),
-            },
-            RTCPFeedback {
-                typ: "ccm".to_owned(),
-                parameter: "fir".to_owned(),
-            },
-            RTCPFeedback {
-                typ: "nack".to_owned(),
-                parameter: "".to_owned(),
-            },
-            RTCPFeedback {
-                typ: "nack".to_owned(),
-                parameter: "pli".to_owned(),
-            },
+            RTCPFeedback::default()
+                .with_typ("goog-remb".to_owned())
+                .with_parameter("".to_owned()),
+            RTCPFeedback::default()
+                .with_typ("transport-cc".to_owned())
+                .with_parameter("".to_owned()),
+            RTCPFeedback::default()
+                .with_typ("ccm".to_owned())
+                .with_parameter("fir".to_owned()),
+            RTCPFeedback::default()
+                .with_typ("nack".to_owned())
+                .with_parameter("".to_owned()),
+            RTCPFeedback::default()
+                .with_typ("nack".to_owned())
+                .with_parameter("pli".to_owned()),
         ];
         match val {
-            Codec::Vp8 => RTCRtpCodec {
-                mime_type: MIME_TYPE_VP8.to_owned(),
-                clock_rate: 90000,
-                channels: 0,
-                sdp_fmtp_line: "".to_owned(),
-                rtcp_feedback: video_rtcp_feedback,
-            },
-            Codec::Vp9 => RTCRtpCodec {
-                mime_type: MIME_TYPE_VP9.to_owned(),
-                clock_rate: 90000,
-                channels: 0,
-                sdp_fmtp_line: "profile-id=0".to_owned(),
-                rtcp_feedback: video_rtcp_feedback,
-            },
-            Codec::H264 => RTCRtpCodec {
-                mime_type: MIME_TYPE_H264.to_owned(),
-                clock_rate: 90000,
-                channels: 0,
-                sdp_fmtp_line:
+            Codec::Vp8 => RTCRtpCodec::default()
+                .with_mime_type(MIME_TYPE_VP8.to_owned())
+                .with_clock_rate(90000)
+                .with_channels(0)
+                .with_sdp_fmtp_line("".to_owned())
+                .with_rtcp_feedback(video_rtcp_feedback),
+            Codec::Vp9 => RTCRtpCodec::default()
+                .with_mime_type(MIME_TYPE_VP9.to_owned())
+                .with_clock_rate(90000)
+                .with_channels(0)
+                .with_sdp_fmtp_line("profile-id=0".to_owned())
+                .with_rtcp_feedback(video_rtcp_feedback),
+            Codec::H264 => RTCRtpCodec::default()
+                .with_mime_type(MIME_TYPE_H264.to_owned())
+                .with_clock_rate(90000)
+                .with_channels(0)
+                .with_sdp_fmtp_line(
                     "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f"
                         .to_owned(),
-                rtcp_feedback: video_rtcp_feedback,
-            },
-            Codec::H265 => RTCRtpCodec {
-                mime_type: MIME_TYPE_HEVC.to_owned(),
-                clock_rate: 90000,
-                channels: 0,
-                sdp_fmtp_line: "".to_owned(),
-                rtcp_feedback: video_rtcp_feedback,
-            },
-            Codec::AV1 => RTCRtpCodec {
-                mime_type: MIME_TYPE_AV1.to_owned(),
-                clock_rate: 90000,
-                channels: 0,
-                sdp_fmtp_line: "profile-id=0".to_owned(),
-                rtcp_feedback: video_rtcp_feedback,
-            },
-            Codec::Opus => RTCRtpCodec {
-                mime_type: MIME_TYPE_OPUS.to_owned(),
-                clock_rate: 48000,
-                channels: 2,
-                sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
-                rtcp_feedback: vec![],
-            },
-            Codec::G722 => RTCRtpCodec {
-                mime_type: MIME_TYPE_G722.to_owned(),
-                clock_rate: 8000,
-                channels: 0,
-                sdp_fmtp_line: "".to_owned(),
-                rtcp_feedback: vec![],
-            },
-            Codec::PCMU => RTCRtpCodec {
-                mime_type: MIME_TYPE_PCMU.to_owned(),
-                clock_rate: 8000,
-                channels: 0,
-                sdp_fmtp_line: "".to_owned(),
-                rtcp_feedback: vec![],
-            },
-            Codec::PCMA => RTCRtpCodec {
-                mime_type: MIME_TYPE_PCMA.to_owned(),
-                clock_rate: 8000,
-                channels: 0,
-                sdp_fmtp_line: "".to_owned(),
-                rtcp_feedback: vec![],
-            },
+                )
+                .with_rtcp_feedback(video_rtcp_feedback),
+            Codec::H265 => RTCRtpCodec::default()
+                .with_mime_type(MIME_TYPE_HEVC.to_owned())
+                .with_clock_rate(90000)
+                .with_channels(0)
+                .with_sdp_fmtp_line("".to_owned())
+                .with_rtcp_feedback(video_rtcp_feedback),
+            Codec::AV1 => RTCRtpCodec::default()
+                .with_mime_type(MIME_TYPE_AV1.to_owned())
+                .with_clock_rate(90000)
+                .with_channels(0)
+                .with_sdp_fmtp_line("profile-id=0".to_owned())
+                .with_rtcp_feedback(video_rtcp_feedback),
+            Codec::Opus => RTCRtpCodec::default()
+                .with_mime_type(MIME_TYPE_OPUS.to_owned())
+                .with_clock_rate(48000)
+                .with_channels(2)
+                .with_sdp_fmtp_line("minptime=10;useinbandfec=1".to_owned())
+                .with_rtcp_feedback(vec![]),
+            Codec::G722 => RTCRtpCodec::default()
+                .with_mime_type(MIME_TYPE_G722.to_owned())
+                .with_clock_rate(8000)
+                .with_channels(0)
+                .with_sdp_fmtp_line("".to_owned())
+                .with_rtcp_feedback(vec![]),
+            Codec::PCMU => RTCRtpCodec::default()
+                .with_mime_type(MIME_TYPE_PCMU.to_owned())
+                .with_clock_rate(8000)
+                .with_channels(0)
+                .with_sdp_fmtp_line("".to_owned())
+                .with_rtcp_feedback(vec![]),
+            Codec::PCMA => RTCRtpCodec::default()
+                .with_mime_type(MIME_TYPE_PCMA.to_owned())
+                .with_clock_rate(8000)
+                .with_channels(0)
+                .with_sdp_fmtp_line("".to_owned())
+                .with_rtcp_feedback(vec![]),
         }
     }
 }

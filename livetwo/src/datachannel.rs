@@ -417,7 +417,7 @@ mod tests {
         Arc<dyn DataChannel>,
         Arc<dyn DataChannel>,
     ) {
-        let peer = webrtc::peer_connection::PeerConnectionBuilder::<std::net::SocketAddr>::new()
+        let peer = webrtc::peer_connection::PeerConnectionBuilder::new()
             .with_media_engine(webrtc::peer_connection::MediaEngine::default())
             .with_interceptor_registry(webrtc::peer_connection::Registry::new())
             .with_configuration(webrtc::peer_connection::RTCConfigurationBuilder::new().build())
@@ -425,7 +425,7 @@ mod tests {
                 CancellationToken::new(),
                 Arc::new(tokio::sync::Notify::new()),
             ))
-            .with_udp_addrs(vec!["127.0.0.1:0".parse().unwrap()])
+            .with_udp_addrs(vec!["127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()])
             .build()
             .await
             .unwrap();

@@ -133,7 +133,7 @@ async fn whip_publish_over_udp(
     media_engine.register_default_codecs().unwrap();
     let gather_complete = Arc::new(Notify::new());
     let peer: Arc<dyn PeerConnection> = Arc::new(
-        PeerConnectionBuilder::<SocketAddr>::new()
+        PeerConnectionBuilder::new()
             .with_media_engine(media_engine)
             .with_handler(Arc::new(GatherCompleteHandler(gather_complete.clone())))
             .with_setting_engine(
@@ -141,7 +141,7 @@ async fn whip_publish_over_udp(
                     .with_network_types(vec![NetworkType::Udp4])
                     .build(),
             )
-            .with_udp_addrs(vec!["127.0.0.1:0".parse().unwrap()])
+            .with_udp_addrs(vec!["127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()])
             .with_configuration(RTCConfigurationBuilder::new().build())
             .build()
             .await
@@ -154,20 +154,18 @@ async fn whip_publish_over_udp(
         "video".to_owned(),
         "video".to_owned(),
         RtpCodecKind::Video,
-        vec![RTCRtpEncodingParameters {
-            rtp_coding_parameters: RTCRtpCodingParameters {
-                ssrc: Some(ssrc),
-                ..Default::default()
-            },
-            codec: RTCRtpCodec {
-                mime_type: "video/H264".to_owned(),
-                clock_rate: 90_000,
-                channels: 0,
-                sdp_fmtp_line: String::new(),
-                rtcp_feedback: Vec::new(),
-            },
-            ..Default::default()
-        }],
+        vec![
+            RTCRtpEncodingParameters::default()
+                .with_rtp_coding_parameters(RTCRtpCodingParameters::default().with_ssrc(ssrc))
+                .with_codec(
+                    RTCRtpCodec::default()
+                        .with_mime_type("video/H264".to_owned())
+                        .with_clock_rate(90_000)
+                        .with_channels(0)
+                        .with_sdp_fmtp_line(String::new())
+                        .with_rtcp_feedback(Vec::new()),
+                ),
+        ],
     )));
     peer.add_track(track.clone()).await.unwrap();
 
@@ -206,18 +204,16 @@ async fn whip_publish_over_udp(
         let mut seq = 0u16;
         let mut timestamp = 0u32;
         loop {
-            let packet = rtc::rtp::packet::Packet {
-                header: rtc::rtp::header::Header {
-                    version: 2,
-                    marker: true,
-                    payload_type,
-                    sequence_number: seq,
-                    timestamp,
-                    ssrc,
-                    ..Default::default()
-                },
-                payload: vec![0x65, 0x88, 0x84, 0x21, 0xa0].into(),
-            };
+            let packet = rtc::rtp::packet::Packet::new(
+                rtc::rtp::header::Header::default()
+                    .with_version(2)
+                    .with_marker(true)
+                    .with_payload_type(payload_type)
+                    .with_sequence_number(seq)
+                    .with_timestamp(timestamp)
+                    .with_ssrc(ssrc),
+                vec![0x65, 0x88, 0x84, 0x21, 0xa0].into(),
+            );
             if track.write_rtp(packet).await.is_err() {
                 return;
             }
@@ -240,7 +236,7 @@ async fn whep_handshake_with_network(
     let mut media_engine = MediaEngine::default();
     media_engine.register_default_codecs().unwrap();
     let gather_complete = Arc::new(Notify::new());
-    let builder = PeerConnectionBuilder::<SocketAddr>::new()
+    let builder = PeerConnectionBuilder::new()
         .with_media_engine(media_engine)
         .with_handler(Arc::new(GatherCompleteHandler(gather_complete.clone())))
         .with_setting_engine(
@@ -251,18 +247,19 @@ async fn whep_handshake_with_network(
         .with_configuration(RTCConfigurationBuilder::new().build());
     let builder = match network_type {
         NetworkType::Tcp4 | NetworkType::Tcp6 => {
-            builder.with_tcp_addrs(vec!["127.0.0.1:0".parse().unwrap()])
+            builder.with_tcp_addrs(vec!["127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()])
         }
-        _ => builder.with_udp_addrs(vec!["127.0.0.1:0".parse().unwrap()]),
+        _ => builder.with_udp_addrs(vec!["127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()]),
     };
     let peer: Arc<dyn PeerConnection> = Arc::new(builder.build().await.unwrap());
     peer.add_transceiver_from_kind(
         RtpCodecKind::Video,
-        Some(RTCRtpTransceiverInit {
-            direction: RTCRtpTransceiverDirection::Recvonly,
-            streams: vec![],
-            send_encodings: vec![],
-        }),
+        Some(
+            RTCRtpTransceiverInit::default()
+                .with_direction(RTCRtpTransceiverDirection::Recvonly)
+                .with_streams(vec![])
+                .with_send_encodings(vec![]),
+        ),
     )
     .await
     .unwrap();
@@ -358,7 +355,7 @@ async fn wait_for_mux_sessions_connected(
     );
 }
 
-/// Fixed port in `[webrtc] ice_addrs` (`udp://`) auto-enables `UDPMuxDefault`:
+/// Fixed port in `[webrtc] ice_addrs` (`udp://`) auto-enables `UdpMuxDefault`:
 /// one pinned UDP port serves the publisher and two subscribers.
 #[tokio::test]
 async fn test_liveion_ice_udp_mux_single_port() {
@@ -393,7 +390,7 @@ async fn test_liveion_ice_udp_mux_single_port() {
     drop((pub_peer, sub_peers));
 }
 
-/// Fixed port in `[webrtc] ice_addrs` (`tcp://`) auto-enables `TCPMuxDefault`:
+/// Fixed port in `[webrtc] ice_addrs` (`tcp://`) auto-enables `TcpMuxDefault`:
 /// two ICE-TCP-only subscribers share one fixed TCP listener while the
 /// publisher uses per-connection UDP binds.
 #[tokio::test]
@@ -562,20 +559,18 @@ async fn test_liveion_tcp_only_with_livetwo_tcp_client() {
         "video".to_owned(),
         "video".to_owned(),
         RtpCodecKind::Video,
-        vec![RTCRtpEncodingParameters {
-            rtp_coding_parameters: RTCRtpCodingParameters {
-                ssrc: Some(ssrc),
-                ..Default::default()
-            },
-            codec: RTCRtpCodec {
-                mime_type: "video/H264".to_owned(),
-                clock_rate: 90_000,
-                channels: 0,
-                sdp_fmtp_line: String::new(),
-                rtcp_feedback: Vec::new(),
-            },
-            ..Default::default()
-        }],
+        vec![
+            RTCRtpEncodingParameters::default()
+                .with_rtp_coding_parameters(RTCRtpCodingParameters::default().with_ssrc(ssrc))
+                .with_codec(
+                    RTCRtpCodec::default()
+                        .with_mime_type("video/H264".to_owned())
+                        .with_clock_rate(90_000)
+                        .with_channels(0)
+                        .with_sdp_fmtp_line(String::new())
+                        .with_rtcp_feedback(Vec::new()),
+                ),
+        ],
     )));
     pub_peer.add_track(track.clone()).await.unwrap();
 
@@ -629,18 +624,16 @@ async fn test_liveion_tcp_only_with_livetwo_tcp_client() {
         let mut seq = 0u16;
         let mut timestamp = 0u32;
         loop {
-            let packet = rtc::rtp::packet::Packet {
-                header: rtc::rtp::header::Header {
-                    version: 2,
-                    marker: true,
-                    payload_type,
-                    sequence_number: seq,
-                    timestamp,
-                    ssrc,
-                    ..Default::default()
-                },
-                payload: vec![0x65, 0x88, 0x84, 0x21, 0xa0].into(),
-            };
+            let packet = rtc::rtp::packet::Packet::new(
+                rtc::rtp::header::Header::default()
+                    .with_version(2)
+                    .with_marker(true)
+                    .with_payload_type(payload_type)
+                    .with_sequence_number(seq)
+                    .with_timestamp(timestamp)
+                    .with_ssrc(ssrc),
+                vec![0x65, 0x88, 0x84, 0x21, 0xa0].into(),
+            );
             if track.write_rtp(packet).await.is_err() {
                 return;
             }

@@ -261,7 +261,7 @@ impl SubscribeRTCPeerConnection {
             let (codec, payload_type) =
                 Self::select_sender_codec(stream, id, kind, sender, publisher_codec.clone()).await;
 
-            let sender_track = sender.track();
+            let sender_track = sender.track().await;
             let sender_track_codec = sender_track.codec(sender_ssrc).await;
             // Always reuse the already-bound sender track, even when the
             // selected codec differs from the track's declared codec.
@@ -497,7 +497,7 @@ impl SubscribeRTCPeerConnection {
 
         let mut updated_params = params.clone();
         for encoding in updated_params.encodings.iter_mut() {
-            encoding.codec = selected_rtp_codec.clone();
+            encoding.codec = Some(selected_rtp_codec.clone());
         }
         if let Err(e) = sender.set_parameters(updated_params, None).await {
             debug!(
@@ -726,7 +726,7 @@ impl SubscribeRTCPeerConnection {
                                     let input_payload_type = packet.header.payload_type;
                                     // Rewrite SSRC to match the sender's SSRC.
                                     // The rtc-layer write_rtp validates that packet.ssrc
-                                    // is in sender.track().ssrcs(), so it must match.
+                                    // is in sender.track().await.ssrcs(), so it must match.
                                     packet.header.ssrc = sender_ssrc;
                                     if let Some(payload_type) = payload_type {
                                         packet.header.payload_type = payload_type;
@@ -1103,7 +1103,7 @@ impl SubscribeRTCPeerConnection {
                             // #406). The core validates outgoing packets
                             // against the sender's *negotiated* codec set and
                             // SSRC, not the track's declared codec.
-                            let sender_track = sender.track();
+                            let sender_track = sender.track().await;
                             let sender_track_codec = sender_track.codec(sender_ssrc).await;
                             if sender_track_codec.as_ref().is_some_and(
                                 |sender_track_codec| {
@@ -1213,13 +1213,12 @@ mod tests {
     async fn unbind_publish_track_clears_state_and_preserves_disable_rid() {
         let kind = RtpCodecKind::Video;
         let virtual_sender: broadcast::Sender<ForwardData> = new_broadcast_channel!(4);
-        let codec = RTCRtpCodec {
-            mime_type: "video/H264".to_string(),
-            clock_rate: 90000,
-            channels: 0,
-            sdp_fmtp_line: "".to_string(),
-            rtcp_feedback: vec![],
-        };
+        let codec = RTCRtpCodec::default()
+            .with_mime_type("video/H264".to_string())
+            .with_clock_rate(90000)
+            .with_channels(0)
+            .with_sdp_fmtp_line("".to_string())
+            .with_rtcp_feedback(vec![]);
 
         for bound_rid in [Some("f"), Some(constant::RID_DISABLE), None] {
             let bound_sender: broadcast::Sender<ForwardData> = new_broadcast_channel!(4);
@@ -1310,50 +1309,49 @@ mod tests {
 
     #[test]
     fn g722_codec_match_ignores_case_and_compares_clock_rate() {
-        let track_codec = RTCRtpCodec {
-            mime_type: "audio/G722".to_string(),
-            clock_rate: 8000,
-            channels: 0,
-            sdp_fmtp_line: "".to_string(),
-            rtcp_feedback: vec![],
-        };
-        let selected_codec = RTCRtpCodec {
-            mime_type: "audio/g722".to_string(),
-            clock_rate: 8000,
-            channels: 0,
-            sdp_fmtp_line: "".to_string(),
-            rtcp_feedback: vec![],
-        };
+        let track_codec = RTCRtpCodec::default()
+            .with_mime_type("audio/G722".to_string())
+            .with_clock_rate(8000)
+            .with_channels(0)
+            .with_sdp_fmtp_line("".to_string())
+            .with_rtcp_feedback(vec![]);
+        let selected_codec = RTCRtpCodec::default()
+            .with_mime_type("audio/g722".to_string())
+            .with_clock_rate(8000)
+            .with_channels(0)
+            .with_sdp_fmtp_line("".to_string())
+            .with_rtcp_feedback(vec![]);
 
         assert!(rtp_codecs_match(&track_codec, &selected_codec));
     }
 
     #[test]
     fn h264_codec_selection_prefers_matching_fmtp_over_first_h264() {
-        let source_codec = RTCRtpCodec {
-            mime_type: "video/H264".to_string(),
-            clock_rate: 90000,
-            channels: 0,
-            sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f"
-                .to_string(),
-            rtcp_feedback: vec![],
-        };
-        let high_profile = RTCRtpCodecParameters {
-            rtp_codec: RTCRtpCodec {
-                mime_type: "video/H264".to_string(),
-                clock_rate: 90000,
-                channels: 0,
-                sdp_fmtp_line:
-                    "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640032"
-                        .to_string(),
-                rtcp_feedback: vec![],
-            },
-            payload_type: 123,
-        };
-        let baseline_profile = RTCRtpCodecParameters {
-            rtp_codec: source_codec.clone(),
-            payload_type: 102,
-        };
+        let source_codec = RTCRtpCodec::default()
+            .with_mime_type("video/H264".to_string())
+            .with_clock_rate(90000)
+            .with_channels(0)
+            .with_sdp_fmtp_line(
+                "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f"
+                    .to_string(),
+            )
+            .with_rtcp_feedback(vec![]);
+        let high_profile = RTCRtpCodecParameters::default()
+            .with_rtp_codec(
+                RTCRtpCodec::default()
+                    .with_mime_type("video/H264".to_string())
+                    .with_clock_rate(90000)
+                    .with_channels(0)
+                    .with_sdp_fmtp_line(
+                        "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640032"
+                            .to_string(),
+                    )
+                    .with_rtcp_feedback(vec![]),
+            )
+            .with_payload_type(123);
+        let baseline_profile = RTCRtpCodecParameters::default()
+            .with_rtp_codec(source_codec.clone())
+            .with_payload_type(102);
 
         let selected = select_compatible_codec(&source_codec, &[high_profile, baseline_profile])
             .expect("matching H264 codec should be selected");
@@ -1364,33 +1362,36 @@ mod tests {
 
     #[test]
     fn h265_codec_selection_prefers_matching_profile_over_first_h265() {
-        let source_codec = RTCRtpCodec {
-            mime_type: "video/H265".to_string(),
-            clock_rate: 90000,
-            channels: 0,
-            sdp_fmtp_line: "level-id=123;profile-id=1;tier-flag=0;tx-mode=SRST".to_string(),
-            rtcp_feedback: vec![],
-        };
-        let main_10_profile = RTCRtpCodecParameters {
-            rtp_codec: RTCRtpCodec {
-                mime_type: "video/H265".to_string(),
-                clock_rate: 90000,
-                channels: 0,
-                sdp_fmtp_line: "level-id=180;profile-id=2;tier-flag=0;tx-mode=SRST".to_string(),
-                rtcp_feedback: vec![],
-            },
-            payload_type: 51,
-        };
-        let main_profile = RTCRtpCodecParameters {
-            rtp_codec: RTCRtpCodec {
-                mime_type: "video/H265".to_string(),
-                clock_rate: 90000,
-                channels: 0,
-                sdp_fmtp_line: "level-id=180;profile-id=1;tier-flag=0;tx-mode=SRST".to_string(),
-                rtcp_feedback: vec![],
-            },
-            payload_type: 49,
-        };
+        let source_codec = RTCRtpCodec::default()
+            .with_mime_type("video/H265".to_string())
+            .with_clock_rate(90000)
+            .with_channels(0)
+            .with_sdp_fmtp_line("level-id=123;profile-id=1;tier-flag=0;tx-mode=SRST".to_string())
+            .with_rtcp_feedback(vec![]);
+        let main_10_profile = RTCRtpCodecParameters::default()
+            .with_rtp_codec(
+                RTCRtpCodec::default()
+                    .with_mime_type("video/H265".to_string())
+                    .with_clock_rate(90000)
+                    .with_channels(0)
+                    .with_sdp_fmtp_line(
+                        "level-id=180;profile-id=2;tier-flag=0;tx-mode=SRST".to_string(),
+                    )
+                    .with_rtcp_feedback(vec![]),
+            )
+            .with_payload_type(51);
+        let main_profile = RTCRtpCodecParameters::default()
+            .with_rtp_codec(
+                RTCRtpCodec::default()
+                    .with_mime_type("video/H265".to_string())
+                    .with_clock_rate(90000)
+                    .with_channels(0)
+                    .with_sdp_fmtp_line(
+                        "level-id=180;profile-id=1;tier-flag=0;tx-mode=SRST".to_string(),
+                    )
+                    .with_rtcp_feedback(vec![]),
+            )
+            .with_payload_type(49);
 
         let selected = select_compatible_codec(&source_codec, &[main_10_profile, main_profile])
             .expect("matching H265 profile should be selected");
@@ -1401,20 +1402,18 @@ mod tests {
 
     #[test]
     fn h265_sender_track_reuse_allows_lower_level_with_same_profile() {
-        let sender_track_codec = RTCRtpCodec {
-            mime_type: "video/H265".to_string(),
-            clock_rate: 90000,
-            channels: 0,
-            sdp_fmtp_line: "level-id=123;profile-id=1;tier-flag=0;tx-mode=SRST".to_string(),
-            rtcp_feedback: vec![],
-        };
-        let selected_codec = RTCRtpCodec {
-            mime_type: "video/H265".to_string(),
-            clock_rate: 90000,
-            channels: 0,
-            sdp_fmtp_line: "level-id=180;profile-id=1;tier-flag=0;tx-mode=SRST".to_string(),
-            rtcp_feedback: vec![],
-        };
+        let sender_track_codec = RTCRtpCodec::default()
+            .with_mime_type("video/H265".to_string())
+            .with_clock_rate(90000)
+            .with_channels(0)
+            .with_sdp_fmtp_line("level-id=123;profile-id=1;tier-flag=0;tx-mode=SRST".to_string())
+            .with_rtcp_feedback(vec![]);
+        let selected_codec = RTCRtpCodec::default()
+            .with_mime_type("video/H265".to_string())
+            .with_clock_rate(90000)
+            .with_channels(0)
+            .with_sdp_fmtp_line("level-id=180;profile-id=1;tier-flag=0;tx-mode=SRST".to_string())
+            .with_rtcp_feedback(vec![]);
 
         assert!(sender_track_codec_compatible(
             &sender_track_codec,
@@ -1424,20 +1423,18 @@ mod tests {
 
     #[test]
     fn h265_sender_track_reuse_rejects_insufficient_level() {
-        let sender_track_codec = RTCRtpCodec {
-            mime_type: "video/H265".to_string(),
-            clock_rate: 90000,
-            channels: 0,
-            sdp_fmtp_line: "level-id=180;profile-id=1;tier-flag=0;tx-mode=SRST".to_string(),
-            rtcp_feedback: vec![],
-        };
-        let selected_codec = RTCRtpCodec {
-            mime_type: "video/H265".to_string(),
-            clock_rate: 90000,
-            channels: 0,
-            sdp_fmtp_line: "level-id=93;profile-id=1;tier-flag=0;tx-mode=SRST".to_string(),
-            rtcp_feedback: vec![],
-        };
+        let sender_track_codec = RTCRtpCodec::default()
+            .with_mime_type("video/H265".to_string())
+            .with_clock_rate(90000)
+            .with_channels(0)
+            .with_sdp_fmtp_line("level-id=180;profile-id=1;tier-flag=0;tx-mode=SRST".to_string())
+            .with_rtcp_feedback(vec![]);
+        let selected_codec = RTCRtpCodec::default()
+            .with_mime_type("video/H265".to_string())
+            .with_clock_rate(90000)
+            .with_channels(0)
+            .with_sdp_fmtp_line("level-id=93;profile-id=1;tier-flag=0;tx-mode=SRST".to_string())
+            .with_rtcp_feedback(vec![]);
 
         assert!(!sender_track_codec_compatible(
             &sender_track_codec,
@@ -1450,23 +1447,22 @@ mod tests {
         // A subscriber offer that omits level-id (common from Safari/WebKit)
         // must not be rejected just because the publisher advertises a high
         // level. The level gate only applies when both sides declare level-id.
-        let source_codec = RTCRtpCodec {
-            mime_type: "video/H265".to_string(),
-            clock_rate: 90000,
-            channels: 0,
-            sdp_fmtp_line: "level-id=180;profile-id=1;tier-flag=0;tx-mode=SRST".to_string(),
-            rtcp_feedback: vec![],
-        };
-        let subscriber = RTCRtpCodecParameters {
-            rtp_codec: RTCRtpCodec {
-                mime_type: "video/H265".to_string(),
-                clock_rate: 90000,
-                channels: 0,
-                sdp_fmtp_line: "profile-id=1;tier-flag=0;tx-mode=SRST".to_string(),
-                rtcp_feedback: vec![],
-            },
-            payload_type: 49,
-        };
+        let source_codec = RTCRtpCodec::default()
+            .with_mime_type("video/H265".to_string())
+            .with_clock_rate(90000)
+            .with_channels(0)
+            .with_sdp_fmtp_line("level-id=180;profile-id=1;tier-flag=0;tx-mode=SRST".to_string())
+            .with_rtcp_feedback(vec![]);
+        let subscriber = RTCRtpCodecParameters::default()
+            .with_rtp_codec(
+                RTCRtpCodec::default()
+                    .with_mime_type("video/H265".to_string())
+                    .with_clock_rate(90000)
+                    .with_channels(0)
+                    .with_sdp_fmtp_line("profile-id=1;tier-flag=0;tx-mode=SRST".to_string())
+                    .with_rtcp_feedback(vec![]),
+            )
+            .with_payload_type(49);
 
         let selected = select_compatible_codec(&source_codec, &[subscriber])
             .expect("subscriber omitting level-id should match a high-level publisher");
@@ -1477,23 +1473,24 @@ mod tests {
     fn h265_codec_selection_rejects_insufficient_subscriber_level() {
         // When both sides declare level-id, a subscriber whose level is below
         // the publisher's cannot receive the stream.
-        let source_codec = RTCRtpCodec {
-            mime_type: "video/H265".to_string(),
-            clock_rate: 90000,
-            channels: 0,
-            sdp_fmtp_line: "level-id=180;profile-id=1;tier-flag=0;tx-mode=SRST".to_string(),
-            rtcp_feedback: vec![],
-        };
-        let subscriber = RTCRtpCodecParameters {
-            rtp_codec: RTCRtpCodec {
-                mime_type: "video/H265".to_string(),
-                clock_rate: 90000,
-                channels: 0,
-                sdp_fmtp_line: "level-id=93;profile-id=1;tier-flag=0;tx-mode=SRST".to_string(),
-                rtcp_feedback: vec![],
-            },
-            payload_type: 49,
-        };
+        let source_codec = RTCRtpCodec::default()
+            .with_mime_type("video/H265".to_string())
+            .with_clock_rate(90000)
+            .with_channels(0)
+            .with_sdp_fmtp_line("level-id=180;profile-id=1;tier-flag=0;tx-mode=SRST".to_string())
+            .with_rtcp_feedback(vec![]);
+        let subscriber = RTCRtpCodecParameters::default()
+            .with_rtp_codec(
+                RTCRtpCodec::default()
+                    .with_mime_type("video/H265".to_string())
+                    .with_clock_rate(90000)
+                    .with_channels(0)
+                    .with_sdp_fmtp_line(
+                        "level-id=93;profile-id=1;tier-flag=0;tx-mode=SRST".to_string(),
+                    )
+                    .with_rtcp_feedback(vec![]),
+            )
+            .with_payload_type(49);
 
         assert!(
             select_compatible_codec(&source_codec, &[subscriber]).is_none(),
@@ -1506,23 +1503,20 @@ mod tests {
         // Browsers such as Safari/WebKit may omit profile-id from their offer;
         // the inferred default is Main profile (profile-id=1), so a Main-profile
         // publisher should still be compatible.
-        let source_codec = RTCRtpCodec {
-            mime_type: "video/H265".to_string(),
-            clock_rate: 90000,
-            channels: 0,
-            sdp_fmtp_line: "profile-id=1;tier-flag=0;sprop-vps=QAEMAf//AWAAAAMAkAAAAwAAAwBaoA==;sprop-sps=QgEBAWAAAAMAkAAAAwAAAwBaoA==;sprop-pps=RAHAcYMS".to_string(),
-            rtcp_feedback: vec![],
-        };
-        let webkit_codec = RTCRtpCodecParameters {
-            rtp_codec: RTCRtpCodec {
-                mime_type: "video/H265".to_string(),
-                clock_rate: 90000,
-                channels: 0,
-                sdp_fmtp_line: "sprop-vps=QAEMAf//AWAAAAMAkAAAAwAAAwBaoA==;sprop-sps=QgEBAWAAAAMAkAAAAwAAAwBaoA==;sprop-pps=RAHAcYMS".to_string(),
-                rtcp_feedback: vec![],
-            },
-            payload_type: 35,
-        };
+        let source_codec = RTCRtpCodec::default()
+            .with_mime_type("video/H265".to_string())
+            .with_clock_rate(90000)
+            .with_channels(0)
+            .with_sdp_fmtp_line("profile-id=1;tier-flag=0;sprop-vps=QAEMAf//AWAAAAMAkAAAAwAAAwBaoA==;sprop-sps=QgEBAWAAAAMAkAAAAwAAAwBaoA==;sprop-pps=RAHAcYMS".to_string())
+            .with_rtcp_feedback(vec![]);
+        let webkit_codec = RTCRtpCodecParameters::default()
+            .with_rtp_codec(RTCRtpCodec::default()
+                .with_mime_type("video/H265".to_string())
+                .with_clock_rate(90000)
+                .with_channels(0)
+                .with_sdp_fmtp_line("sprop-vps=QAEMAf//AWAAAAMAkAAAAwAAAwBaoA==;sprop-sps=QgEBAWAAAAMAkAAAAwAAAwBaoA==;sprop-pps=RAHAcYMS".to_string())
+                .with_rtcp_feedback(vec![]))
+            .with_payload_type(35);
 
         assert!(h265_codecs_are_compatible(
             &webkit_codec.rtp_codec,
@@ -1534,23 +1528,24 @@ mod tests {
     fn h265_codec_selection_rejects_incompatible_profile_id() {
         // Chromium may offer H265 with profile-id=2 (Main 10), which cannot
         // decode a Main-profile (profile-id=1) bitstream.
-        let source_codec = RTCRtpCodec {
-            mime_type: "video/H265".to_string(),
-            clock_rate: 90000,
-            channels: 0,
-            sdp_fmtp_line: "profile-id=1;tier-flag=0;sprop-vps=QAEMAf//AWAAAAMAkAAAAwAAAwBaoA==;sprop-sps=QgEBAWAAAAMAkAAAAwAAAwBaoA==;sprop-pps=RAHAcYMS".to_string(),
-            rtcp_feedback: vec![],
-        };
-        let main_10_profile = RTCRtpCodecParameters {
-            rtp_codec: RTCRtpCodec {
-                mime_type: "video/H265".to_string(),
-                clock_rate: 90000,
-                channels: 0,
-                sdp_fmtp_line: "profile-id=2;tier-flag=0;level-id=180;tx-mode=SRST".to_string(),
-                rtcp_feedback: vec![],
-            },
-            payload_type: 51,
-        };
+        let source_codec = RTCRtpCodec::default()
+            .with_mime_type("video/H265".to_string())
+            .with_clock_rate(90000)
+            .with_channels(0)
+            .with_sdp_fmtp_line("profile-id=1;tier-flag=0;sprop-vps=QAEMAf//AWAAAAMAkAAAAwAAAwBaoA==;sprop-sps=QgEBAWAAAAMAkAAAAwAAAwBaoA==;sprop-pps=RAHAcYMS".to_string())
+            .with_rtcp_feedback(vec![]);
+        let main_10_profile = RTCRtpCodecParameters::default()
+            .with_rtp_codec(
+                RTCRtpCodec::default()
+                    .with_mime_type("video/H265".to_string())
+                    .with_clock_rate(90000)
+                    .with_channels(0)
+                    .with_sdp_fmtp_line(
+                        "profile-id=2;tier-flag=0;level-id=180;tx-mode=SRST".to_string(),
+                    )
+                    .with_rtcp_feedback(vec![]),
+            )
+            .with_payload_type(51);
 
         assert!(!h265_codecs_are_compatible(
             &main_10_profile.rtp_codec,
@@ -1560,20 +1555,18 @@ mod tests {
 
     #[test]
     fn av1_sender_track_reuse_allows_lower_level_idx_with_same_profile() {
-        let sender_track_codec = RTCRtpCodec {
-            mime_type: "video/AV1".to_string(),
-            clock_rate: 90000,
-            channels: 0,
-            sdp_fmtp_line: "profile-id=0;level-idx=5;tier=0".to_string(),
-            rtcp_feedback: vec![],
-        };
-        let selected_codec = RTCRtpCodec {
-            mime_type: "video/AV1".to_string(),
-            clock_rate: 90000,
-            channels: 0,
-            sdp_fmtp_line: "profile-id=0;level-idx=3;tier=0".to_string(),
-            rtcp_feedback: vec![],
-        };
+        let sender_track_codec = RTCRtpCodec::default()
+            .with_mime_type("video/AV1".to_string())
+            .with_clock_rate(90000)
+            .with_channels(0)
+            .with_sdp_fmtp_line("profile-id=0;level-idx=5;tier=0".to_string())
+            .with_rtcp_feedback(vec![]);
+        let selected_codec = RTCRtpCodec::default()
+            .with_mime_type("video/AV1".to_string())
+            .with_clock_rate(90000)
+            .with_channels(0)
+            .with_sdp_fmtp_line("profile-id=0;level-idx=3;tier=0".to_string())
+            .with_rtcp_feedback(vec![]);
 
         assert!(sender_track_codec_compatible(
             &sender_track_codec,
@@ -1585,20 +1578,18 @@ mod tests {
     fn av1_sender_track_reuse_accepts_higher_existing_profile() {
         // The bound sender track was negotiated with a higher profile than the
         // new selected stream, so it can be reused.
-        let sender_track_codec = RTCRtpCodec {
-            mime_type: "video/AV1".to_string(),
-            clock_rate: 90000,
-            channels: 0,
-            sdp_fmtp_line: "profile-id=2;level-idx=5;tier=0".to_string(),
-            rtcp_feedback: vec![],
-        };
-        let selected_codec = RTCRtpCodec {
-            mime_type: "video/AV1".to_string(),
-            clock_rate: 90000,
-            channels: 0,
-            sdp_fmtp_line: "profile-id=0;level-idx=3;tier=0".to_string(),
-            rtcp_feedback: vec![],
-        };
+        let sender_track_codec = RTCRtpCodec::default()
+            .with_mime_type("video/AV1".to_string())
+            .with_clock_rate(90000)
+            .with_channels(0)
+            .with_sdp_fmtp_line("profile-id=2;level-idx=5;tier=0".to_string())
+            .with_rtcp_feedback(vec![]);
+        let selected_codec = RTCRtpCodec::default()
+            .with_mime_type("video/AV1".to_string())
+            .with_clock_rate(90000)
+            .with_channels(0)
+            .with_sdp_fmtp_line("profile-id=0;level-idx=3;tier=0".to_string())
+            .with_rtcp_feedback(vec![]);
 
         assert!(sender_track_codec_compatible(
             &sender_track_codec,
@@ -1608,20 +1599,18 @@ mod tests {
 
     #[test]
     fn av1_sender_track_reuse_rejects_incompatible_profile() {
-        let sender_track_codec = RTCRtpCodec {
-            mime_type: "video/AV1".to_string(),
-            clock_rate: 90000,
-            channels: 0,
-            sdp_fmtp_line: "profile-id=0;level-idx=5;tier=0".to_string(),
-            rtcp_feedback: vec![],
-        };
-        let selected_codec = RTCRtpCodec {
-            mime_type: "video/AV1".to_string(),
-            clock_rate: 90000,
-            channels: 0,
-            sdp_fmtp_line: "profile-id=2;level-idx=5;tier=0".to_string(),
-            rtcp_feedback: vec![],
-        };
+        let sender_track_codec = RTCRtpCodec::default()
+            .with_mime_type("video/AV1".to_string())
+            .with_clock_rate(90000)
+            .with_channels(0)
+            .with_sdp_fmtp_line("profile-id=0;level-idx=5;tier=0".to_string())
+            .with_rtcp_feedback(vec![]);
+        let selected_codec = RTCRtpCodec::default()
+            .with_mime_type("video/AV1".to_string())
+            .with_clock_rate(90000)
+            .with_channels(0)
+            .with_sdp_fmtp_line("profile-id=2;level-idx=5;tier=0".to_string())
+            .with_rtcp_feedback(vec![]);
 
         assert!(!sender_track_codec_compatible(
             &sender_track_codec,
@@ -1632,20 +1621,18 @@ mod tests {
     #[test]
     fn av1_sender_track_reuse_accepts_profile_parameter_name() {
         // Chrome answers use `profile`, while rtc-rs uses `profile-id`.
-        let sender_track_codec = RTCRtpCodec {
-            mime_type: "video/AV1".to_string(),
-            clock_rate: 90000,
-            channels: 0,
-            sdp_fmtp_line: "profile-id=1;level-idx=5;tier=0".to_string(),
-            rtcp_feedback: vec![],
-        };
-        let selected_codec = RTCRtpCodec {
-            mime_type: "video/AV1".to_string(),
-            clock_rate: 90000,
-            channels: 0,
-            sdp_fmtp_line: "profile=0;level-idx=3;tier=0".to_string(),
-            rtcp_feedback: vec![],
-        };
+        let sender_track_codec = RTCRtpCodec::default()
+            .with_mime_type("video/AV1".to_string())
+            .with_clock_rate(90000)
+            .with_channels(0)
+            .with_sdp_fmtp_line("profile-id=1;level-idx=5;tier=0".to_string())
+            .with_rtcp_feedback(vec![]);
+        let selected_codec = RTCRtpCodec::default()
+            .with_mime_type("video/AV1".to_string())
+            .with_clock_rate(90000)
+            .with_channels(0)
+            .with_sdp_fmtp_line("profile=0;level-idx=3;tier=0".to_string())
+            .with_rtcp_feedback(vec![]);
 
         assert!(sender_track_codec_compatible(
             &sender_track_codec,
@@ -1655,20 +1642,18 @@ mod tests {
 
     #[test]
     fn av1_sender_track_reuse_rejects_higher_tier() {
-        let sender_track_codec = RTCRtpCodec {
-            mime_type: "video/AV1".to_string(),
-            clock_rate: 90000,
-            channels: 0,
-            sdp_fmtp_line: "profile-id=0;level-idx=5;tier=0".to_string(),
-            rtcp_feedback: vec![],
-        };
-        let selected_codec = RTCRtpCodec {
-            mime_type: "video/AV1".to_string(),
-            clock_rate: 90000,
-            channels: 0,
-            sdp_fmtp_line: "profile-id=0;level-idx=3;tier=1".to_string(),
-            rtcp_feedback: vec![],
-        };
+        let sender_track_codec = RTCRtpCodec::default()
+            .with_mime_type("video/AV1".to_string())
+            .with_clock_rate(90000)
+            .with_channels(0)
+            .with_sdp_fmtp_line("profile-id=0;level-idx=5;tier=0".to_string())
+            .with_rtcp_feedback(vec![]);
+        let selected_codec = RTCRtpCodec::default()
+            .with_mime_type("video/AV1".to_string())
+            .with_clock_rate(90000)
+            .with_channels(0)
+            .with_sdp_fmtp_line("profile-id=0;level-idx=3;tier=1".to_string())
+            .with_rtcp_feedback(vec![]);
 
         assert!(!sender_track_codec_compatible(
             &sender_track_codec,
@@ -1678,56 +1663,54 @@ mod tests {
 
     #[test]
     fn video_codec_selection_does_not_fallback_to_different_codec_family() {
-        let source_codec = RTCRtpCodec {
-            mime_type: "video/H265".to_string(),
-            clock_rate: 90000,
-            channels: 0,
-            sdp_fmtp_line: "level-id=186;profile-id=1;tier-flag=0;tx-mode=SRST".to_string(),
-            rtcp_feedback: vec![],
-        };
-        let subscriber_vp8 = RTCRtpCodecParameters {
-            rtp_codec: RTCRtpCodec {
-                mime_type: "video/VP8".to_string(),
-                clock_rate: 90000,
-                channels: 0,
-                sdp_fmtp_line: "".to_string(),
-                rtcp_feedback: vec![],
-            },
-            payload_type: 96,
-        };
+        let source_codec = RTCRtpCodec::default()
+            .with_mime_type("video/H265".to_string())
+            .with_clock_rate(90000)
+            .with_channels(0)
+            .with_sdp_fmtp_line("level-id=186;profile-id=1;tier-flag=0;tx-mode=SRST".to_string())
+            .with_rtcp_feedback(vec![]);
+        let subscriber_vp8 = RTCRtpCodecParameters::default()
+            .with_rtp_codec(
+                RTCRtpCodec::default()
+                    .with_mime_type("video/VP8".to_string())
+                    .with_clock_rate(90000)
+                    .with_channels(0)
+                    .with_sdp_fmtp_line("".to_string())
+                    .with_rtcp_feedback(vec![]),
+            )
+            .with_payload_type(96);
 
         assert!(select_compatible_codec(&source_codec, &[subscriber_vp8],).is_none());
     }
 
     #[test]
     fn av1_codec_selection_prefers_matching_profile() {
-        let source_codec = RTCRtpCodec {
-            mime_type: "video/AV1".to_string(),
-            clock_rate: 90000,
-            channels: 0,
-            sdp_fmtp_line: "profile-id=0;level-idx=5;tier=0".to_string(),
-            rtcp_feedback: vec![],
-        };
-        let profile_1 = RTCRtpCodecParameters {
-            rtp_codec: RTCRtpCodec {
-                mime_type: "video/AV1".to_string(),
-                clock_rate: 90000,
-                channels: 0,
-                sdp_fmtp_line: "profile=1;level-idx=5;tier=0".to_string(),
-                rtcp_feedback: vec![],
-            },
-            payload_type: 47,
-        };
-        let profile_0 = RTCRtpCodecParameters {
-            rtp_codec: RTCRtpCodec {
-                mime_type: "video/AV1".to_string(),
-                clock_rate: 90000,
-                channels: 0,
-                sdp_fmtp_line: "profile-id=0;level-idx=5;tier=0".to_string(),
-                rtcp_feedback: vec![],
-            },
-            payload_type: 41,
-        };
+        let source_codec = RTCRtpCodec::default()
+            .with_mime_type("video/AV1".to_string())
+            .with_clock_rate(90000)
+            .with_channels(0)
+            .with_sdp_fmtp_line("profile-id=0;level-idx=5;tier=0".to_string())
+            .with_rtcp_feedback(vec![]);
+        let profile_1 = RTCRtpCodecParameters::default()
+            .with_rtp_codec(
+                RTCRtpCodec::default()
+                    .with_mime_type("video/AV1".to_string())
+                    .with_clock_rate(90000)
+                    .with_channels(0)
+                    .with_sdp_fmtp_line("profile=1;level-idx=5;tier=0".to_string())
+                    .with_rtcp_feedback(vec![]),
+            )
+            .with_payload_type(47);
+        let profile_0 = RTCRtpCodecParameters::default()
+            .with_rtp_codec(
+                RTCRtpCodec::default()
+                    .with_mime_type("video/AV1".to_string())
+                    .with_clock_rate(90000)
+                    .with_channels(0)
+                    .with_sdp_fmtp_line("profile-id=0;level-idx=5;tier=0".to_string())
+                    .with_rtcp_feedback(vec![]),
+            )
+            .with_payload_type(41);
 
         let selected = select_compatible_codec(&source_codec, &[profile_1, profile_0])
             .expect("matching AV1 profile should be selected");
@@ -1738,20 +1721,18 @@ mod tests {
 
     #[test]
     fn av1_codecs_with_mismatched_profile_are_incompatible() {
-        let sender_track_codec = RTCRtpCodec {
-            mime_type: "video/AV1".to_string(),
-            clock_rate: 90000,
-            channels: 0,
-            sdp_fmtp_line: "profile-id=0;level-idx=5;tier=0".to_string(),
-            rtcp_feedback: vec![],
-        };
-        let selected_codec = RTCRtpCodec {
-            mime_type: "video/AV1".to_string(),
-            clock_rate: 90000,
-            channels: 0,
-            sdp_fmtp_line: "profile=1;level-idx=5;tier=0".to_string(),
-            rtcp_feedback: vec![],
-        };
+        let sender_track_codec = RTCRtpCodec::default()
+            .with_mime_type("video/AV1".to_string())
+            .with_clock_rate(90000)
+            .with_channels(0)
+            .with_sdp_fmtp_line("profile-id=0;level-idx=5;tier=0".to_string())
+            .with_rtcp_feedback(vec![]);
+        let selected_codec = RTCRtpCodec::default()
+            .with_mime_type("video/AV1".to_string())
+            .with_clock_rate(90000)
+            .with_channels(0)
+            .with_sdp_fmtp_line("profile=1;level-idx=5;tier=0".to_string())
+            .with_rtcp_feedback(vec![]);
 
         assert!(!sender_track_codec_compatible(
             &sender_track_codec,
@@ -1761,20 +1742,18 @@ mod tests {
 
     #[test]
     fn av1_codecs_with_matching_profile_are_compatible() {
-        let sender_track_codec = RTCRtpCodec {
-            mime_type: "video/AV1".to_string(),
-            clock_rate: 90000,
-            channels: 0,
-            sdp_fmtp_line: "profile-id=0;level-idx=5;tier=0".to_string(),
-            rtcp_feedback: vec![],
-        };
-        let selected_codec = RTCRtpCodec {
-            mime_type: "video/AV1".to_string(),
-            clock_rate: 90000,
-            channels: 0,
-            sdp_fmtp_line: "profile=0;level-idx=3;tier=0".to_string(),
-            rtcp_feedback: vec![],
-        };
+        let sender_track_codec = RTCRtpCodec::default()
+            .with_mime_type("video/AV1".to_string())
+            .with_clock_rate(90000)
+            .with_channels(0)
+            .with_sdp_fmtp_line("profile-id=0;level-idx=5;tier=0".to_string())
+            .with_rtcp_feedback(vec![]);
+        let selected_codec = RTCRtpCodec::default()
+            .with_mime_type("video/AV1".to_string())
+            .with_clock_rate(90000)
+            .with_channels(0)
+            .with_sdp_fmtp_line("profile=0;level-idx=3;tier=0".to_string())
+            .with_rtcp_feedback(vec![]);
 
         assert!(sender_track_codec_compatible(
             &sender_track_codec,
