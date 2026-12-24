@@ -36,9 +36,9 @@ for lib in libax_venc.so libax_sys.so; do
     cp -f "$SDK_OUT/lib/$lib" "$OUT_DIR/lib/"
 done
 
-# Companion libraries referenced by libax_venc.so (AX_IVPS_*, AX_VIN_PRIV_*,
-# and libax_proton -> libax_engine -> libax_interpreter).
-for lib in libax_ivps.so libax_proton.so libax_engine.so libax_interpreter.so libax_syslog.so; do
+# Companion libraries referenced by libax_venc.so and capture-axera
+# (AX_IVPS_*, AX_VIN_*, AX_MIPI_RX_*, AE/AWB/AF 3A, libax_proton -> engine -> interpreter).
+for lib in libax_ivps.so libax_proton.so libax_mipi.so libax_ae.so libax_awb.so libax_af.so libax_engine.so libax_interpreter.so libax_syslog.so; do
     if [[ -e "$SDK_OUT/lib/$lib" ]]; then
         cp -f "$SDK_OUT/lib/$lib" "$OUT_DIR/lib/"
     elif [[ -n "$BOARD_LIB" && -e "$BOARD_LIB/$lib" ]]; then

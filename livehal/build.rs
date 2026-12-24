@@ -278,6 +278,9 @@ const ISP_MPP_ALGO_LIBS: &[&str] = &[
 
 const AXERA_VENC_REQUIRED_LIBS: &[&str] = &["ax_venc", "ax_sys"];
 const AXERA_VENC_OPTIONAL_LIBS: &[&str] = &["ax_ivps", "ax_proton", "ax_engine", "ax_interpreter"];
+const AXERA_CAPTURE_REQUIRED_LIBS: &[&str] =
+    &["ax_proton", "ax_mipi", "ax_ivps", "ax_ae", "ax_awb", "ax_sys"];
+const AXERA_CAPTURE_OPTIONAL_LIBS: &[&str] = &["ax_af", "ax_engine", "ax_interpreter"];
 
 fn main() {
     // Rebuild when environment variables that affect sysroot/linker selection
@@ -390,6 +393,7 @@ fn build_native_pipeline() -> bool {
     let has_capture_v4l2 = env::var("CARGO_FEATURE_CAPTURE_V4L2").is_ok();
     let has_capture_mock = env::var("CARGO_FEATURE_CAPTURE_MOCK").is_ok();
     let has_capture_isp_mpp = env::var("CARGO_FEATURE_CAPTURE_ISP_MPP").is_ok();
+    let has_capture_axera = env::var("CARGO_FEATURE_CAPTURE_AXERA").is_ok();
     let has_encoder_v4l2_m2m = env::var("CARGO_FEATURE_ENCODER_V4L2_M2M").is_ok();
     let has_encoder_rdk = env::var("CARGO_FEATURE_ENCODER_RDK").is_ok();
     let has_encoder_rkmpp = env::var("CARGO_FEATURE_ENCODER_RKMPP").is_ok();
@@ -407,6 +411,7 @@ fn build_native_pipeline() -> bool {
             || has_capture_v4l2
             || has_capture_mock
             || has_capture_isp_mpp
+            || has_capture_axera
             || has_encoder_v4l2_m2m
             || has_encoder_rdk
             || has_encoder_rkmpp
@@ -466,7 +471,12 @@ fn build_native_pipeline() -> bool {
     // The SourcePipeline requires a capture backend — encoder-only builds
     // have no standalone pipeline.  Use a native-* preset or enable a
     // capture-* feature alongside the encoder.
-    if !has_capture_libcamera && !has_capture_v4l2 && !has_capture_mock && !has_capture_isp_mpp {
+    if !has_capture_libcamera
+        && !has_capture_v4l2
+        && !has_capture_mock
+        && !has_capture_isp_mpp
+        && !has_capture_axera
+    {
         if has_encoder_v4l2_m2m
             || has_encoder_rdk
             || has_encoder_rkmpp
@@ -520,6 +530,12 @@ fn build_native_pipeline() -> bool {
                  encoder-axera will be ignored for this build"
             );
         }
+        if has_capture_axera {
+            println!(
+                "cargo:warning=capture-libcamera and capture-axera are incompatible; \
+                 capture-axera will be ignored for this build"
+            );
+        }
         if has_capture_isp_mpp {
             println!(
                 "cargo:warning=capture-libcamera and capture-isp-mpp are incompatible; \
@@ -533,7 +549,7 @@ fn build_native_pipeline() -> bool {
         "rkmpp".to_string()
     } else if has_encoder_cedar || has_capture_isp_mpp {
         "sunxi".to_string()
-    } else if has_encoder_axera {
+    } else if has_encoder_axera || has_capture_axera {
         "axera".to_string()
     } else if has_capture_v4l2 || has_encoder_v4l2_m2m || has_capture_mock {
         "generic-v4l2".to_string()
@@ -592,6 +608,11 @@ fn build_native_pipeline() -> bool {
     if has_encoder_axera {
         println!("cargo:rerun-if-changed=native-pipeline/encoder_axera.cpp");
         println!("cargo:rerun-if-changed=native-pipeline/include/axera_venc_validate.h");
+        println!("cargo:rerun-if-changed=native-pipeline/include/axera_runtime.h");
+    }
+    if has_capture_axera {
+        println!("cargo:rerun-if-changed=native-pipeline/axera_capture.cpp");
+        println!("cargo:rerun-if-changed=native-pipeline/include/axera_runtime.h");
     }
     if native_backend == "axera"
         && let Ok(sysroot) = env::var("AXERA_SYSROOT")
@@ -865,6 +886,20 @@ fn build_native_pipeline() -> bool {
             .iter()
             .all(|lib| Path::new(&format!("/opt/lib/lib{lib}.so")).exists());
 
+    let axera_has_capture_sysroot = axera_sysroot_dir.as_ref().is_some_and(|s| {
+        s.join("include/ax_vin_api.h").exists()
+            && s.join("include/ax_mipi_rx_api.h").exists()
+            && s.join("include/ax_ivps_api.h").exists()
+            && AXERA_CAPTURE_REQUIRED_LIBS
+                .iter()
+                .all(|lib| s.join(format!("lib/lib{lib}.so")).exists())
+    });
+    let axera_has_capture_system = axera_sysroot_dir.is_none()
+        && Path::new("/opt/include/ax_vin_api.h").exists()
+        && AXERA_CAPTURE_REQUIRED_LIBS
+            .iter()
+            .all(|lib| Path::new(&format!("/opt/lib/lib{lib}.so")).exists());
+
     match native_backend.as_str() {
         "rpi" => {
             cmake_config.define("ENABLE_BACKEND_PI", "ON");
@@ -1016,11 +1051,18 @@ fn build_native_pipeline() -> bool {
                 if has_capture_mock { "ON" } else { "OFF" },
             );
             cmake_config.define("ENABLE_CAPTURE_ISP_MPP", "OFF");
+            cmake_config.define(
+                "ENABLE_CAPTURE_AXERA",
+                if has_capture_axera { "ON" } else { "OFF" },
+            );
             cmake_config.define("ENABLE_ENCODER_V4L2_M2M", "OFF");
             cmake_config.define("ENABLE_ENCODER_RDK_X5", "OFF");
             cmake_config.define("ENABLE_ENCODER_RKMPP", "OFF");
             cmake_config.define("ENABLE_ENCODER_CEDAR", "OFF");
-            cmake_config.define("ENABLE_ENCODER_AXERA", "ON");
+            cmake_config.define(
+                "ENABLE_ENCODER_AXERA",
+                if has_encoder_axera { "ON" } else { "OFF" },
+            );
         }
         other => panic!(
             "unsupported native backend '{other}'. \
@@ -1132,19 +1174,40 @@ fn build_native_pipeline() -> bool {
             println!("cargo:rustc-link-lib=static=isp_mpp_merged");
         }
     } else if native_backend == "axera" {
-        if axera_has_sysroot_sdk || axera_has_system_sdk {
-            let lib_dir = axera_sysroot_dir
-                .as_ref()
-                .map(|s| s.join("lib"))
-                .unwrap_or_else(|| PathBuf::from("/opt/lib"));
+        let mut linked: Vec<&str> = Vec::new();
+        let lib_dir = axera_sysroot_dir
+            .as_ref()
+            .map(|s| s.join("lib"))
+            .unwrap_or_else(|| PathBuf::from("/opt/lib"));
+        if has_encoder_axera && (axera_has_sysroot_sdk || axera_has_system_sdk) {
             for lib in AXERA_VENC_REQUIRED_LIBS {
-                println!("cargo:rustc-link-lib=dylib={lib}");
-            }
-            for lib in AXERA_VENC_OPTIONAL_LIBS {
-                if lib_dir.join(format!("lib{lib}.so")).exists() {
-                    println!("cargo:rustc-link-lib=dylib={lib}");
+                if !linked.contains(lib) {
+                    linked.push(lib);
                 }
             }
+            for lib in AXERA_VENC_OPTIONAL_LIBS {
+                if lib_dir.join(format!("lib{lib}.so")).exists() && !linked.contains(lib) {
+                    linked.push(lib);
+                }
+            }
+        }
+        if has_capture_axera && (axera_has_capture_sysroot || axera_has_capture_system) {
+            for lib in AXERA_CAPTURE_REQUIRED_LIBS {
+                if !linked.contains(lib) {
+                    linked.push(lib);
+                }
+            }
+            for lib in AXERA_CAPTURE_OPTIONAL_LIBS {
+                if lib_dir.join(format!("lib{lib}.so")).exists() && !linked.contains(lib) {
+                    linked.push(lib);
+                }
+            }
+        }
+        for lib in linked {
+            println!("cargo:rustc-link-lib=dylib={lib}");
+        }
+        if has_capture_axera && (axera_has_capture_sysroot || axera_has_capture_system) {
+            println!("cargo:rustc-link-lib=dylib=dl");
         }
     } else if has_capture_libcamera && !libcamera_linked {
         println!("cargo:rustc-link-lib=dylib=camera");

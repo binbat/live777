@@ -35,6 +35,10 @@ std::shared_ptr<CaptureBackend> create_mock_capture_backend(const CaptureConfig&
 std::shared_ptr<CaptureBackend> create_isp_mpp_capture_backend(const CaptureConfig& cfg);
 #endif
 
+#if ENABLE_CAPTURE_AXERA
+std::shared_ptr<CaptureBackend> create_axera_capture_backend(const CaptureConfig& cfg);
+#endif
+
 #if ENABLE_ENCODER_V4L2_M2M
 std::shared_ptr<EncoderBackend> create_v4l2_m2m_encoder_backend(const EncoderConfig& cfg);
 #endif
@@ -73,6 +77,9 @@ std::shared_ptr<CaptureBackend> create_capture_backend(const CaptureConfig& cfg)
 #endif
 #if ENABLE_CAPTURE_ISP_MPP
     if (cfg.backend == "isp-mpp") return create_isp_mpp_capture_backend(cfg);
+#endif
+#if ENABLE_CAPTURE_AXERA
+    if (cfg.backend == "axera") return create_axera_capture_backend(cfg);
 #endif
     return nullptr;
 }

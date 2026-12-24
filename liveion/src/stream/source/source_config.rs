@@ -683,7 +683,10 @@ impl SourceSpec {
                     let requires_even = self
                         .capture
                         .as_ref()
-                        .is_some_and(|c| c.backend.eq_ignore_ascii_case("isp-mpp"))
+                        .is_some_and(|c| {
+                            c.backend.eq_ignore_ascii_case("isp-mpp")
+                                || c.backend.eq_ignore_ascii_case("axera")
+                        })
                         || self.encoder.as_ref().is_some_and(|e| {
                             e.backend.eq_ignore_ascii_case("cedar")
                                 || e.backend.eq_ignore_ascii_case("axera")
@@ -738,16 +741,23 @@ impl SourceSpec {
     /// codec/profile/rate control).
     fn validate_video_leg(capture: &CaptureSpec, encoder: &EncoderSpec) -> anyhow::Result<()> {
         let backend = capture.backend.to_lowercase();
-        if backend != "libcamera" && backend != "v4l2" && backend != "mock" && backend != "isp-mpp"
+        if backend != "libcamera"
+            && backend != "v4l2"
+            && backend != "mock"
+            && backend != "isp-mpp"
+            && backend != "axera"
         {
             anyhow::bail!(
-                "capture.backend must be 'libcamera', 'v4l2', 'mock', or 'isp-mpp', got '{}'",
+                "capture.backend must be 'libcamera', 'v4l2', 'mock', 'isp-mpp', or 'axera', got '{}'",
                 capture.backend
             );
         }
-        // The mock backend synthesizes frames and opens no device, so the
-        // device field is neither required nor used there.
-        if backend != "mock" && capture.device.as_deref().unwrap_or("").trim().is_empty() {
+        // The mock backend synthesizes frames and opens no device, and axera
+        // defaults to SC200AI when device is omitted.
+        if backend != "mock"
+            && backend != "axera"
+            && capture.device.as_deref().unwrap_or("").trim().is_empty()
+        {
             anyhow::bail!("capture.device cannot be empty");
         }
         // The mock backend generates NV12 only; reject anything else at
@@ -777,6 +787,16 @@ impl SourceSpec {
             if format != PixelFormat::Nv12 {
                 anyhow::bail!(
                     "capture.pixel_format: the isp-mpp capture backend delivers NV12 only, got '{}'",
+                    capture.pixel_format
+                );
+            }
+        }
+        if backend == "axera" {
+            let format = pixel_format_from_str(&capture.pixel_format)
+                .map_err(|e| anyhow::anyhow!("capture.pixel_format: {}", e))?;
+            if format != PixelFormat::Nv12 {
+                anyhow::bail!(
+                    "capture.pixel_format: the axera capture backend delivers NV12 only, got '{}'",
                     capture.pixel_format
                 );
             }
@@ -811,6 +831,7 @@ impl SourceSpec {
             anyhow::bail!("capture width/height must be non-zero");
         }
         if (backend == "isp-mpp"
+            || backend == "axera"
             || encoder.backend.eq_ignore_ascii_case("cedar")
             || encoder.backend.eq_ignore_ascii_case("axera"))
             && ((capture.width & 1) != 0 || (capture.height & 1) != 0)
@@ -871,8 +892,10 @@ impl SourceSpec {
         // configured as a matched pair — the VI side pushes frames into the
         // CSIC BK write-back buffer and the VE side reads them by physical
         // address; either half alone streams nothing.
-        if capture.ve_online && backend != "isp-mpp" {
-            anyhow::bail!("capture.ve_online is supported only by the isp-mpp capture backend");
+        if capture.ve_online && backend != "isp-mpp" && backend != "axera" {
+            anyhow::bail!(
+                "capture.ve_online is supported only by the isp-mpp and axera capture backends"
+            );
         }
         if let Some(n) = capture.ve_online_share_buf_num {
             if !capture.ve_online {
@@ -883,14 +906,20 @@ impl SourceSpec {
             }
         }
         if encoder.online_channel {
-            if encoder_backend != "cedar" {
+            if encoder_backend != "cedar" && encoder_backend != "axera" {
                 anyhow::bail!(
-                    "encoder.online_channel is supported only by the cedar encoder backend"
+                    "encoder.online_channel is supported only by the cedar and axera encoder backends"
                 );
             }
-            if backend != "isp-mpp" || !capture.ve_online {
+            if encoder_backend == "cedar" && (backend != "isp-mpp" || !capture.ve_online) {
                 anyhow::bail!(
                     "encoder.online_channel requires capture.backend = \"isp-mpp\" \
+                     with capture.ve_online = true"
+                );
+            }
+            if encoder_backend == "axera" && (backend != "axera" || !capture.ve_online) {
+                anyhow::bail!(
+                    "encoder.online_channel on axera requires capture.backend = \"axera\" \
                      with capture.ve_online = true"
                 );
             }
@@ -907,9 +936,10 @@ impl SourceSpec {
                     );
                 }
             }
-            // sensor_id/bk_id are derived from the capture video node unless
+            // sensor_id/bk_id are derived from the isp-mpp capture video node unless
             // explicitly overridden — an unparseable device needs overrides.
-            if (encoder.online_sensor_id.is_none() || encoder.online_bk_id.is_none())
+            if encoder_backend == "cedar"
+                && (encoder.online_sensor_id.is_none() || encoder.online_bk_id.is_none())
                 && isp_mpp_video_id(capture.device.as_deref().unwrap_or("")).is_none()
             {
                 anyhow::bail!(
@@ -1331,7 +1361,11 @@ impl SourceSpec {
         };
 
         let backend = capture.backend.to_lowercase();
-        if backend != "libcamera" && backend != "v4l2" && backend != "mock" && backend != "isp-mpp"
+        if backend != "libcamera"
+            && backend != "v4l2"
+            && backend != "mock"
+            && backend != "isp-mpp"
+            && backend != "axera"
         {
             anyhow::bail!("unsupported capture backend: {}", capture.backend);
         }
@@ -1352,7 +1386,7 @@ impl SourceSpec {
         let mut encoder_online_sensor_id = 0;
         let mut encoder_online_bk_id = 0;
         let mut encoder_online_share_buf_num = 1;
-        if encoder.online_channel {
+        if encoder.online_channel && encoder.backend.eq_ignore_ascii_case("cedar") {
             let vid = isp_mpp_video_id(&capture_device);
             encoder_online_sensor_id = encoder
                 .online_sensor_id
