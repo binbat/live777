@@ -480,6 +480,7 @@ presets.  All backend features imply `native-source`, which in turn enables
 | `capture-libcamera` | libcamera (Raspberry Pi CSI cameras) |
 | `capture-v4l2` | V4L2 video capture (USB cameras, generic Linux) |
 | `capture-mock` | Synthetic NV12 frames (selectable pattern, `smpte75` default; frame-counter overlays); opens no device — camera-free encoder bring-up/testing |
+| `capture-isp-mpp` | Allwinner ISP MPP (`libAWIspApi`/`libisp`) VIN capture (e.g. V861 / sun252iw1; supports `ve_online` VI→VE hardware channel) |
 | `capture-alsa` | ALSA audio capture (microphones, Linux only; implies `encoder-opus`) |
 
 ### Encoder backends
@@ -489,7 +490,7 @@ presets.  All backend features imply `native-source`, which in turn enables
 | `encoder-v4l2-m2m` | V4L2 Memory-to-Memory hardware encoder |
 | `encoder-rdk` | Horizon RDK X5 hardware encoder |
 | `encoder-rkmpp` | Rockchip MPP hardware encoder (aarch64 only) |
-| `encoder-cedar` | Allwinner cedar VE hardware encoder (aarch64 only, A733 / sun60iw2) |
+| `encoder-cedar` | Allwinner cedar VE hardware encoder (`libcedarc` shared-lib API, e.g. A733/sun60iw2; `libcedarc_mpp` async/online API, e.g. V861/sun252iw1 — auto-detected from `vencoder.h`) |
 | `encoder-opus` | Opus audio encoder (pure-Rust `opus-rs`; pairs with the `sine` test-tone or an ALSA microphone) |
 
 ### Platform presets
@@ -606,6 +607,30 @@ The cedar encoder accepts `codec = "h264"` (default; decodable in every browser,
 >
 > **Board identification pitfall:** the vendor Trixie image is shared across sun60iw2 boards — its device tree identifies as `xunlong,orangepi-4-pro` even on the Zero 3W, so do not trust the DT model string for the board name (check RAM/storage instead: the entry Zero 3W has 1 GB and SD-only storage).
 
+### Allwinner V861 (Avaota F2, sun252iw1)
+
+V861 uses the static `libcedarc_mpp` encoder API and `libAWIspApi`/`libisp` VIN capture (`capture-isp-mpp` + `encoder-cedar`). Stage the ELF64 `lp64d` musl64 sysroot first with `livehal/native-pipeline/v861/build-rv64-sysroot.sh` (which also patches the `OnlineVenc` thread stack to 2 MiB and verifies every staged `.a` archive), then cross-build with nightly `-Zbuild-std=std,panic_abort`:
+
+```bash
+./livehal/native-pipeline/v861/build-rv64-sysroot.sh \
+  /path/to/tina-v861-rv64 /path/to/v861-cedar-sysroot-rv64
+
+TC=/path/to/Xuantie-900-gcc-linux-6.6.36-musl64-x86_64-V3.3.0/bin
+export PATH="$TC:$PATH"
+export SUNXI_SYSROOT=/path/to/v861-cedar-sysroot-rv64
+export CC_riscv64gc_unknown_linux_musl="$TC/riscv64-unknown-linux-musl-gcc"
+export CXX_riscv64gc_unknown_linux_musl="$TC/riscv64-unknown-linux-musl-g++"
+export AR_riscv64gc_unknown_linux_musl="$TC/riscv64-unknown-linux-musl-ar"
+export CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_LINKER="$TC/riscv64-unknown-linux-musl-gcc"
+export RUSTFLAGS="-C target-feature=+crt-static -C link-self-contained=no"
+
+cargo +nightly build --target riscv64gc-unknown-linux-musl \
+  -Zbuild-std=std,panic_abort --release --bin live777 \
+  --no-default-features --features capture-isp-mpp,encoder-cedar,rtsp,webui
+```
+
+On the board, deploy the sensor's ISP tuning binary to `/tmp/isp_test/color/isp_param_config.bin` if overriding the built-in `ov13850_mipi_isp610` fallback. Pair `capture.ve_online = true` with `encoder.online_channel = true` for the zero-copy VI→VE online channel (see the config example below).
+
 ### macOS (development / check only)
 
 ```bash
@@ -622,7 +647,7 @@ cargo check --features native-rpi,webui
 | `RPI_SYSROOT` | Optional Raspberry Pi sysroot with `libcamera-dev`; overrides the sysroot baked into the RPi cross image. |
 | `RDK_SYSROOT` | Path to the Horizon RDK X5 SDK sysroot. **Required** when building `encoder-rdk` / `native-rdk` for aarch64. |
 | `RKMPP_SYSROOT` | Path to a sysroot containing the Rockchip MPP library and headers. Used when building `encoder-rkmpp` / `native-rkmpp` for aarch64. |
-| `SUNXI_SYSROOT` | Allwinner cedar/ISP SDK sysroot (`include/` + `lib/`, extracted from the device). Provides headers and libraries when building `encoder-cedar` / `native-cedar` for aarch64; can also be baked into the cross image. |
+| `SUNXI_SYSROOT` | Allwinner cedar/ISP SDK sysroot (`include/` + `lib/`). Provides headers and libraries for A733 (`aarch64`) or V861 (`riscv64`, staged with `native-pipeline/v861/build-rv64-sysroot.sh`). |
 | `LIVEHAL_CXX_STDLIB` | Override the C++ standard library to link (`stdc++`, `c++`, etc.). Useful for cross-compilation toolchains. |
 | `LIVEHAL_RDK_ALLOW_UNDEFINED` | Set to `1` to allow unresolved symbols in RDK shared libraries during cross-compilation with an incomplete sysroot. |
 
@@ -635,7 +660,8 @@ The CMake backend is inferred from the enabled capture/encoder features:
 | `capture-libcamera` | `rpi` | `ENABLE_BACKEND_PI`, `ENABLE_CAPTURE_LIBCAMERA`, `ENABLE_CAPTURE_V4L2`, `ENABLE_ENCODER_V4L2_M2M` |
 | `encoder-rdk` on aarch64 | `rdk-x5` | `ENABLE_BACKEND_RDK_X5`, `ENABLE_CAPTURE_V4L2`, `ENABLE_ENCODER_RDK_X5` |
 | `encoder-rkmpp` on aarch64 | `rkmpp` | `ENABLE_CAPTURE_V4L2`, `ENABLE_ENCODER_RKMPP` |
-| `encoder-cedar` on aarch64 | `sunxi` | `ENABLE_BACKEND_SUNXI`, `ENABLE_CAPTURE_V4L2`, `ENABLE_ENCODER_CEDAR` |
+| `encoder-cedar` + `capture-v4l2` (`libcedarc`) | `sunxi` | `ENABLE_BACKEND_SUNXI`, `ENABLE_CAPTURE_V4L2`, `ENABLE_ENCODER_CEDAR` |
+| `capture-isp-mpp` / `encoder-cedar` (`libcedarc_mpp`) | `sunxi` | `ENABLE_CAPTURE_ISP_MPP`, `ENABLE_ENCODER_CEDAR` |
 | `capture-v4l2` / `encoder-v4l2-m2m` | `generic-v4l2` | `ENABLE_CAPTURE_V4L2`, `ENABLE_ENCODER_V4L2_M2M` |
 | `capture-mock` (no platform encoder selected) | `generic-v4l2` | `ENABLE_CAPTURE_MOCK` |
 
@@ -643,7 +669,7 @@ The CMake backend is inferred from the enabled capture/encoder features:
 
 When no `capture-*` feature is enabled, CMake is skipped entirely. Encoder-only features do **not** trigger a CMake build — the SourcePipeline requires a capture backend.
 
-`capture-libcamera` is mutually exclusive with `encoder-rdk`, `encoder-rkmpp`, and `encoder-cedar`. If enabled together, the encoder feature is ignored with a build warning and the `rpi` (libcamera) backend is selected.
+`capture-libcamera` is mutually exclusive with `encoder-rdk`, `encoder-rkmpp`, `encoder-cedar`, and `capture-isp-mpp`. If enabled together, the incompatible feature is ignored with a build warning and the `rpi` (libcamera) backend is selected.
 
 ## Config examples
 
@@ -754,6 +780,33 @@ gop = 120
 prefer_dmabuf = true      # DMA-BUF zero-copy (encoder side)
 
 [stream.rk-cam.sources.output]
+payload_type = 96
+clock_rate = 90000
+```
+
+### Allwinner V861 (VI→VE Online Channel)
+
+```toml
+[stream.f2-cam]
+[[stream.f2-cam.sources]]
+
+[stream.f2-cam.sources.capture]
+backend = "isp-mpp"
+device = "/dev/video0"
+width = 1280
+height = 720
+fps = 60
+pixel_format = "nv12"
+ve_online = true          # VI output feeds the VE online channel
+
+[stream.f2-cam.sources.encoder]
+backend = "cedar"
+codec = "h265"
+bitrate = 2_000_000
+profile = "main"
+online_channel = true     # sensor_id/bk_id derived from /dev/video0
+
+[stream.f2-cam.sources.output]
 payload_type = 96
 clock_rate = 90000
 ```

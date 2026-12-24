@@ -144,6 +144,7 @@ portpicker = "0.1.1"
 opus-rs = "=0.1.42"
 
 api = { path = "libs/api" }
+storage = { path = "libs/storage" }
 auth = { path = "libs/auth" }
 reqwest = { workspace = true, features = ["socks", "json"] }
 async-trait = { workspace = true }
@@ -169,7 +170,6 @@ net4mqtt = { path = "libs/net4mqtt" }
 signal = { path = "libs/signal" }
 iceserver = { path = "libs/iceserver", features = ["clap"] }
 
-storage = { path = "libs/storage" }
 api = { path = "libs/api" }
 version = { path = "libs/version" }
 
@@ -185,7 +185,6 @@ axum = { workspace = true }
 axum-extra = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
-opendal = "0.55.0"
 playwright-whep = { path = "libs/playwright-whep", optional = true }
 
 toml = "1.0"
@@ -229,6 +228,8 @@ capture-libcamera = ["liveion/capture-libcamera", "native-source"]
 capture-v4l2 = ["liveion/capture-v4l2", "native-source"]
 # Synthetic NV12 capture (no camera) for hardware-encoder testing — issue #519
 capture-mock = ["liveion/capture-mock", "native-source"]
+# Allwinner isp-mpp (libAWIspApi/libisp) VIN capture backend (e.g. V861 / sun252iw1)
+capture-isp-mpp = ["liveion/capture-isp-mpp", "native-source"]
 
 # Encoder backends
 encoder-v4l2-m2m = ["liveion/encoder-v4l2-m2m", "native-source"]

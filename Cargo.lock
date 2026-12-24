@@ -2667,7 +2667,6 @@ dependencies = [
  "liveman",
  "livetwo",
  "net4mqtt",
- "opendal",
  "opus-rs",
  "playwright-whep",
  "portpicker",
