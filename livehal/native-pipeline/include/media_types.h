@@ -91,6 +91,11 @@ struct RawFrame {
     uint32_t buffer_index = 0;
     CaptureBufferReleaseFn release = nullptr;
     void* release_ctx = nullptr;
+
+    // Optional backend-private frame descriptor (e.g. Axera
+    // AX_VIDEO_FRAME_INFO_T* carrying CMM physical address + compress info).
+    // Valid only for the duration of the CaptureFrameCallback.
+    const void* native_frame = nullptr;
 };
 
 // ---------------------------------------------------------------------------

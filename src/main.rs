@@ -25,6 +25,7 @@ mod utils;
     "encoder-rdk",
     "encoder-rkmpp",
     "encoder-cedar",
+    "encoder-axera",
     "encoder-opus",
     "capture-alsa",
     "native-rpi",
@@ -32,6 +33,7 @@ mod utils;
     "native-rdk",
     "native-rkmpp",
     "native-cedar",
+    "native-axera",
 ))]
 struct Args {
     /// Verbose mode [default: "warn", -v "info", -vv "debug", -vvv "trace"]

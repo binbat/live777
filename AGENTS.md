@@ -147,10 +147,10 @@ just build                                     # web + Rust release
 | `capture-libcamera`, `capture-v4l2` | video capture backends |
 | `capture-mock` | synthetic NV12 capture (no camera) for encoder testing |
 | `capture-isp-mpp` | Allwinner ISP MPP (libAWIspApi/libisp) VIN capture (e.g. V861 / sun252iw1) |
-| `encoder-v4l2-m2m`, `encoder-rdk`, `encoder-rkmpp`, `encoder-cedar` | encoder backends (cedar = Allwinner VE); see livehal/AGENTS.md |
+| `encoder-v4l2-m2m`, `encoder-rdk`, `encoder-rkmpp`, `encoder-cedar`, `encoder-axera` | encoder backends (cedar = Allwinner VE, axera = Axera MSP VENC); see livehal/AGENTS.md |
 | `encoder-opus` | pure-Rust Opus encoder (opus-rs in livehal) + `sine` test-tone capture |
 | `capture-alsa` | ALSA microphone capture (Linux); implies `encoder-opus` |
-| `native-rpi`, `native-generic-v4l2`, `native-rdk`, `native-rkmpp`, `native-cedar` | platform presets |
+| `native-rpi`, `native-generic-v4l2`, `native-rdk`, `native-rkmpp`, `native-cedar`, `native-axera` | platform presets |
 | `whepwright` | Playwright-based browser WHEP test harness |
 
 Native capture/encoder features require Linux. On macOS/Windows CI the project
