@@ -6,7 +6,6 @@ use tokio::sync::{Mutex, Notify, broadcast, watch};
 #[cfg(feature = "source")]
 use tracing::debug;
 #[cfg(any(
-    feature = "cascade",
     feature = "source-rtsp",
     feature = "source-sdp",
     feature = "source-whep",
@@ -38,9 +37,6 @@ use webrtc::peer_connection::{
     PeerConnection, RTCIceCandidateInit, RTCIceServer, RTCPeerConnectionState,
     RTCSessionDescription,
 };
-
-#[cfg(feature = "cascade")]
-use libwish::Client;
 
 use crate::forward::internal::PeerForwardInternal;
 use crate::forward::message::{ForwardInfo, Layer};
@@ -88,6 +84,8 @@ pub(crate) mod av1_repacketizer;
 pub(crate) mod channel;
 pub(crate) mod codec_compat;
 mod internal;
+#[cfg(feature = "cascade")]
+pub(crate) use internal::DeadSessionOutcome;
 mod media;
 pub mod message;
 mod publish;
@@ -111,40 +109,72 @@ pub(crate) const VIRTUAL_SOURCE_SESSION: &str = "virtual-source";
 #[cfg(feature = "source")]
 pub mod bridge;
 
-/// Normalize an optional cascade credential into an `Authorization: Bearer <token>`
-/// header map.
-///
-/// Accepts either a raw Bearer token (from `parse_whip_url`, `liveman`, or
-/// `POST /api/cascade/{stream}`) or a legacy pre-prefixed `"Bearer <token>"`
-/// value without doubling the scheme. An omitted or empty string (`""`)
-/// produces `Ok(None)` so unauthenticated callers send no `Authorization`
-/// header and do not clobber userinfo tokens in `whep(s)://` / `whip(s)://` URLs.
 #[cfg(feature = "cascade")]
-pub(crate) fn cascade_bearer_headers(
-    token: Option<&str>,
-) -> anyhow::Result<Option<http::HeaderMap>> {
-    let Some(raw) = token.filter(|s| !s.is_empty()) else {
-        return Ok(None);
-    };
-    let bearer_token = if raw
-        .get(..6)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bearer"))
-        && raw.as_bytes().get(6).is_some_and(u8::is_ascii_whitespace)
-    {
-        let rest = raw[6..].trim_start_matches(|c: char| c.is_ascii_whitespace());
-        if rest.is_empty() {
-            anyhow::bail!("empty Bearer token");
-        }
-        rest
-    } else {
-        raw
-    };
-    Client::get_auth_header_map(Some(bearer_token.to_owned()))
+static NEXT_FORWARD_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(feature = "cascade")]
+pub(crate) struct PreparedOutgoingPublish {
+    peer: Arc<dyn PeerConnection>,
+    pub(crate) gather_complete: Arc<Notify>,
+    connection_state_rx: watch::Receiver<RTCPeerConnectionState>,
+    media_profile: media::MediaProfile,
+    generation_decision: media::MediaGenerationDecision,
+}
+
+#[cfg(feature = "cascade")]
+impl PreparedOutgoingPublish {
+    pub(crate) async fn local_offer_sdp(&self) -> Result<String> {
+        let description = self
+            .peer
+            .pending_local_description()
+            .await
+            .ok_or(AppError::throw("pending_local_description error"))?;
+        Ok(description.sdp)
+    }
+
+    pub(crate) async fn abort(self) {
+        let _ = self.peer.close().await;
+    }
+}
+
+#[cfg(feature = "cascade")]
+pub(crate) struct PreparedOutgoingSubscribe {
+    peer: Arc<dyn PeerConnection>,
+    pub(crate) gather_complete: Arc<Notify>,
+    connection_state_rx: watch::Receiver<RTCPeerConnectionState>,
+    session_id: String,
+    media_info: MediaInfo,
+}
+
+#[cfg(feature = "cascade")]
+impl PreparedOutgoingSubscribe {
+    pub(crate) async fn local_offer_sdp(&self) -> Result<String> {
+        let description = self
+            .peer
+            .pending_local_description()
+            .await
+            .ok_or(AppError::throw("pending_local_description error"))?;
+        Ok(description.sdp)
+    }
+
+    pub(crate) async fn abort(self) {
+        let _ = self.peer.close().await;
+    }
+}
+
+#[cfg(feature = "cascade")]
+pub(crate) struct CommittedCascadeSession {
+    pub(crate) peer: Arc<dyn PeerConnection>,
+    pub(crate) session_id: String,
+    pub(crate) session_cancel: tokio_util::sync::CancellationToken,
+    pub(crate) state_rx: watch::Receiver<RTCPeerConnectionState>,
 }
 
 #[derive(Clone)]
 pub struct PeerForward {
     pub(crate) stream: String,
+    #[cfg(feature = "cascade")]
+    epoch_id: u64,
     publish_lock: Arc<Mutex<()>>,
     pub(crate) internal: Arc<PeerForwardInternal>,
 }
@@ -257,6 +287,8 @@ impl PeerForward {
     ) -> Self {
         PeerForward {
             stream: stream.to_string(),
+            #[cfg(feature = "cascade")]
+            epoch_id: NEXT_FORWARD_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             publish_lock: Arc::new(Mutex::new(())),
             internal: Arc::new(PeerForwardInternal::new(
                 stream,
@@ -266,6 +298,11 @@ impl PeerForward {
                 lifecycle_sender,
             )),
         }
+    }
+
+    #[cfg(feature = "cascade")]
+    pub(crate) fn epoch_id(&self) -> u64 {
+        self.epoch_id
     }
 
     /// This stream's cable hub (buses, declared cables, UDP bridges).
@@ -483,7 +520,7 @@ impl PeerForward {
                 .apply_publish_generation(&generation_decision, media_profile)
                 .await?;
 
-            let session = self
+            let (session, _) = self
                 .internal
                 .set_publish(peer.clone(), None, connection_state_rx)
                 .await?;
@@ -508,15 +545,21 @@ impl PeerForward {
         result
     }
 
-    /// Ensure the publish slot is free for a cascade pull: a dead
-    /// cascade-pull incumbent (its hop lost the network) is replaced instead
-    /// of fought — liveman's supervisor re-issues the pull, and replacing
-    /// keeps subscribers attached via the media-generation machinery. A live
-    /// incumbent is supervised and would fight its way back, so anything
-    /// else publishing is a hard conflict.
     #[cfg(feature = "cascade")]
-    async fn ensure_publish_slot_for_pull(&self) -> Result<()> {
-        self.internal.replace_dead_cascade_pull_incumbent().await?;
+    pub(crate) async fn lock_publish(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.publish_lock.lock().await
+    }
+
+    #[cfg(feature = "cascade")]
+    pub(crate) async fn evict_dead_publish_session(
+        &self,
+        session_id: &str,
+    ) -> internal::DeadSessionOutcome {
+        self.internal.evict_dead_publish_session(session_id).await
+    }
+
+    #[cfg(feature = "cascade")]
+    pub(crate) async fn ensure_publish_vacant(&self) -> Result<()> {
         if self.internal.publish_is_some().await {
             return Err(AppError::stream_already_exists(
                 "A connection has already been established",
@@ -526,18 +569,7 @@ impl PeerForward {
     }
 
     #[cfg(feature = "cascade")]
-    pub async fn publish_pull(&self, src: String, token: Option<String>) -> Result<()> {
-        // Fast path before taking the lock.
-        self.ensure_publish_slot_for_pull().await?;
-
-        // Held for the whole handshake, as in `set_publish`. The only
-        // displacement a cascade pull performs is replacing a *dead*
-        // cascade-pull incumbent (see above); anything else publishing is a
-        // hard conflict.
-        let _publish_guard = self.publish_lock.lock().await;
-
-        self.ensure_publish_slot_for_pull().await?;
-
+    pub(crate) async fn prepare_outgoing_publish(&self) -> Result<PreparedOutgoingPublish> {
         let media_info = MediaInfo {
             _codec: vec![],
             video_transceiver: (1, 0, false),
@@ -559,49 +591,62 @@ impl PeerForward {
             )
             .await?;
 
-        // From here on the peer is not yet registered as a session, so any
-        // failure must close it explicitly — nothing else will clean it up.
         let result = async {
             let offer = peer.create_offer(None).await?;
             peer.set_local_description(offer).await?;
-            gather_complete.notified().await;
-
-            let description = peer
-                .pending_local_description()
-                .await
-                .ok_or(AppError::throw("pending_local_description error"))?;
-
-            let auth_headers = cascade_bearer_headers(token.as_deref())?;
-            let mut client = Client::new(src.clone(), auth_headers);
-            let resolved_token = client.authorization_header();
-
-            let (target_sdp, _) = client
-                .wish(description.sdp.clone())
-                .await
-                .map_err(AppError::InternalServerError)?;
-            let _ = peer.set_remote_description(target_sdp).await;
-            self.internal
-                .apply_publish_generation(&generation_decision, media_profile)
-                .await?;
-            self.internal
-                .set_publish(
-                    peer.clone(),
-                    Some(CascadeInfo {
-                        source_url: Some(libwish::redact_url(&src)),
-                        target_url: None,
-                        token: resolved_token,
-                        session_url: client.session_url,
-                    }),
-                    connection_state_rx,
-                )
-                .await?;
             Ok(())
         }
         .await;
-        if result.is_err() {
+        if let Err(err) = result {
             let _ = peer.close().await;
+            return Err(err);
+        }
+
+        Ok(PreparedOutgoingPublish {
+            peer,
+            gather_complete,
+            connection_state_rx,
+            media_profile,
+            generation_decision,
+        })
+    }
+
+    #[cfg(feature = "cascade")]
+    pub(crate) async fn commit_outgoing_publish(
+        &self,
+        prepared: PreparedOutgoingPublish,
+        answer: RTCSessionDescription,
+        cascade: CascadeInfo,
+    ) -> Result<CommittedCascadeSession> {
+        let peer = prepared.peer;
+        let state_rx = prepared.connection_state_rx.clone();
+        let result = async {
+            peer.set_remote_description(answer).await?;
+            self.internal
+                .apply_publish_generation(&prepared.generation_decision, prepared.media_profile)
+                .await?;
+            let (session_id, session_cancel) = self
+                .internal
+                .set_publish(peer.clone(), Some(cascade), prepared.connection_state_rx)
+                .await?;
+            Ok(CommittedCascadeSession {
+                peer: peer.clone(),
+                session_id,
+                session_cancel,
+                state_rx,
+            })
+        }
+        .await;
+        if result.is_err() {
+            self.rollback_outgoing_publish(peer).await;
         }
         result
+    }
+
+    #[cfg(feature = "cascade")]
+    pub(crate) async fn rollback_outgoing_publish(&self, peer: Arc<dyn PeerConnection>) {
+        let _ = peer.close().await;
+        let _ = self.internal.remove_publish(peer).await;
     }
 
     async fn new_publish_peer(
@@ -708,6 +753,7 @@ impl PeerForward {
     }
 
     #[cfg(any(
+        feature = "cascade",
         feature = "recorder",
         feature = "rtsp",
         feature = "target-rtp",
@@ -720,7 +766,7 @@ impl PeerForward {
     /// Snapshot of the current publish tracks (clone), for media taps that
     /// need per-track codec/subscribe handles (e.g. the RTP multicast
     /// target).
-    #[cfg(any(feature = "target-rtp", feature = "target-rtsp"))]
+    #[cfg(any(feature = "cascade", feature = "target-rtp", feature = "target-rtsp"))]
     pub(crate) async fn publish_tracks(&self) -> Vec<track::PublishTrackRemote> {
         self.internal.publish_tracks.read().await.clone()
     }
@@ -744,16 +790,61 @@ impl PeerForward {
     pub(crate) async fn wait_for_publish_tracks(
         &self,
     ) -> anyhow::Result<Vec<track::PublishTrackRemote>> {
+        self.wait_for_publish_tracks_with_expected(
+            std::time::Duration::from_secs(30),
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[cfg(feature = "cascade")]
+    pub(crate) async fn wait_for_publish_tracks_cancellable(
+        &self,
+        timeout: std::time::Duration,
+        secondary_track_grace: Option<std::time::Duration>,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> anyhow::Result<Vec<track::PublishTrackRemote>> {
+        self.wait_for_publish_tracks_with_expected(
+            timeout,
+            secondary_track_grace,
+            None,
+            Some(cancel),
+        )
+        .await
+    }
+
+    #[cfg(any(feature = "cascade", feature = "target-rtp", feature = "target-rtsp"))]
+    async fn wait_for_publish_tracks_with_expected(
+        &self,
+        timeout: std::time::Duration,
+        secondary_track_grace: Option<std::time::Duration>,
+        expected_override: Option<(usize, usize)>,
+        cancel: Option<&tokio_util::sync::CancellationToken>,
+    ) -> anyhow::Result<Vec<track::PublishTrackRemote>> {
         let mut rx = self.subscribe_tracks_change();
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut partial_deadline: Option<tokio::time::Instant> = None;
 
         loop {
-            let (expected_video, expected_audio) = self
+            if cancel.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
+                anyhow::bail!("Stream closed while waiting for publish tracks");
+            }
+            let negotiated = self
                 .internal
                 .negotiated_publish_track_counts()
                 .await
-                .unwrap_or((0, 0));
+                .or(expected_override);
+            if negotiated == Some((0, 0)) {
+                return Ok(self.publish_tracks().await);
+            }
+            let (expected_video, expected_audio) = negotiated.unwrap_or((0, 0));
 
             let tracks = self.publish_tracks().await;
+            if tracks.is_empty() {
+                partial_deadline = None;
+            }
             let video = tracks
                 .iter()
                 .filter(|t| t.kind() == RtpCodecKind::Video)
@@ -765,10 +856,32 @@ impl PeerForward {
             if !tracks.is_empty() && video >= expected_video && audio >= expected_audio {
                 return Ok(tracks);
             }
+            if !tracks.is_empty()
+                && let Some(grace) = secondary_track_grace
+            {
+                let grace_at = *partial_deadline
+                    .get_or_insert_with(|| (tokio::time::Instant::now() + grace).min(deadline));
+                if tokio::time::Instant::now() >= grace_at {
+                    return Ok(tracks);
+                }
+            }
 
+            let cancelled = async {
+                match cancel {
+                    Some(token) => token.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
+                _ = cancelled => anyhow::bail!("Stream closed while waiting for publish tracks"),
                 _ = rx.recv() => continue,
-                _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
+                _ = tokio::time::sleep_until(partial_deadline.unwrap_or(deadline)) => {
+                    if partial_deadline.is_some() {
+                        let tracks = self.publish_tracks().await;
+                        if !tracks.is_empty() {
+                            return Ok(tracks);
+                        }
+                    }
                     anyhow::bail!("Timeout waiting for publish tracks");
                 }
             }
@@ -882,7 +995,7 @@ impl PeerForward {
             sdp.sdp = self.inject_publisher_sprop(&sdp.sdp).await;
 
             let has_data_channel = media_info.has_data_channel;
-            let session = self
+            let (session, _) = self
                 .internal
                 .add_subscribe(
                     peer.clone(),
@@ -914,7 +1027,20 @@ impl PeerForward {
     }
 
     #[cfg(feature = "cascade")]
-    pub async fn subscribe_push(&self, dst: String, token: Option<String>) -> Result<String> {
+    pub(crate) async fn has_publish_or_tracks(&self) -> bool {
+        self.internal.publish_is_some().await || !self.publish_tracks().await.is_empty()
+    }
+
+    #[cfg(feature = "cascade")]
+    pub(crate) async fn evict_dead_subscribe_session(
+        &self,
+        session_id: &str,
+    ) -> internal::DeadSessionOutcome {
+        self.internal.evict_dead_subscribe_session(session_id).await
+    }
+
+    #[cfg(feature = "cascade")]
+    pub(crate) async fn prepare_outgoing_subscribe(&self) -> Result<PreparedOutgoingSubscribe> {
         let media_info = MediaInfo {
             _codec: vec![],
             video_transceiver: (0, 1, false),
@@ -931,61 +1057,73 @@ impl PeerForward {
             )
             .await?;
 
-        // From here on the peer is not yet registered as a session, so any
-        // failure must close it explicitly — nothing else will clean it up.
         let result = async {
-            let offer: RTCSessionDescription = peer.create_offer(None).await?;
+            let offer = peer.create_offer(None).await?;
             peer.set_local_description(offer).await?;
-            gather_complete.notified().await;
+            Ok(())
+        }
+        .await;
+        if let Err(err) = result {
+            let _ = peer.close().await;
+            return Err(err);
+        }
 
-            let description = peer
-                .pending_local_description()
-                .await
-                .ok_or(AppError::throw("pending_local_description error"))?;
+        Ok(PreparedOutgoingSubscribe {
+            peer,
+            gather_complete,
+            connection_state_rx,
+            session_id,
+            media_info,
+        })
+    }
 
-            let auth_headers = cascade_bearer_headers(token.as_deref())?;
-            let mut client = Client::new(dst.clone(), auth_headers);
-            let resolved_token = client.authorization_header();
-
-            let (target_sdp, _) = client.wish(description.sdp.clone()).await.map_err(|err| {
-                error!(
-                    "cascade push dst: {}, err: {}",
-                    libwish::redact_url(&dst),
-                    err
-                );
-                AppError::InternalServerError(err)
-            })?;
-            self.internal
+    #[cfg(feature = "cascade")]
+    pub(crate) async fn commit_outgoing_subscribe(
+        &self,
+        prepared: PreparedOutgoingSubscribe,
+        answer: RTCSessionDescription,
+        cascade: CascadeInfo,
+    ) -> Result<CommittedCascadeSession> {
+        let peer = prepared.peer;
+        let state_rx = prepared.connection_state_rx.clone();
+        let result = async {
+            let (session_id, session_cancel) = self
+                .internal
                 .add_subscribe(
                     peer.clone(),
-                    Some(CascadeInfo {
-                        source_url: None,
-                        target_url: Some(libwish::redact_url(&dst)),
-                        token: resolved_token,
-                        session_url: client.session_url,
-                    }),
-                    media_info,
-                    connection_state_rx,
-                    session_id.clone(),
+                    Some(cascade),
+                    prepared.media_info,
+                    prepared.connection_state_rx,
+                    prepared.session_id,
                 )
                 .await?;
             // Propagate a bad answer instead of reporting an established
             // session that cannot carry media: the error path closes the
             // peer and removes the registered session directly.
-            peer.set_remote_description(target_sdp).await?;
-            Ok(session_id)
+            peer.set_remote_description(answer).await?;
+            Ok(CommittedCascadeSession {
+                peer: peer.clone(),
+                session_id,
+                session_cancel,
+                state_rx,
+            })
         }
         .await;
         if result.is_err() {
-            let _ = peer.close().await;
-            // close() does not reliably surface the Closed event (the driver
-            // task is aborted first), so a session registered above would
-            // linger as a New-state zombie, leaking REFORWARD capacity and
-            // pinning the stream. Remove it directly; idempotent when
-            // registration never happened or cleanup already ran.
-            let _ = self.internal.remove_subscribe(peer.clone()).await;
+            self.rollback_outgoing_subscribe(peer).await;
         }
         result
+    }
+
+    #[cfg(feature = "cascade")]
+    pub(crate) async fn rollback_outgoing_subscribe(&self, peer: Arc<dyn PeerConnection>) {
+        let _ = peer.close().await;
+        // close() does not reliably surface the Closed event (the driver
+        // task is aborted first), so a session registered above would
+        // linger as a New-state zombie, leaking REFORWARD capacity and
+        // pinning the stream. Remove it directly; idempotent when
+        // registration never happened or cleanup already ran.
+        let _ = self.internal.remove_subscribe(peer).await;
     }
 
     async fn new_subscription_peer(
@@ -2149,14 +2287,13 @@ a=end-of-candidates";
         let (peer, gather_complete, connection_state_rx) =
             forward.new_publish_peer(media_info).await?;
         let _description = super::peer_complete(offer_a, peer.clone(), gather_complete).await?;
-        let session_a = forward
+        let (session_a, _) = forward
             .internal
             .set_publish(
                 peer.clone(),
                 Some(super::message::CascadeInfo {
                     source_url: None,
                     target_url: None,
-                    token: None,
                     session_url: None,
                 }),
                 connection_state_rx,
@@ -2218,25 +2355,26 @@ a=end-of-candidates";
                     cascade.then_some(super::message::CascadeInfo {
                         source_url: None,
                         target_url: None,
-                        token: None,
                         session_url: None,
                     }),
                     connection_state_rx,
                 )
-                .await;
+                .await
+                .map(|(id, _)| id);
             peer_a.close().await?;
             session
         }
 
         // The hand-registered pairs never get past establishing, so the
         // incumbent is in New/Connecting — not a dead hop.
-        let _session_a = register_incumbent(&forward, "cascade-pull", true).await?;
-        assert!(
-            forward
-                .internal
-                .replace_dead_cascade_pull_incumbent()
-                .await?
-                .is_none()
+        let session_a = register_incumbent(&forward, "cascade-pull", true).await?;
+        assert_eq!(
+            forward.evict_dead_publish_session(&session_a).await,
+            super::internal::DeadSessionOutcome::StillHealthy
+        );
+        assert_eq!(
+            forward.evict_dead_publish_session("wrong-id").await,
+            super::internal::DeadSessionOutcome::Absent
         );
         assert!(forward.internal.publish_is_some().await);
         Ok(())
@@ -2415,377 +2553,94 @@ a=end-of-candidates";
         Ok(())
     }
 
-    #[cfg(feature = "cascade")]
-    async fn read_http_request(
-        stream: &mut tokio::net::TcpStream,
-    ) -> (String, Option<String>, String) {
-        use tokio::io::AsyncReadExt;
-
-        let mut buf = Vec::new();
-        let mut tmp = [0u8; 4096];
-        let header_end = loop {
-            let n = stream.read(&mut tmp).await.expect("read request headers");
-            assert!(n > 0, "unexpected EOF reading HTTP request");
-            buf.extend_from_slice(&tmp[..n]);
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                break pos + 4;
-            }
-        };
-        let header_text = String::from_utf8_lossy(&buf[..header_end]).into_owned();
-        let mut lines = header_text.split("\r\n");
-        let request_line = lines.next().unwrap_or_default().to_string();
-        let mut auth = None;
-        let mut content_len = 0usize;
-        for line in lines {
-            if let Some((name, val)) = line.split_once(':') {
-                let name = name.trim();
-                let val = val.trim();
-                if name.eq_ignore_ascii_case("authorization") {
-                    auth = Some(val.to_string());
-                } else if name.eq_ignore_ascii_case("content-length") {
-                    content_len = val.parse().unwrap_or(0);
-                }
-            }
-        }
-        while buf.len() < header_end + content_len {
-            let n = stream.read(&mut tmp).await.expect("read request body");
-            assert!(n > 0, "unexpected EOF reading HTTP body");
-            buf.extend_from_slice(&tmp[..n]);
-        }
-        let body = String::from_utf8_lossy(&buf[header_end..header_end + content_len]).into_owned();
-        (request_line, auth, body)
-    }
-
-    #[cfg(feature = "cascade")]
-    #[test]
-    fn cascade_bearer_headers_normalizes_raw_prefixed_empty_and_invalid_tokens() {
-        assert!(super::cascade_bearer_headers(None).unwrap().is_none());
-        assert!(super::cascade_bearer_headers(Some("")).unwrap().is_none());
-
-        for (input, expected) in [
-            ("s3cret", "Bearer s3cret"),
-            ("bearer", "Bearer bearer"),
-            ("Bearer s3cret", "Bearer s3cret"),
-            ("bearer   s3cret", "Bearer s3cret"),
-            ("BEARER\ts3cret", "Bearer s3cret"),
-        ] {
-            let headers = super::cascade_bearer_headers(Some(input))
-                .unwrap_or_else(|e| panic!("unexpected error for {input:?}: {e}"))
-                .unwrap_or_else(|| panic!("expected headers for {input:?}"));
-            assert_eq!(
-                headers
-                    .get(http::header::AUTHORIZATION)
-                    .and_then(|v| v.to_str().ok()),
-                Some(expected),
-                "input={input:?}"
-            );
-        }
-
-        for empty in ["Bearer ", "bearer \t"] {
-            let err = super::cascade_bearer_headers(Some(empty)).unwrap_err();
-            assert!(
-                err.to_string().contains("empty Bearer token"),
-                "unexpected error for {empty:?}: {err}"
-            );
-        }
-
-        for invalid in ["s3cret\ninjected", "Bearer s3cret\ninjected"] {
-            let err = super::cascade_bearer_headers(Some(invalid)).unwrap_err();
-            let msg = err.to_string();
-            assert!(
-                !msg.contains("s3cret"),
-                "error leaked secret for {invalid:?}: {msg}"
-            );
-        }
-    }
-
-    #[cfg(feature = "cascade")]
+    #[cfg(all(feature = "cascade", feature = "source"))]
     #[tokio::test]
-    async fn subscribe_push_userinfo_token_redacts_api_and_authenticates_delete()
-    -> crate::result::Result<()> {
-        use tokio::io::AsyncWriteExt;
-
-        let ice_cfg = || {
+    async fn wait_for_publish_tracks_resets_partial_deadline_when_tracks_clear() {
+        let forward = PeerForward::new(
+            "track-wait-reset-test",
             super::IceConfig::unmuxed(
                 vec![],
                 vec!["127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()],
                 true,
-            )
-        };
-        let upstream = PeerForward::new(
-            "cascade-push-auth-up",
-            ice_cfg(),
-            std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
-            api::strategy::Strategy::default(),
-            tokio::sync::broadcast::channel(4).0,
-        );
-        let downstream = PeerForward::new(
-            "cascade-push-auth-down",
-            ice_cfg(),
+            ),
             std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
             api::strategy::Strategy::default(),
             tokio::sync::broadcast::channel(4).0,
         );
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        let virtual_track = std::sync::Arc::new(super::track::VirtualPublishTrack::new(
+            "track-wait-reset-test".into(),
+            rtc::rtp_transceiver::rtp_sender::RtpCodecKind::Video,
+            rtc::rtp_transceiver::rtp_sender::RTCRtpCodecParameters::default(),
+        ));
+        forward
+            .internal
+            .publish_tracks
+            .write()
             .await
-            .expect("bind mock WHIP server");
-        let addr = listener.local_addr().expect("local addr");
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let down_clone = downstream.clone();
-        let server = tokio::spawn(async move {
-            // Request 1: WHIP POST
-            let (mut sock, _) = listener.accept().await.expect("accept POST");
-            let (post_line, post_auth, offer_sdp) = read_http_request(&mut sock).await;
-            assert!(
-                post_line.starts_with("POST /whip/down "),
-                "unexpected POST line: {post_line}"
-            );
-            let offer = webrtc::peer_connection::RTCSessionDescription::offer(offer_sdp)
-                .expect("parse offer");
-            let (answer, _) = down_clone
-                .set_publish(offer)
-                .await
-                .expect("downstream set_publish");
-            let resp = format!(
-                "HTTP/1.1 201 Created\r\nLocation: /session/down/1\r\n\
-                 Content-Type: application/sdp\r\nContent-Length: {}\r\n\
-                 Connection: close\r\n\r\n{}",
-                answer.sdp.len(),
-                answer.sdp
-            );
-            sock.write_all(resp.as_bytes()).await.expect("write 201");
-            drop(sock);
+            .push(super::track::PublishTrackRemote::Virtual(virtual_track));
 
-            // Request 2: WHIP DELETE
-            let (mut sock, _) = listener.accept().await.expect("accept DELETE");
-            let (delete_line, delete_auth, _) = read_http_request(&mut sock).await;
-            sock.write_all(
-                b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        let f = forward.clone();
+        let waiter = tokio::spawn(async move {
+            f.wait_for_publish_tracks_with_expected(
+                std::time::Duration::from_millis(250),
+                Some(std::time::Duration::from_millis(60)),
+                Some((1, 1)),
+                None,
             )
             .await
-            .expect("write 204");
-            drop(sock);
-
-            let _ = tx.send((post_auth, delete_line, delete_auth));
         });
 
-        let session_id = upstream
-            .subscribe_push(format!("whip://s3cret@{addr}/whip/down"), None)
-            .await?;
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        forward.internal.publish_tracks.write().await.clear();
+        let _ = forward.internal.publish_tracks_change.send(());
 
-        let info = upstream.info().await;
-        let sub_session = info
-            .subscribe_session_infos
-            .into_iter()
-            .find(|s| s.id == session_id)
-            .expect("subscribe session present");
-        let api_session = api::response::Session::from(sub_session);
-        let cascade = api_session.cascade.expect("cascade info present");
-        assert_eq!(
-            cascade.target_url.as_deref(),
-            Some(format!("whip://{addr}/whip/down").as_str())
-        );
-        assert_eq!(
-            cascade.session_url.as_deref(),
-            Some(format!("http://{addr}/session/down/1").as_str())
-        );
-
-        upstream.remove_peer(session_id).await?;
-        let (post_auth, delete_line, delete_auth) =
-            tokio::time::timeout(std::time::Duration::from_secs(5), rx)
-                .await
-                .expect("timed out waiting for DELETE")
-                .expect("mock server channel closed");
-        let _ = server.await;
-
-        assert_eq!(post_auth.as_deref(), Some("Bearer s3cret"));
+        tokio::time::sleep(std::time::Duration::from_millis(70)).await;
         assert!(
-            delete_line.starts_with("DELETE /session/down/1 "),
-            "unexpected DELETE line: {delete_line}"
+            !waiter.is_finished(),
+            "waiter must not time out at stale partial_deadline after tracks cleared"
         );
-        assert_eq!(delete_auth.as_deref(), Some("Bearer s3cret"));
-
-        upstream.close().await?;
-        downstream.close().await?;
-        Ok(())
+        assert!(waiter.await.unwrap().is_err());
     }
 
-    #[cfg(feature = "cascade")]
+    #[cfg(all(feature = "cascade", feature = "source"))]
     #[tokio::test]
-    async fn subscribe_push_raw_and_empty_tokens_send_bearer_auth_and_cleanup()
-    -> crate::result::Result<()> {
-        use tokio::io::AsyncWriteExt;
-
-        let ice_cfg = || {
+    async fn wait_for_publish_tracks_returns_after_secondary_grace() {
+        let forward = PeerForward::new(
+            "track-wait-grace-test",
             super::IceConfig::unmuxed(
                 vec![],
                 vec!["127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()],
                 true,
-            )
-        };
-
-        for (case, use_userinfo, token_arg) in [
-            ("raw", false, Some("s3cret".to_string())),
-            ("empty-with-userinfo", true, Some(String::new())),
-        ] {
-            let upstream = PeerForward::new(
-                format!("cascade-push-{case}-up"),
-                ice_cfg(),
-                std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
-                api::strategy::Strategy::default(),
-                tokio::sync::broadcast::channel(4).0,
-            );
-            let downstream = PeerForward::new(
-                format!("cascade-push-{case}-down"),
-                ice_cfg(),
-                std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
-                api::strategy::Strategy::default(),
-                tokio::sync::broadcast::channel(4).0,
-            );
-
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("bind mock WHIP server");
-            let addr = listener.local_addr().expect("local addr");
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            let down_clone = downstream.clone();
-            let server = tokio::spawn(async move {
-                let (mut sock, _) = listener.accept().await.expect("accept POST");
-                let (post_line, post_auth, offer_sdp) = read_http_request(&mut sock).await;
-                assert!(
-                    post_line.starts_with("POST /whip/down "),
-                    "unexpected POST line: {post_line}"
-                );
-                let offer = webrtc::peer_connection::RTCSessionDescription::offer(offer_sdp)
-                    .expect("parse offer");
-                let (answer, _) = down_clone
-                    .set_publish(offer)
-                    .await
-                    .expect("downstream set_publish");
-                let resp = format!(
-                    "HTTP/1.1 201 Created\r\nLocation: /session/down/1\r\n\
-                     Content-Type: application/sdp\r\nContent-Length: {}\r\n\
-                     Connection: close\r\n\r\n{}",
-                    answer.sdp.len(),
-                    answer.sdp
-                );
-                sock.write_all(resp.as_bytes()).await.expect("write 201");
-                drop(sock);
-
-                let (mut sock, _) = listener.accept().await.expect("accept DELETE");
-                let (delete_line, delete_auth, _) = read_http_request(&mut sock).await;
-                sock.write_all(
-                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                )
-                .await
-                .expect("write 204");
-                drop(sock);
-
-                let _ = tx.send((post_auth, delete_line, delete_auth));
-            });
-
-            let dst = if use_userinfo {
-                format!("whip://s3cret@{addr}/whip/down")
-            } else {
-                format!("http://{addr}/whip/down")
-            };
-            let session_id = upstream.subscribe_push(dst, token_arg).await?;
-            upstream.remove_peer(session_id).await?;
-            let (post_auth, delete_line, delete_auth) =
-                tokio::time::timeout(std::time::Duration::from_secs(5), rx)
-                    .await
-                    .expect("timed out waiting for DELETE")
-                    .expect("mock server channel closed");
-            let _ = server.await;
-
-            assert_eq!(post_auth.as_deref(), Some("Bearer s3cret"), "case={case}");
-            assert!(
-                delete_line.starts_with("DELETE /session/down/1 "),
-                "case={case}, unexpected DELETE line: {delete_line}"
-            );
-            assert_eq!(delete_auth.as_deref(), Some("Bearer s3cret"), "case={case}");
-
-            upstream.close().await?;
-            downstream.close().await?;
-        }
-        Ok(())
-    }
-
-    #[cfg(feature = "cascade")]
-    #[tokio::test]
-    async fn publish_pull_raw_token_sends_bearer_auth() -> crate::result::Result<()> {
-        use tokio::io::AsyncWriteExt;
-
-        let ice_cfg = || {
-            super::IceConfig::unmuxed(
-                vec![],
-                vec!["127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()],
-                true,
-            )
-        };
-        let upstream = PeerForward::new(
-            "cascade-pull-auth-up",
-            ice_cfg(),
-            std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
-            api::strategy::Strategy::default(),
-            tokio::sync::broadcast::channel(4).0,
-        );
-        let downstream = PeerForward::new(
-            "cascade-pull-auth-down",
-            ice_cfg(),
+            ),
             std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
             api::strategy::Strategy::default(),
             tokio::sync::broadcast::channel(4).0,
         );
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        let virtual_track = std::sync::Arc::new(super::track::VirtualPublishTrack::new(
+            "track-wait-grace-test".into(),
+            rtc::rtp_transceiver::rtp_sender::RtpCodecKind::Video,
+            rtc::rtp_transceiver::rtp_sender::RTCRtpCodecParameters::default(),
+        ));
+        forward
+            .internal
+            .publish_tracks
+            .write()
             .await
-            .expect("bind mock WHEP server");
-        let addr = listener.local_addr().expect("local addr");
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let up_clone = upstream.clone();
-        let server = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.expect("accept POST");
-            let (post_line, post_auth, offer_sdp) = read_http_request(&mut sock).await;
-            assert!(
-                post_line.starts_with("POST /whep/up "),
-                "unexpected POST line: {post_line}"
-            );
-            let offer = webrtc::peer_connection::RTCSessionDescription::offer(offer_sdp)
-                .expect("parse offer");
-            let (answer, _) = up_clone
-                .add_subscribe(offer)
-                .await
-                .expect("upstream add_subscribe");
-            let resp = format!(
-                "HTTP/1.1 201 Created\r\nLocation: /session/up/1\r\n\
-                 Content-Type: application/sdp\r\nContent-Length: {}\r\n\
-                 Connection: close\r\n\r\n{}",
-                answer.sdp.len(),
-                answer.sdp
-            );
-            sock.write_all(resp.as_bytes()).await.expect("write 201");
-            drop(sock);
-            let _ = tx.send(post_auth);
-        });
+            .push(super::track::PublishTrackRemote::Virtual(virtual_track));
 
-        downstream
-            .publish_pull(
-                format!("http://{addr}/whep/up"),
-                Some("pull-s3cret".to_string()),
+        let started = std::time::Instant::now();
+        let tracks = forward
+            .wait_for_publish_tracks_with_expected(
+                std::time::Duration::from_millis(500),
+                Some(std::time::Duration::from_millis(50)),
+                Some((1, 1)),
+                None,
             )
-            .await?;
-
-        let post_auth = tokio::time::timeout(std::time::Duration::from_secs(5), rx)
             .await
-            .expect("timed out waiting for POST")
-            .expect("mock server channel closed");
-        let _ = server.await;
-        assert_eq!(post_auth.as_deref(), Some("Bearer pull-s3cret"));
-
-        downstream.close().await?;
-        upstream.close().await?;
-        Ok(())
+            .expect("should return partial tracks after grace");
+        assert_eq!(tracks.len(), 1);
+        assert!(started.elapsed() < std::time::Duration::from_millis(300));
     }
 }

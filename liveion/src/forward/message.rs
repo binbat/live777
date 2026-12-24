@@ -72,6 +72,5 @@ impl Codec {
 pub struct CascadeInfo {
     pub source_url: Option<String>,
     pub target_url: Option<String>,
-    pub token: Option<String>,
     pub session_url: Option<String>,
 }

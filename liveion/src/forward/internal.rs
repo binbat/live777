@@ -3,12 +3,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use chrono::Utc;
-#[cfg(feature = "cascade")]
-use libwish::Client;
 use tokio::sync::{Mutex, Notify, RwLock, broadcast, watch};
 use tokio_util::sync::CancellationToken;
-#[cfg(feature = "cascade")]
-use tracing::error;
 use tracing::trace;
 use tracing::{debug, info, warn};
 
@@ -990,6 +986,14 @@ pub(crate) struct PeerForwardInternal {
     pub(crate) strategy: api::strategy::Strategy,
 }
 
+#[cfg(feature = "cascade")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeadSessionOutcome {
+    Evicted,
+    Absent,
+    StillHealthy,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IceDirection {
     Server,
@@ -1037,6 +1041,94 @@ impl PeerForwardInternal {
             tap_stats: std::sync::Mutex::new(HashMap::new()),
             strategy,
         }
+    }
+
+    #[cfg(feature = "cascade")]
+    pub(crate) async fn evict_dead_publish_session(&self, session_id: &str) -> DeadSessionOutcome {
+        {
+            let publish = self.publish.read().await;
+            match publish.as_ref() {
+                Some(p) if p.id == session_id => {
+                    if !matches!(
+                        p.connection_state(),
+                        RTCPeerConnectionState::Disconnected
+                            | RTCPeerConnectionState::Failed
+                            | RTCPeerConnectionState::Closed
+                    ) {
+                        return DeadSessionOutcome::StillHealthy;
+                    }
+                }
+                _ => return DeadSessionOutcome::Absent,
+            }
+        }
+        // Aggregated before the `publish` write lock, mirroring
+        // `replace_publish` (lock order: `publish_tracks` before `publish`).
+        let stats = self.current_publish_stats().await;
+        let (old_peer, session_info) = {
+            let mut publish = self.publish.write().await;
+            let Some(current) = publish.as_ref() else {
+                return DeadSessionOutcome::Absent;
+            };
+            if current.id != session_id {
+                return DeadSessionOutcome::Absent;
+            }
+            if !matches!(
+                current.connection_state(),
+                RTCPeerConnectionState::Disconnected
+                    | RTCPeerConnectionState::Failed
+                    | RTCPeerConnectionState::Closed
+            ) {
+                return DeadSessionOutcome::StillHealthy;
+            }
+            let mut session_info = current.info(stats).await;
+            session_info.state = RTCPeerConnectionState::Closed;
+            session_info.leave_at = Utc::now().timestamp_millis();
+            let old = publish.take().unwrap();
+            (old.peer.clone(), session_info)
+        };
+        info!(
+            "[{}] [publish] {} evicted: dead session",
+            self.stream, session_id
+        );
+        // Close before cleanup, mirroring `replace_publish`: the close
+        // re-enters `remove_publish` via the state handler, which is a no-op
+        // because the session is already out of `publish`.
+        let _ = old_peer.close().await;
+        self.do_remove_publish_cleanup(session_info, SessionStopReason::Replaced)
+            .await;
+        DeadSessionOutcome::Evicted
+    }
+
+    #[cfg(feature = "cascade")]
+    pub(crate) async fn evict_dead_subscribe_session(
+        &self,
+        session_id: &str,
+    ) -> DeadSessionOutcome {
+        let old = {
+            let mut subscribe_group = self.subscribe_group.write().await;
+            let Some(i) = subscribe_group.iter().position(|s| s.id == session_id) else {
+                return DeadSessionOutcome::Absent;
+            };
+            if !matches!(
+                subscribe_group[i].connection_state(),
+                RTCPeerConnectionState::Disconnected
+                    | RTCPeerConnectionState::Failed
+                    | RTCPeerConnectionState::Closed
+            ) {
+                return DeadSessionOutcome::StillHealthy;
+            }
+            let old = subscribe_group.remove(i);
+            let is_empty = subscribe_group.is_empty();
+            drop(subscribe_group);
+            if is_empty {
+                *self.subscribe_leave_at.write().await = Utc::now().timestamp_millis();
+            }
+            old
+        };
+        let _ = old.peer.close().await;
+        self.do_remove_subscribe_cleanup(&old, SessionStopReason::Replaced)
+            .await;
+        DeadSessionOutcome::Evicted
     }
 
     fn build_setting_engine(&self, direction: IceDirection) -> SettingEngine {
@@ -1966,76 +2058,15 @@ impl PeerForwardInternal {
         Ok(Some(session_id))
     }
 
-    /// Displace the incumbent publisher when it is a cascade pull whose peer
-    /// is no longer connected: the hop's supervisor (liveman) re-issues the
-    /// pull, and replacing here — like `replace_publish` — keeps subscribers
-    /// attached through the media-generation machinery instead of dropping
-    /// them with a publisher-leave teardown. A still-connected cascade-pull
-    /// incumbent and any plain WHIP publisher keep their hard conflict.
-    #[cfg(feature = "cascade")]
-    pub(crate) async fn replace_dead_cascade_pull_incumbent(&self) -> Result<Option<String>> {
-        let dead = {
-            let publish = self.publish.read().await;
-            match publish.as_ref() {
-                Some(p) => {
-                    p.cascade.is_some()
-                        && matches!(
-                            p.connection_state(),
-                            RTCPeerConnectionState::Disconnected | RTCPeerConnectionState::Failed
-                        )
-                }
-                None => false,
-            }
-        };
-        if !dead {
-            return Ok(None);
-        }
-        // Aggregated before the `publish` write lock, mirroring
-        // `replace_publish` (lock order: `publish_tracks` before `publish`).
-        let stats = self.current_publish_stats().await;
-        let (old_peer, session_info) = {
-            let mut publish = self.publish.write().await;
-            let Some(current) = publish.as_ref() else {
-                return Ok(None);
-            };
-            // Recheck under the write lock: a re-issued pull may have
-            // attached since the read pass.
-            if current.cascade.is_none()
-                || !matches!(
-                    current.connection_state(),
-                    RTCPeerConnectionState::Disconnected | RTCPeerConnectionState::Failed
-                )
-            {
-                return Ok(None);
-            }
-            let mut session_info = current.info(stats).await;
-            session_info.state = RTCPeerConnectionState::Closed;
-            session_info.leave_at = Utc::now().timestamp_millis();
-            let old = publish.take().unwrap();
-            (old.peer.clone(), session_info)
-        };
-        let session_id = session_info.id.clone();
-        info!(
-            "[{}] [publish] {} replaced: dead cascade-pull incumbent",
-            self.stream, session_id
-        );
-        // Close before cleanup, mirroring `replace_publish`: the close
-        // re-enters `remove_publish` via the state handler, which is a no-op
-        // because the session is already out of `publish`.
-        let _ = old_peer.close().await;
-        self.do_remove_publish_cleanup(session_info, SessionStopReason::Replaced)
-            .await;
-        Ok(Some(session_id))
-    }
-
-    /// Register a publish session. Returns the new session ID on success.
+    /// Register a publish session. Returns the new session ID and its
+    /// cancellation token (cancelled on drop when the session is removed).
     pub(crate) async fn set_publish(
         &self,
         peer: Arc<dyn PeerConnection>,
         cascade: Option<CascadeInfo>,
         connection_state_rx: watch::Receiver<RTCPeerConnectionState>,
-    ) -> Result<String> {
-        let session_id = {
+    ) -> Result<(String, CancellationToken)> {
+        let (session_id, session_cancel) = {
             let mut publish = self.publish.write().await;
             if publish.is_some() {
                 return Err(AppError::stream_already_exists(
@@ -2062,6 +2093,7 @@ impl PeerForwardInternal {
 
             info!("[{}] [publish] set {}", self.stream, publish_peer.id);
             let session_id = publish_peer.id.clone();
+            let session_cancel = publish_peer.dc_cancel_token();
             #[cfg(feature = "usage")]
             if let Some(usage) = self.usage.lock().unwrap().as_ref() {
                 usage.track(
@@ -2073,7 +2105,7 @@ impl PeerForwardInternal {
                 );
             }
             *publish = Some(publish_peer);
-            session_id
+            (session_id, session_cancel)
         };
 
         {
@@ -2088,7 +2120,7 @@ impl PeerForwardInternal {
         });
         self.send_event();
 
-        Ok(session_id)
+        Ok((session_id, session_cancel))
     }
 
     pub(crate) async fn remove_publish(&self, peer: Arc<dyn PeerConnection>) -> Result<()> {
@@ -2195,7 +2227,12 @@ impl PeerForwardInternal {
     /// virtual (source bridge / RTSP push carries no session media info).
     /// Lets media taps wait for the full track set instead of racing the
     /// first `on_track`.
-    #[cfg(any(feature = "recorder", feature = "target-rtsp", feature = "target-rtp"))]
+    #[cfg(any(
+        feature = "cascade",
+        feature = "recorder",
+        feature = "target-rtsp",
+        feature = "target-rtp"
+    ))]
     pub(crate) async fn negotiated_publish_track_counts(&self) -> Option<(usize, usize)> {
         self.publish.read().await.as_ref().map(|p| {
             (
@@ -2530,6 +2567,7 @@ impl PeerForwardInternal {
     }
 
     #[cfg(any(
+        feature = "cascade",
         feature = "recorder",
         feature = "rtsp",
         feature = "target-rtp",
@@ -2853,7 +2891,8 @@ impl PeerForwardInternal {
     }
 
     /// Register a subscribe session. `session_id` is allocated by
-    /// [`Self::new_subscription_peer`] and returned on success.
+    /// [`Self::new_subscription_peer`] and returned on success along with its
+    /// cancellation token (cancelled on drop when the session is removed).
     pub async fn add_subscribe(
         &self,
         peer: Arc<dyn PeerConnection>,
@@ -2861,7 +2900,7 @@ impl PeerForwardInternal {
         media_info: MediaInfo,
         connection_state_rx: watch::Receiver<RTCPeerConnectionState>,
         session_id: String,
-    ) -> Result<String> {
+    ) -> Result<(String, CancellationToken)> {
         if matches!(
             *connection_state_rx.borrow(),
             RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed
@@ -2897,7 +2936,7 @@ impl PeerForwardInternal {
             }
         }
 
-        {
+        let session_cancel = {
             let s = SubscribeRTCPeerConnection::new(
                 cascade.clone(),
                 (self.stream.clone(), session_id.clone()),
@@ -2914,6 +2953,7 @@ impl PeerForwardInternal {
                 },
             )
             .await;
+            let session_cancel = s.dc_cancel_token();
 
             let mut subscribe_group = self.subscribe_group.write().await;
             if matches!(
@@ -2931,7 +2971,8 @@ impl PeerForwardInternal {
             subscribe_group.push(s);
             drop(subscribe_group);
             *self.subscribe_leave_at.write().await = 0;
-        }
+            session_cancel
+        };
 
         metrics::SUBSCRIBE.inc();
         self.emit(Event::SubscribeStarted {
@@ -2944,7 +2985,7 @@ impl PeerForwardInternal {
             metrics::REFORWARD.inc();
         }
 
-        Ok(session_id)
+        Ok((session_id, session_cancel))
     }
 
     pub async fn remove_subscribe(&self, peer: Arc<dyn PeerConnection>) -> Result<()> {
@@ -2994,26 +3035,8 @@ impl PeerForwardInternal {
         self.fold_subscribe_final(subscribe);
         self.refresh_subscribe_bitrate().await;
 
-        #[cfg(feature = "cascade")]
-        if let Some(cascade) = subscribe.cascade.clone() {
+        if subscribe.cascade.is_some() {
             metrics::REFORWARD.dec();
-
-            match super::cascade_bearer_headers(cascade.token.as_deref()) {
-                Ok(auth) => {
-                    let client = Client::build(
-                        cascade.target_url.clone().unwrap(),
-                        cascade.session_url.clone(),
-                        auth,
-                    );
-
-                    tokio::spawn(async move {
-                        let _ = client.remove_resource().await;
-                    });
-                }
-                Err(e) => {
-                    error!("Invalid cascade token, skipping session cleanup: {}", e);
-                }
-            }
         }
 
         let mut session_info = subscribe.info().await;
