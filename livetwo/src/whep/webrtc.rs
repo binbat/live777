@@ -1,6 +1,6 @@
 use std::io::Cursor;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use anyhow::{Result, anyhow};
 use libwish::Client;
@@ -175,8 +175,12 @@ pub async fn setup_whep_peer(
     };
 
     let setup_timeout = options.setup_timeout;
+    let reader_ct = ct.child_token();
+    let setup_complete = Arc::new(AtomicBool::new(false));
     let peer = create_peer(
         ct.clone(),
+        reader_ct.clone(),
+        setup_complete.clone(),
         video_send,
         audio_send,
         codec_info.clone(),
@@ -208,9 +212,15 @@ pub async fn setup_whep_peer(
         _ = ct.cancelled() => Err(anyhow!("WHEP peer setup cancelled")),
     };
     let answer = match answer {
-        Ok(answer) => answer,
+        Ok(answer) => {
+            setup_complete.store(true, Ordering::Release);
+            answer
+        }
         Err(error) => {
-            ct.cancel();
+            if !ct.is_cancelled() {
+                tracing::error!("WHEP peer setup failed: {error:#}");
+            }
+            reader_ct.cancel();
             crate::utils::shutdown::graceful_shutdown("WHEP", client, peer).await;
             return Err(error);
         }
@@ -282,6 +292,8 @@ async fn forward_rtcp_packet_to_peer(
 #[derive(Clone)]
 struct WhepTrackHandler {
     ct: CancellationToken,
+    reader_ct: CancellationToken,
+    setup_complete: Arc<AtomicBool>,
     gather_complete: Arc<Notify>,
     video_send: Option<mpsc::Sender<Vec<u8>>>,
     audio_send: Option<mpsc::Sender<Vec<u8>>>,
@@ -306,11 +318,17 @@ impl PeerConnectionEventHandler for WhepTrackHandler {
         }
         match state {
             RTCPeerConnectionState::Failed => {
-                self.ct.cancel();
+                self.reader_ct.cancel();
+                if self.setup_complete.load(Ordering::Acquire) {
+                    self.ct.cancel();
+                }
                 warn!("WHEP connection closed due to failure");
             }
             RTCPeerConnectionState::Closed => {
-                self.ct.cancel();
+                self.reader_ct.cancel();
+                if self.setup_complete.load(Ordering::Acquire) {
+                    self.ct.cancel();
+                }
                 info!("WHEP connection closed normally");
             }
             _ => debug!("WHEP connection state: {}", state),
@@ -363,7 +381,7 @@ impl PeerConnectionEventHandler for WhepTrackHandler {
                 _ => unreachable!("sender is only Some for video/audio"),
             };
             let on_track_codec = on_track_codec.clone();
-            let ct = self.ct.clone();
+            let ct = self.reader_ct.clone();
             tokio::spawn(async move {
                 let mut buf = [0u8; 1500];
                 let mut first_packet = true;
@@ -503,6 +521,8 @@ impl PeerConnectionEventHandler for WhepTrackHandler {
 #[allow(clippy::too_many_arguments)]
 async fn create_peer(
     ct: CancellationToken,
+    reader_ct: CancellationToken,
+    setup_complete: Arc<AtomicBool>,
     video_send: mpsc::Sender<Vec<u8>>,
     audio_send: mpsc::Sender<Vec<u8>>,
     codec_info: Arc<Mutex<rtsp::CodecInfo>>,
@@ -517,6 +537,8 @@ async fn create_peer(
 
     let handler: Arc<dyn PeerConnectionEventHandler> = Arc::new(WhepTrackHandler {
         ct,
+        reader_ct,
+        setup_complete,
         gather_complete,
         video_send: Some(video_send),
         audio_send: Some(audio_send),

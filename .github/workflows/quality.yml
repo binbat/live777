@@ -61,6 +61,15 @@ jobs:
           -DENABLE_BACKEND_SUNXI=ON -DENABLE_ENCODER_CEDAR=ON -DENABLE_CAPTURE_V4L2=ON
           -DCMAKE_BUILD_TYPE=Release &&
           cmake --build target/native-pipeline-cedar-stub
+      - name: Build the sunxi/isp-mpp + cedar-mpp stub variant
+        run: >-
+          mkdir -p target/dummy-cedar-mpp-sysroot/include &&
+          printf 'void *VencCreate(int c);\n' > target/dummy-cedar-mpp-sysroot/include/vencoder.h &&
+          cmake -S livehal/native-pipeline -B target/native-pipeline-cedar-mpp-stub
+          -DENABLE_CAPTURE_ISP_MPP=ON -DENABLE_ENCODER_CEDAR=ON
+          -DSUNXI_SYSROOT="$PWD/target/dummy-cedar-mpp-sysroot"
+          -DCMAKE_BUILD_TYPE=Release &&
+          cmake --build target/native-pipeline-cedar-mpp-stub
 
   clippy:
     runs-on: ubuntu-26.04

@@ -543,6 +543,7 @@ impl PeerForward {
                 src.clone(),
                 Client::get_authorization_header_map(token.clone())?,
             );
+            let resolved_token = token.or_else(|| client.authorization_header());
 
             let (target_sdp, _) = client
                 .wish(description.sdp.clone())
@@ -556,9 +557,9 @@ impl PeerForward {
                 .set_publish(
                     peer.clone(),
                     Some(CascadeInfo {
-                        source_url: Some(src),
+                        source_url: Some(libwish::redact_url(&src)),
                         target_url: None,
-                        token,
+                        token: resolved_token,
                         session_url: client.session_url,
                     }),
                     connection_state_rx,
@@ -916,9 +917,14 @@ impl PeerForward {
                 dst.clone(),
                 Client::get_authorization_header_map(token.clone())?,
             );
+            let resolved_token = token.clone().or_else(|| client.authorization_header());
 
             let (target_sdp, _) = client.wish(description.sdp.clone()).await.map_err(|err| {
-                error!("cascade push dst: {}, err: {}", dst, err);
+                error!(
+                    "cascade push dst: {}, err: {}",
+                    libwish::redact_url(&dst),
+                    err
+                );
                 AppError::InternalServerError(err)
             })?;
             self.internal
@@ -926,8 +932,8 @@ impl PeerForward {
                     peer.clone(),
                     Some(CascadeInfo {
                         source_url: None,
-                        target_url: Some(dst.clone()),
-                        token: token.clone(),
+                        target_url: Some(libwish::redact_url(&dst)),
+                        token: resolved_token,
                         session_url: client.session_url,
                     }),
                     media_info,
@@ -2354,6 +2360,152 @@ a=end-of-candidates";
         offer_peer.close().await?;
         stun_task.abort();
         silent_task.abort();
+        Ok(())
+    }
+
+    #[cfg(feature = "cascade")]
+    #[tokio::test]
+    async fn subscribe_push_userinfo_token_redacts_api_and_authenticates_delete()
+    -> crate::result::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn read_http_request(
+            stream: &mut tokio::net::TcpStream,
+        ) -> (String, Option<String>, String) {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end = loop {
+                let n = stream.read(&mut tmp).await.expect("read request headers");
+                assert!(n > 0, "unexpected EOF reading HTTP request");
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let header_text = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+            let mut lines = header_text.split("\r\n");
+            let request_line = lines.next().unwrap_or_default().to_string();
+            let mut auth = None;
+            let mut content_len = 0usize;
+            for line in lines {
+                if let Some((name, val)) = line.split_once(':') {
+                    let name = name.trim();
+                    let val = val.trim();
+                    if name.eq_ignore_ascii_case("authorization") {
+                        auth = Some(val.to_string());
+                    } else if name.eq_ignore_ascii_case("content-length") {
+                        content_len = val.parse().unwrap_or(0);
+                    }
+                }
+            }
+            while buf.len() < header_end + content_len {
+                let n = stream.read(&mut tmp).await.expect("read request body");
+                assert!(n > 0, "unexpected EOF reading HTTP body");
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let body =
+                String::from_utf8_lossy(&buf[header_end..header_end + content_len]).into_owned();
+            (request_line, auth, body)
+        }
+
+        let ice_cfg =
+            || super::IceConfig::unmuxed(vec![], vec!["127.0.0.1:0".parse().unwrap()], true);
+        let upstream = PeerForward::new(
+            "cascade-push-auth-up",
+            ice_cfg(),
+            std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
+            api::strategy::Strategy::default(),
+            tokio::sync::broadcast::channel(4).0,
+        );
+        let downstream = PeerForward::new(
+            "cascade-push-auth-down",
+            ice_cfg(),
+            std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
+            api::strategy::Strategy::default(),
+            tokio::sync::broadcast::channel(4).0,
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock WHIP server");
+        let addr = listener.local_addr().expect("local addr");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let down_clone = downstream.clone();
+        let server = tokio::spawn(async move {
+            // Request 1: WHIP POST
+            let (mut sock, _) = listener.accept().await.expect("accept POST");
+            let (post_line, post_auth, offer_sdp) = read_http_request(&mut sock).await;
+            assert!(
+                post_line.starts_with("POST /whip/down "),
+                "unexpected POST line: {post_line}"
+            );
+            let offer = webrtc::peer_connection::RTCSessionDescription::offer(offer_sdp)
+                .expect("parse offer");
+            let (answer, _) = down_clone
+                .set_publish(offer)
+                .await
+                .expect("downstream set_publish");
+            let resp = format!(
+                "HTTP/1.1 201 Created\r\nLocation: /session/down/1\r\n\
+                 Content-Type: application/sdp\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n{}",
+                answer.sdp.len(),
+                answer.sdp
+            );
+            sock.write_all(resp.as_bytes()).await.expect("write 201");
+            drop(sock);
+
+            // Request 2: WHIP DELETE
+            let (mut sock, _) = listener.accept().await.expect("accept DELETE");
+            let (delete_line, delete_auth, _) = read_http_request(&mut sock).await;
+            sock.write_all(
+                b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .expect("write 204");
+            drop(sock);
+
+            let _ = tx.send((post_auth, delete_line, delete_auth));
+        });
+
+        let session_id = upstream
+            .subscribe_push(format!("whip://s3cret@{addr}/whip/down"), None)
+            .await?;
+
+        let info = upstream.info().await;
+        let sub_session = info
+            .subscribe_session_infos
+            .into_iter()
+            .find(|s| s.id == session_id)
+            .expect("subscribe session present");
+        let api_session = api::response::Session::from(sub_session);
+        let cascade = api_session.cascade.expect("cascade info present");
+        assert_eq!(
+            cascade.target_url.as_deref(),
+            Some(format!("whip://{addr}/whip/down").as_str())
+        );
+        assert_eq!(
+            cascade.session_url.as_deref(),
+            Some(format!("http://{addr}/session/down/1").as_str())
+        );
+
+        upstream.remove_peer(session_id).await?;
+        let (post_auth, delete_line, delete_auth) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+                .await
+                .expect("timed out waiting for DELETE")
+                .expect("mock server channel closed");
+        let _ = server.await;
+
+        assert_eq!(post_auth.as_deref(), Some("Bearer s3cret"));
+        assert!(
+            delete_line.starts_with("DELETE /session/down/1 "),
+            "unexpected DELETE line: {delete_line}"
+        );
+        assert_eq!(delete_auth.as_deref(), Some("Bearer s3cret"));
+
+        upstream.close().await?;
+        downstream.close().await?;
         Ok(())
     }
 }

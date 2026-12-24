@@ -425,6 +425,7 @@ OV5647 上的 480p60 档 —— 不支持的模式会在应用时被拒绝并回
 | `capture-libcamera` | libcamera（树莓派 CSI 摄像头） |
 | `capture-v4l2` | V4L2 视频采集（USB 摄像头、通用 Linux） |
 | `capture-mock` | 合成 NV12 帧（可选图案，默认 `smpte75`；带帧计数验证元素）；不打开设备 —— 无摄像头编码器 bring-up/测试 |
+| `capture-isp-mpp` | 全志 ISP MPP（`libAWIspApi`/`libisp`）VIN 采集（如 V861 / sun252iw1；支持 `ve_online` VI→VE 硬件直通通道） |
 | `capture-alsa` | ALSA 音频采集（麦克风，仅 Linux；隐含 `encoder-opus`） |
 
 ### 编码后端
@@ -434,7 +435,7 @@ OV5647 上的 480p60 档 —— 不支持的模式会在应用时被拒绝并回
 | `encoder-v4l2-m2m` | V4L2 Memory-to-Memory 硬件编码器 |
 | `encoder-rdk` | 地平线 RDK X5 硬件编码器 |
 | `encoder-rkmpp` | 瑞芯微 MPP 硬件编码器（仅 aarch64） |
-| `encoder-cedar` | 全志 cedar VE 硬件编码器（仅 aarch64，A733 / sun60iw2） |
+| `encoder-cedar` | 全志 cedar VE 硬件编码器（`libcedarc` 动态库接口，如 A733/sun60iw2；`libcedarc_mpp` 异步/在线通道接口，如 V861/sun252iw1 —— 按 `vencoder.h` 自动检测） |
 | `encoder-opus` | Opus 音频编码器（纯 Rust `opus-rs`；搭配 `sine` 测试音或 ALSA 麦克风） |
 
 ### 平台预设
@@ -549,6 +550,30 @@ cedar 编码器支持 `codec = "h264"`（默认，所有浏览器可解，推荐
 >
 > **板卡识别陷阱：** 厂商 Trixie 镜像在 sun60iw2 各板型间共用——设备树在 Zero 3W 上也报 `xunlong,orangepi-4-pro`，不要以 DT 型号字符串判断板名（看内存/存储更可靠：入门版 Zero 3W 是 1GB 内存、纯 SD 卡）。
 
+### 全志 V861（Avaota F2，sun252iw1）
+
+V861 使用静态链接的 `libcedarc_mpp` 编码 API 与 `libAWIspApi`/`libisp` VIN 采集后端（`capture-isp-mpp` + `encoder-cedar`）。先用 `livehal/native-pipeline/v861/build-rv64-sysroot.sh` 生成 ELF64 `lp64d` musl64 sysroot（脚本同时将 `OnlineVenc` 线程栈打补丁扩至 2 MiB，并校验全部 `.a` 静态库），再使用 nightly `-Zbuild-std=std,panic_abort` 交叉编译：
+
+```bash
+./livehal/native-pipeline/v861/build-rv64-sysroot.sh \
+  /path/to/tina-v861-rv64 /path/to/v861-cedar-sysroot-rv64
+
+TC=/path/to/Xuantie-900-gcc-linux-6.6.36-musl64-x86_64-V3.3.0/bin
+export PATH="$TC:$PATH"
+export SUNXI_SYSROOT=/path/to/v861-cedar-sysroot-rv64
+export CC_riscv64gc_unknown_linux_musl="$TC/riscv64-unknown-linux-musl-gcc"
+export CXX_riscv64gc_unknown_linux_musl="$TC/riscv64-unknown-linux-musl-g++"
+export AR_riscv64gc_unknown_linux_musl="$TC/riscv64-unknown-linux-musl-ar"
+export CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_LINKER="$TC/riscv64-unknown-linux-musl-gcc"
+export RUSTFLAGS="-C target-feature=+crt-static -C link-self-contained=no"
+
+cargo +nightly build --target riscv64gc-unknown-linux-musl \
+  -Zbuild-std=std,panic_abort --release --bin live777 \
+  --no-default-features --features capture-isp-mpp,encoder-cedar,rtsp,webui
+```
+
+上板如需覆盖内置 `ov13850_mipi_isp610` 调优参数，请将传感器 ISP 调优文件放到 `/tmp/isp_test/color/isp_param_config.bin`。启用零拷贝 VI→VE 在线通道时需同时设置 `capture.ve_online = true` 与 `encoder.online_channel = true`（见下方配置示例）。
+
 ### macOS（仅开发 / 检查）
 
 ```bash
@@ -565,7 +590,7 @@ cargo check --features native-rpi,webui
 | `RPI_SYSROOT` | 可选的树莓派 sysroot，需包含 `libcamera-dev`；会覆盖 RPi cross 镜像内置的 sysroot。 |
 | `RDK_SYSROOT` | 地平线 RDK X5 SDK sysroot 路径。在 aarch64 上构建 `encoder-rdk` / `native-rdk` 时**必须**设置。 |
 | `RKMPP_SYSROOT` | 包含 Rockchip MPP 库和头文件的 sysroot 路径。在 aarch64 上构建 `encoder-rkmpp` / `native-rkmpp` 时使用。 |
-| `SUNXI_SYSROOT` | 全志 cedar/ISP SDK sysroot（`include/` + `lib/`，从设备抽取）。在 aarch64 上构建 `encoder-cedar` / `native-cedar` 时提供头文件和库；也可 bake 进 cross 镜像。 |
+| `SUNXI_SYSROOT` | 全志 cedar/ISP SDK sysroot（`include/` + `lib/`）。为 A733（`aarch64`）或 V861（`riscv64`，使用 `native-pipeline/v861/build-rv64-sysroot.sh` 构建）提供头文件和库。 |
 | `LIVEHAL_CXX_STDLIB` | 覆盖要链接的 C++ 标准库（如 `stdc++`、`c++` 等），用于交叉编译工具链。 |
 | `LIVEHAL_RDK_ALLOW_UNDEFINED` | 设为 `1` 可在 sysroot 不完整时允许 RDK 共享库存在未解析符号。 |
 
@@ -578,7 +603,8 @@ CMake 后端根据启用的采集/编码特性推断：
 | `capture-libcamera` | `rpi` | `ENABLE_BACKEND_PI`, `ENABLE_CAPTURE_LIBCAMERA`, `ENABLE_CAPTURE_V4L2`, `ENABLE_ENCODER_V4L2_M2M` |
 | aarch64 上的 `encoder-rdk` | `rdk-x5` | `ENABLE_BACKEND_RDK_X5`, `ENABLE_CAPTURE_V4L2`, `ENABLE_ENCODER_RDK_X5` |
 | aarch64 上的 `encoder-rkmpp` | `rkmpp` | `ENABLE_CAPTURE_V4L2`, `ENABLE_ENCODER_RKMPP` |
-| aarch64 上的 `encoder-cedar` | `sunxi` | `ENABLE_BACKEND_SUNXI`, `ENABLE_CAPTURE_V4L2`, `ENABLE_ENCODER_CEDAR` |
+| `encoder-cedar` + `capture-v4l2`（`libcedarc`） | `sunxi` | `ENABLE_BACKEND_SUNXI`, `ENABLE_CAPTURE_V4L2`, `ENABLE_ENCODER_CEDAR` |
+| `capture-isp-mpp` / `encoder-cedar`（`libcedarc_mpp`） | `sunxi` | `ENABLE_CAPTURE_ISP_MPP`, `ENABLE_ENCODER_CEDAR` |
 | `capture-v4l2` / `encoder-v4l2-m2m` | `generic-v4l2` | `ENABLE_CAPTURE_V4L2`, `ENABLE_ENCODER_V4L2_M2M` |
 | `capture-mock`（未选定平台编码器时） | `generic-v4l2` | `ENABLE_CAPTURE_MOCK` |
 
@@ -586,7 +612,7 @@ CMake 后端根据启用的采集/编码特性推断：
 
 当没有启用任何 `capture-*` 特性时，CMake 会被完全跳过。仅启用编码特性**不会**触发 CMake 构建——SourcePipeline 需要一个采集后端。
 
-`capture-libcamera` 与 `encoder-rdk`、`encoder-rkmpp`、`encoder-cedar` 互斥。如果同时启用，构建脚本会发出警告并忽略对应的编码特性，选择 `rpi`（libcamera）后端。
+`capture-libcamera` 与 `encoder-rdk`、`encoder-rkmpp`、`encoder-cedar`、`capture-isp-mpp` 互斥。如果同时启用，构建脚本会发出警告并忽略不兼容的特性，选择 `rpi`（libcamera）后端。
 
 ## 配置示例
 
@@ -697,6 +723,33 @@ gop = 120
 prefer_dmabuf = true      # DMA-BUF 零拷贝（编码侧）
 
 [stream.rk-cam.sources.output]
+payload_type = 96
+clock_rate = 90000
+```
+
+### 全志 V861（VI→VE 在线通道）
+
+```toml
+[stream.f2-cam]
+[[stream.f2-cam.sources]]
+
+[stream.f2-cam.sources.capture]
+backend = "isp-mpp"
+device = "/dev/video0"
+width = 1280
+height = 720
+fps = 60
+pixel_format = "nv12"
+ve_online = true          # VI 输出直通 VE 在线通道
+
+[stream.f2-cam.sources.encoder]
+backend = "cedar"
+codec = "h265"
+bitrate = 2_000_000
+profile = "main"
+online_channel = true     # sensor_id/bk_id 从 /dev/video0 推导
+
+[stream.f2-cam.sources.output]
 payload_type = 96
 clock_rate = 90000
 ```

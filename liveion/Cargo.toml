@@ -139,6 +139,8 @@ capture-libcamera = ["native-source", "livehal/capture-libcamera"]
 capture-v4l2 = ["native-source", "livehal/capture-v4l2"]
 # Synthetic NV12 capture (no camera) for hardware-encoder testing — issue #519
 capture-mock = ["native-source", "livehal/capture-mock"]
+# Allwinner isp-mpp (libAWIspApi/libisp) VIN capture backend (e.g. V861 / sun252iw1)
+capture-isp-mpp = ["native-source", "livehal/capture-isp-mpp"]
 
 # Encoder backends
 encoder-v4l2-m2m = ["native-source", "livehal/encoder-v4l2-m2m"]
