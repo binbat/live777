@@ -1,8 +1,8 @@
 use anyhow::{Result, anyhow};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use rtc::rtp_transceiver::rtp_sender::RTCRtpCodecParameters;
-use sdp::SessionDescription;
-use sdp::description::common::Attribute;
+use rtc::sdp::SessionDescription;
+use rtc::sdp::description::common::Attribute;
 use std::io::Cursor;
 use tracing::{debug, warn};
 
@@ -409,10 +409,10 @@ pub fn filter_sdp(
 
                 media.media_name.protos = vec!["RTP".to_string(), "AVP".to_string()];
 
-                media.attributes.push(Attribute {
-                    key: "control".to_string(),
-                    value: Some("streamid=0".to_string()),
-                });
+                media.attributes.push(Attribute::new(
+                    "control".to_string(),
+                    Some("streamid=0".to_string()),
+                ));
 
                 // Safety net: if the requested payload type did not match any
                 // format (e.g. payload_type was still 0 before negotiation),
@@ -452,10 +452,10 @@ pub fn filter_sdp(
 
                 media.media_name.protos = vec!["RTP".to_string(), "AVP".to_string()];
 
-                media.attributes.push(Attribute {
-                    key: "control".to_string(),
-                    value: Some("streamid=1".to_string()),
-                });
+                media.attributes.push(Attribute::new(
+                    "control".to_string(),
+                    Some("streamid=1".to_string()),
+                ));
 
                 if media.media_name.formats.is_empty() {
                     return false;

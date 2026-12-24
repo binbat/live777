@@ -3,7 +3,7 @@ use std::sync::{Arc, Weak};
 
 use anyhow::{Result, anyhow};
 use chrono::Utc;
-use sdp::SessionDescription;
+use rtc::sdp::SessionDescription;
 use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;

@@ -2,7 +2,7 @@ use rtc::rtp_transceiver::PayloadType;
 use rtc::rtp_transceiver::rtp_sender::{
     RTCPFeedback, RTCRtpCodec, RTCRtpCodecParameters, RtpCodecKind,
 };
-use sdp::{MediaDescription, SessionDescription};
+use rtc::sdp::{MediaDescription, SessionDescription};
 
 #[derive(Debug, Clone)]
 pub(crate) struct MediaInfo {
@@ -177,10 +177,7 @@ impl TryFrom<SessionDescription> for MediaInfo {
 pub fn codecs_from_media_description(
     m: &MediaDescription,
 ) -> anyhow::Result<Vec<RTCRtpCodecParameters>> {
-    let s = SessionDescription {
-        media_descriptions: vec![m.clone()],
-        ..Default::default()
-    };
+    let s = SessionDescription::default().with_media_descriptions(vec![m.clone()]);
 
     let mut out = vec![];
     for payload_str in &m.media_name.formats {

@@ -471,51 +471,49 @@ pub async fn format_ice_stats(peer: Arc<dyn PeerConnection>) -> String {
     };
     let mut lines = Vec::new();
 
+    let format_candidate =
+        |kind: &str, candidate: &rtc::statistics::stats::ice_candidate::RTCIceCandidateStats| {
+            let related = match (&candidate.related_address, candidate.related_port) {
+                (Some(addr), Some(port)) => format!("{addr}:{port}"),
+                (Some(addr), None) => addr.clone(),
+                _ => "-".to_string(),
+            };
+            format!(
+                "{kind} id={} address={} port={} protocol={} type={:?} foundation={} related={related}",
+                candidate.stats.id,
+                candidate.address.as_deref().unwrap_or("<redacted>"),
+                candidate.port.unwrap_or_default(),
+                candidate.protocol.as_deref().unwrap_or("-"),
+                candidate.candidate_type,
+                candidate.foundation.as_deref().unwrap_or("-"),
+            )
+        };
+
     for entry in report.iter() {
         match entry {
             RTCStatsReportEntry::IceCandidatePair(pair) => {
                 lines.push(format!(
-                    "candidate_pair id={} local={} remote={} state={:?} nominated={:?} packets_sent={:?} packets_received={:?} bytes_sent={:?} bytes_received={:?} requests_sent={:?} requests_received={:?} responses_sent={:?} responses_received={:?}",
+                    "candidate_pair id={} local={} remote={} state={:?} nominated={} packets_sent={} packets_received={} bytes_sent={} bytes_received={} requests_sent={} requests_received={} responses_sent={} responses_received={}",
                     pair.stats.id,
                     pair.local_candidate_id,
                     pair.remote_candidate_id,
                     pair.state,
-                    pair.nominated,
-                    pair.packets_sent,
-                    pair.packets_received,
-                    pair.bytes_sent,
-                    pair.bytes_received,
-                    pair.requests_sent,
-                    pair.requests_received,
-                    pair.responses_sent,
-                    pair.responses_received,
+                    pair.nominated.unwrap_or_default(),
+                    pair.packets_sent.unwrap_or_default(),
+                    pair.packets_received.unwrap_or_default(),
+                    pair.bytes_sent.unwrap_or_default(),
+                    pair.bytes_received.unwrap_or_default(),
+                    pair.requests_sent.unwrap_or_default(),
+                    pair.requests_received.unwrap_or_default(),
+                    pair.responses_sent.unwrap_or_default(),
+                    pair.responses_received.unwrap_or_default(),
                 ));
             }
             RTCStatsReportEntry::LocalCandidate(candidate) => {
-                lines.push(format!(
-                    "local_candidate id={} address={} port={:?} protocol={:?} type={:?} foundation={:?} related={:?}:{:?}",
-                    candidate.stats.id,
-                    candidate.address.as_deref().unwrap_or("<redacted>"),
-                    candidate.port,
-                    candidate.protocol,
-                    candidate.candidate_type,
-                    candidate.foundation,
-                    candidate.related_address,
-                    candidate.related_port,
-                ));
+                lines.push(format_candidate("local_candidate", candidate));
             }
             RTCStatsReportEntry::RemoteCandidate(candidate) => {
-                lines.push(format!(
-                    "remote_candidate id={} address={} port={:?} protocol={:?} type={:?} foundation={:?} related={:?}:{:?}",
-                    candidate.stats.id,
-                    candidate.address.as_deref().unwrap_or("<redacted>"),
-                    candidate.port,
-                    candidate.protocol,
-                    candidate.candidate_type,
-                    candidate.foundation,
-                    candidate.related_address,
-                    candidate.related_port,
-                ));
+                lines.push(format_candidate("remote_candidate", candidate));
             }
             _ => {}
         }

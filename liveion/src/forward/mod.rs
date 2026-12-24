@@ -1066,9 +1066,9 @@ fn sdp_has_ice_candidate(sdp: &str) -> bool {
     sdp.lines().any(|line| line.starts_with("a=candidate:"))
 }
 
-fn unmarshal_sdp(sdp_str: &str) -> Result<sdp::SessionDescription> {
+fn unmarshal_sdp(sdp_str: &str) -> Result<rtc::sdp::SessionDescription> {
     let mut reader = Cursor::new(sdp_str);
-    Ok(sdp::SessionDescription::unmarshal(&mut reader)?)
+    Ok(rtc::sdp::SessionDescription::unmarshal(&mut reader)?)
 }
 
 fn strip_unusable_remote_ice_candidates(sdp: &str) -> String {
@@ -1117,7 +1117,7 @@ fn is_benchmarking_ipv4(ip: Ipv4Addr) -> bool {
 fn parse_ice_candidate(content: String) -> Result<Vec<RTCIceCandidateInit>> {
     let content = format!("v=0\r\no=- 0 0 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n{content}");
     let mut reader = Cursor::new(content);
-    let session_desc = sdp::SessionDescription::unmarshal(&mut reader)?;
+    let session_desc = rtc::sdp::SessionDescription::unmarshal(&mut reader)?;
 
     let mut ice_candidates = Vec::new();
 
@@ -1375,9 +1375,9 @@ mod test {
     use rtc::rtp_transceiver::rtp_sender::{
         RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
     };
+    use rtc::sdp::extmap::TRANSPORT_CC_URI;
     use rtc::stun::message::{BINDING_SUCCESS, Message as StunMessage, Setter as StunSetter};
     use rtc::stun::xoraddr::XorMappedAddress;
-    use sdp::extmap::TRANSPORT_CC_URI;
     use std::sync::Arc;
     use webrtc::data_channel::DataChannel;
     use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;

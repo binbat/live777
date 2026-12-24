@@ -2716,7 +2716,6 @@ dependencies = [
  "rust-embed",
  "sansio",
  "scuffle-h265",
- "sdp",
  "serde",
  "serde_json",
  "smithay",
@@ -2803,7 +2802,6 @@ dependencies = [
  "rtc-shared",
  "rtsp",
  "scopeguard",
- "sdp",
  "sdp-types",
  "serde",
  "serde_json",
@@ -4571,7 +4569,6 @@ dependencies = [
  "portpicker",
  "rtc",
  "rtsp-types",
- "sdp",
  "sdp-types",
  "serde",
  "tokio",
@@ -4891,18 +4888,6 @@ name = "scuffle-workspace-hack"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8028ded836a0d9fabdfa4d713389b76a2098b5153f50a135c8faed7e3a3d5ae2"
-
-[[package]]
-name = "sdp"
-version = "0.17.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a262bf963c539d6cd4d07af705bb5a7e0f9f278f30e26f1ade4e007803768e82"
-dependencies = [
- "rand 0.9.5",
- "substring",
- "thiserror 1.0.69",
- "url",
-]
 
 [[package]]
 name = "sdp-types"
@@ -5737,15 +5722,6 @@ name = "strum"
 version = "0.26.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8fec0f0aef304996cf250b31b5a10dee7980c85da9d759361292b8bca5a18f06"
-
-[[package]]
-name = "substring"
-version = "1.4.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42ee6433ecef213b2e72f587ef64a2f5943e7cd16fbd82dbe8bc07486c534c86"
-dependencies = [
- "autocfg",
-]
 
 [[package]]
 name = "subtle"

@@ -406,10 +406,11 @@ mod tests {
     #[tokio::test]
     async fn replay_and_restart_are_idempotent() {
         let tmp = tempfile::tempdir().unwrap();
-        let path = format!(
+        let path = crate::service::database::normalize_sqlite_url(&format!(
             "sqlite://{}?mode=rwc",
             tmp.path().join("usage.db").display()
-        );
+        ))
+        .unwrap();
         let db = Database::connect(&path).await.unwrap();
         let db = Journal::open(db).await.unwrap();
         db.import_with_state(vec![record("one", 1)], vec![])
