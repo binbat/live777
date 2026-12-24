@@ -5,8 +5,8 @@ use rtc::rtp::packet::Packet;
 use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
 };
+use rtc::sdp::SessionDescription;
 use rtc_shared::marshal::Unmarshal;
-use sdp::SessionDescription;
 use std::io::Cursor;
 use std::sync::Arc;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
