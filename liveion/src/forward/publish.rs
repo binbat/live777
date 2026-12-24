@@ -1,5 +1,7 @@
+use std::future::Future;
 use std::io::Cursor;
 use std::sync::{Arc, Weak};
+use std::time::Instant;
 
 use anyhow::{Result, anyhow};
 use chrono::Utc;
@@ -13,10 +15,52 @@ use webrtc::peer_connection::RTCPeerConnectionState;
 
 use crate::forward::internal::{PUBLISH_CONNECTED_TIMEOUT, wait_for_peer_connected};
 use crate::forward::message::SessionInfo;
-use crate::forward::rtcp::RtcpMessage;
+use crate::forward::rtcp::{
+    FirSequenceTracker, PUBLISHER_KEYFRAME_EGRESS_INTERVAL, PublisherKeyframeThrottle, RtcpMessage,
+};
 
 use super::media::MediaInfo;
 use super::message::CascadeInfo;
+
+/// Apply per-SSRC keyframe throttling and RFC 5104 FIR sequence assignment
+/// around an outbound publisher RTCP write.
+///
+/// The cooldown window is only armed after `write_packet` succeeds, and
+/// throttled FIR requests do not consume sequence numbers.
+async fn write_rtcp_with_controls<F, Fut, E>(
+    rtcp_message: RtcpMessage,
+    media_ssrc: u32,
+    now: Instant,
+    keyframe_throttle: &mut PublisherKeyframeThrottle,
+    fir_seq: &mut FirSequenceTracker,
+    write_packet: F,
+) -> Option<std::result::Result<(), E>>
+where
+    F: FnOnce(Box<dyn rtc::rtcp::packet::Packet + Send + Sync>) -> Fut,
+    Fut: Future<Output = std::result::Result<(), E>>,
+{
+    let is_keyframe_request = matches!(
+        rtcp_message,
+        RtcpMessage::PictureLossIndication | RtcpMessage::FullIntraRequest
+    );
+    if is_keyframe_request
+        && !keyframe_throttle.should_allow(media_ssrc, now, PUBLISHER_KEYFRAME_EGRESS_INTERVAL)
+    {
+        return None;
+    }
+
+    let seq = if matches!(rtcp_message, RtcpMessage::FullIntraRequest) {
+        fir_seq.next(media_ssrc)
+    } else {
+        0
+    };
+    let packet = rtcp_message.to_rtcp_packet_with_fir_seq(media_ssrc, seq);
+    let result = write_packet(packet).await;
+    if is_keyframe_request && result.is_ok() {
+        keyframe_throttle.record_sent(media_ssrc, now);
+    }
+    Some(result)
+}
 
 pub(crate) struct PublishRTCPeerConnection {
     pub(crate) id: String,
@@ -123,6 +167,8 @@ impl PublishRTCPeerConnection {
         connection_state_rx: watch::Receiver<RTCPeerConnectionState>,
     ) {
         let mut connected = false;
+        let mut keyframe_throttle = PublisherKeyframeThrottle::default();
+        let mut fir_seq = FirSequenceTracker::default();
         loop {
             let (rtcp_message, media_ssrc) = match recv.recv().await {
                 Ok(msg) => msg,
@@ -172,17 +218,28 @@ impl PublishRTCPeerConnection {
                 let ssrcs = track.ssrcs().await;
                 if ssrcs.contains(&media_ssrc) {
                     found = true;
-                    match track
-                        .write_rtcp(vec![rtcp_message.to_rtcp_packet(media_ssrc)])
-                        .await
+                    let now = Instant::now();
+                    match write_rtcp_with_controls(
+                        rtcp_message,
+                        media_ssrc,
+                        now,
+                        &mut keyframe_throttle,
+                        &mut fir_seq,
+                        |packet| track.write_rtcp(vec![packet]),
+                    )
+                    .await
                     {
-                        Ok(()) => debug!(
+                        Some(Ok(())) => debug!(
                             "[{}] [{}] wrote RTCP {:?} for ssrc {}",
                             path, id, rtcp_message, media_ssrc
                         ),
-                        Err(err) => debug!(
+                        Some(Err(err)) => debug!(
                             "[{}] [{}] Failed to write RTCP for ssrc {}: {}",
                             path, id, media_ssrc, err
+                        ),
+                        None => debug!(
+                            "[{}] [{}] Throttled RTCP {:?} for ssrc {}",
+                            path, id, rtcp_message, media_ssrc
                         ),
                     }
                     break;
@@ -201,5 +258,99 @@ impl PublishRTCPeerConnection {
 impl Drop for PublishRTCPeerConnection {
     fn drop(&mut self) {
         self.dc_cancel.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rtc::rtcp::payload_feedbacks::full_intra_request::{FirEntry, FullIntraRequest};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn publisher_rtcp_controls_throttle_and_sequence_fir() {
+        let mut throttle = PublisherKeyframeThrottle::default();
+        let mut fir_seq = FirSequenceTracker::default();
+        let ssrc = 0x1234_5678;
+        let t0 = Instant::now();
+
+        // A failed write must not arm the cooldown or burn the next sequence on retry.
+        let mut seen_seq = Vec::new();
+        let res = write_rtcp_with_controls(
+            RtcpMessage::FullIntraRequest,
+            ssrc,
+            t0,
+            &mut throttle,
+            &mut fir_seq,
+            |pkt| {
+                let fir = pkt.as_any().downcast_ref::<FullIntraRequest>().unwrap();
+                seen_seq.push(fir.fir[0].sequence_number);
+                async { Err::<(), &str>("boom") }
+            },
+        )
+        .await;
+        assert!(matches!(res, Some(Err("boom"))));
+        assert_eq!(seen_seq, vec![1]);
+
+        // Immediate retry is still allowed because the previous write failed.
+        let res = write_rtcp_with_controls(
+            RtcpMessage::FullIntraRequest,
+            ssrc,
+            t0 + Duration::from_millis(10),
+            &mut throttle,
+            &mut fir_seq,
+            |pkt| {
+                let fir = pkt.as_any().downcast_ref::<FullIntraRequest>().unwrap();
+                assert_eq!(fir.media_ssrc, 0);
+                assert_eq!(
+                    fir.fir,
+                    vec![FirEntry::default().with_ssrc(ssrc).with_sequence_number(2)]
+                );
+                seen_seq.push(fir.fir[0].sequence_number);
+                async { Ok::<(), &str>(()) }
+            },
+        )
+        .await;
+        assert!(matches!(res, Some(Ok(()))));
+
+        // PLI and FIR share the 500ms per-SSRC cooldown and throttled FIRs do not advance seq.
+        let throttled_pli = write_rtcp_with_controls(
+            RtcpMessage::PictureLossIndication,
+            ssrc,
+            t0 + Duration::from_millis(200),
+            &mut throttle,
+            &mut fir_seq,
+            |_| async { Ok::<(), &str>(()) },
+        )
+        .await;
+        assert!(throttled_pli.is_none());
+
+        let throttled_fir = write_rtcp_with_controls(
+            RtcpMessage::FullIntraRequest,
+            ssrc,
+            t0 + Duration::from_millis(400),
+            &mut throttle,
+            &mut fir_seq,
+            |_| async { Ok::<(), &str>(()) },
+        )
+        .await;
+        assert!(throttled_fir.is_none());
+
+        // After 500ms the next FIR uses sequence 3 (not 4).
+        let res = write_rtcp_with_controls(
+            RtcpMessage::FullIntraRequest,
+            ssrc,
+            t0 + Duration::from_millis(510),
+            &mut throttle,
+            &mut fir_seq,
+            |pkt| {
+                let fir = pkt.as_any().downcast_ref::<FullIntraRequest>().unwrap();
+                seen_seq.push(fir.fir[0].sequence_number);
+                async { Ok::<(), &str>(()) }
+            },
+        )
+        .await;
+        assert!(matches!(res, Some(Ok(()))));
+        assert_eq!(seen_seq, vec![1, 2, 3]);
     }
 }
