@@ -69,7 +69,7 @@ impl Av1Repacketizer {
             header.extensions.clear();
             header.extensions_padding = 0;
 
-            output.push(Packet { header, payload });
+            output.push(Packet::new(header, payload));
         }
 
         trace!(
@@ -107,18 +107,16 @@ mod tests {
         payload.extend_from_slice(&[0x10]); // aggregation header
         payload.extend_from_slice(obu);
 
-        Packet {
-            header: Header {
-                version: 2,
-                marker,
-                payload_type: 96,
-                sequence_number: seq,
-                timestamp,
-                ssrc: 0x12345678,
-                ..Default::default()
-            },
-            payload: payload.freeze(),
-        }
+        Packet::new(
+            Header::default()
+                .with_version(2)
+                .with_marker(marker)
+                .with_payload_type(96)
+                .with_sequence_number(seq)
+                .with_timestamp(timestamp)
+                .with_ssrc(0x12345678),
+            payload.freeze(),
+        )
     }
 
     #[test]
@@ -175,36 +173,32 @@ mod tests {
         let mut payload1 = BytesMut::with_capacity(1 + first_fragment.len());
         payload1.extend_from_slice(&[0x50]);
         payload1.extend_from_slice(first_fragment);
-        let packet1 = Packet {
-            header: Header {
-                version: 2,
-                marker: false,
-                payload_type: 96,
-                sequence_number: 10,
-                timestamp: 2000,
-                ssrc: 0x12345678,
-                ..Default::default()
-            },
-            payload: payload1.freeze(),
-        };
+        let packet1 = Packet::new(
+            Header::default()
+                .with_version(2)
+                .with_marker(false)
+                .with_payload_type(96)
+                .with_sequence_number(10)
+                .with_timestamp(2000)
+                .with_ssrc(0x12345678),
+            payload1.freeze(),
+        );
 
         // Second packet: Z=1 (continuation), Y=0, marker=true.
         // Aggregation header: 0x90 (Z=1, W=1)
         let mut payload2 = BytesMut::with_capacity(1 + second_fragment.len());
         payload2.extend_from_slice(&[0x90]);
         payload2.extend_from_slice(second_fragment);
-        let packet2 = Packet {
-            header: Header {
-                version: 2,
-                marker: true,
-                payload_type: 96,
-                sequence_number: 11,
-                timestamp: 2000,
-                ssrc: 0x12345678,
-                ..Default::default()
-            },
-            payload: payload2.freeze(),
-        };
+        let packet2 = Packet::new(
+            Header::default()
+                .with_version(2)
+                .with_marker(true)
+                .with_payload_type(96)
+                .with_sequence_number(11)
+                .with_timestamp(2000)
+                .with_ssrc(0x12345678),
+            payload2.freeze(),
+        );
 
         let mut repacketizer = Av1Repacketizer::new();
         let out1 = repacketizer

@@ -1116,20 +1116,18 @@ impl RawPublisher {
             track_id.clone(),
             track_id,
             RtpCodecKind::Video,
-            vec![RTCRtpEncodingParameters {
-                rtp_coding_parameters: RTCRtpCodingParameters {
-                    ssrc: Some(ssrc),
-                    ..Default::default()
-                },
-                codec: RTCRtpCodec {
-                    mime_type: "video/VP8".to_owned(),
-                    clock_rate: 90_000,
-                    channels: 0,
-                    sdp_fmtp_line: String::new(),
-                    rtcp_feedback: Vec::new(),
-                },
-                ..Default::default()
-            }],
+            vec![
+                RTCRtpEncodingParameters::default()
+                    .with_rtp_coding_parameters(RTCRtpCodingParameters::default().with_ssrc(ssrc))
+                    .with_codec(
+                        RTCRtpCodec::default()
+                            .with_mime_type("video/VP8".to_owned())
+                            .with_clock_rate(90_000)
+                            .with_channels(0)
+                            .with_sdp_fmtp_line(String::new())
+                            .with_rtcp_feedback(Vec::new()),
+                    ),
+            ],
         )));
         peer.add_track(track.clone()).await.expect("add track");
 
@@ -1190,18 +1188,16 @@ impl RawPublisher {
             let mut interval = tokio::time::interval(tokio::time::Duration::from_millis(20));
             loop {
                 interval.tick().await;
-                let packet = rtc::rtp::packet::Packet {
-                    header: rtc::rtp::header::Header {
-                        version: 2,
-                        marker: true,
-                        payload_type,
-                        sequence_number: seq,
-                        timestamp,
-                        ssrc,
-                        ..Default::default()
-                    },
-                    payload: vec![0u8; 1000].into(),
-                };
+                let packet = rtc::rtp::packet::Packet::new(
+                    rtc::rtp::header::Header::default()
+                        .with_version(2)
+                        .with_marker(true)
+                        .with_payload_type(payload_type)
+                        .with_sequence_number(seq)
+                        .with_timestamp(timestamp)
+                        .with_ssrc(ssrc),
+                    vec![0u8; 1000].into(),
+                );
                 if track.write_rtp(packet).await.is_err() {
                     // The peer is closing; the test drives teardown.
                     break;

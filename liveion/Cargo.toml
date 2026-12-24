@@ -42,7 +42,7 @@ rtc = { workspace = true }
 sdp = { workspace = true }
 rtc-rtp = { workspace = true }
 rtc-rtcp = { workspace = true }
-sansio = "1.0"
+sansio = "2.0"
 rtc-interceptor = { workspace = true }
 rtc-shared = { workspace = true }
 uuid = { workspace = true }

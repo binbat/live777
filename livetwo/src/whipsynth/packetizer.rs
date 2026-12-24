@@ -132,20 +132,19 @@ impl Packetizer {
                 track_id.clone(),
                 track_id,
                 RtpCodecKind::Video,
-                vec![RTCRtpEncodingParameters {
-                    rtp_coding_parameters: RTCRtpCodingParameters {
-                        ssrc: Some(track.ssrc),
-                        ..Default::default()
-                    },
-                    codec: video_rtp_codec(
-                        video_codec,
-                        self.h265_sprop.as_deref(),
-                        self.width,
-                        self.height,
-                        self.fps,
-                    ),
-                    ..Default::default()
-                }],
+                vec![
+                    RTCRtpEncodingParameters::default()
+                        .with_rtp_coding_parameters(
+                            RTCRtpCodingParameters::default().with_ssrc(track.ssrc),
+                        )
+                        .with_codec(video_rtp_codec(
+                            video_codec,
+                            self.h265_sprop.as_deref(),
+                            self.width,
+                            self.height,
+                            self.fps,
+                        )),
+                ],
             );
             Arc::new(TrackLocalStaticRTP::new(media_track))
         })
@@ -163,14 +162,13 @@ impl Packetizer {
                 track_id.clone(),
                 track_id,
                 RtpCodecKind::Audio,
-                vec![RTCRtpEncodingParameters {
-                    rtp_coding_parameters: RTCRtpCodingParameters {
-                        ssrc: Some(track.ssrc),
-                        ..Default::default()
-                    },
-                    codec: audio_rtp_codec(audio_codec),
-                    ..Default::default()
-                }],
+                vec![
+                    RTCRtpEncodingParameters::default()
+                        .with_rtp_coding_parameters(
+                            RTCRtpCodingParameters::default().with_ssrc(track.ssrc),
+                        )
+                        .with_codec(audio_rtp_codec(audio_codec)),
+                ],
             );
             Arc::new(TrackLocalStaticRTP::new(media_track))
         })
@@ -235,7 +233,7 @@ impl Packetizer {
                 payload.len()
             );
 
-            packets.push(Packet { header, payload });
+            packets.push(Packet::new(header, payload));
         }
 
         debug!(
@@ -276,7 +274,7 @@ impl Packetizer {
                 payload.len()
             );
 
-            packets.push(Packet { header, payload });
+            packets.push(Packet::new(header, payload));
         }
 
         Ok(packets)
@@ -284,18 +282,16 @@ impl Packetizer {
 }
 
 fn base_header(ssrc: u32, payload_type: u8, sequence_number: u16) -> Header {
-    Header {
-        version: 2,
-        padding: false,
-        extension: false,
-        marker: false,
-        payload_type,
-        sequence_number,
-        timestamp: 0,
-        ssrc,
-        csrc: vec![],
-        ..Default::default()
-    }
+    Header::default()
+        .with_version(2)
+        .with_padding(false)
+        .with_extension(false)
+        .with_marker(false)
+        .with_payload_type(payload_type)
+        .with_sequence_number(sequence_number)
+        .with_timestamp(0)
+        .with_ssrc(ssrc)
+        .with_csrc(vec![])
 }
 
 fn pts_to_rtp_timestamp(pts: i64, time_base: ffi::AVRational, clock_rate: u32) -> u32 {
@@ -341,22 +337,18 @@ pub(crate) static VIDEO_RTCP_FEEDBACK: LazyLock<
     Vec<rtc::rtp_transceiver::rtp_sender::RTCPFeedback>,
 > = LazyLock::new(|| {
     vec![
-        rtc::rtp_transceiver::rtp_sender::RTCPFeedback {
-            typ: "goog-remb".to_owned(),
-            parameter: "".to_owned(),
-        },
-        rtc::rtp_transceiver::rtp_sender::RTCPFeedback {
-            typ: "ccm".to_owned(),
-            parameter: "fir".to_owned(),
-        },
-        rtc::rtp_transceiver::rtp_sender::RTCPFeedback {
-            typ: "nack".to_owned(),
-            parameter: "".to_owned(),
-        },
-        rtc::rtp_transceiver::rtp_sender::RTCPFeedback {
-            typ: "nack".to_owned(),
-            parameter: "pli".to_owned(),
-        },
+        rtc::rtp_transceiver::rtp_sender::RTCPFeedback::default()
+            .with_typ("goog-remb".to_owned())
+            .with_parameter("".to_owned()),
+        rtc::rtp_transceiver::rtp_sender::RTCPFeedback::default()
+            .with_typ("ccm".to_owned())
+            .with_parameter("fir".to_owned()),
+        rtc::rtp_transceiver::rtp_sender::RTCPFeedback::default()
+            .with_typ("nack".to_owned())
+            .with_parameter("".to_owned()),
+        rtc::rtp_transceiver::rtp_sender::RTCPFeedback::default()
+            .with_typ("nack".to_owned())
+            .with_parameter("pli".to_owned()),
     ]
 });
 
@@ -369,45 +361,41 @@ fn video_rtp_codec(
 ) -> RTCRtpCodec {
     let rtcp_feedback = VIDEO_RTCP_FEEDBACK.clone();
     match codec {
-        VideoCodec::Vp8 => RTCRtpCodec {
-            mime_type: MIME_TYPE_VP8.to_owned(),
-            clock_rate: 90_000,
-            channels: 0,
-            sdp_fmtp_line: "".to_owned(),
-            rtcp_feedback,
-        },
-        VideoCodec::Vp9 => RTCRtpCodec {
-            mime_type: MIME_TYPE_VP9.to_owned(),
-            clock_rate: 90_000,
-            channels: 0,
-            sdp_fmtp_line: "profile-id=0".to_owned(),
-            rtcp_feedback,
-        },
-        VideoCodec::H264 => RTCRtpCodec {
-            mime_type: MIME_TYPE_H264.to_owned(),
-            clock_rate: 90_000,
-            channels: 0,
-            sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f"
-                .to_owned(),
-            rtcp_feedback,
-        },
-        VideoCodec::H265 => RTCRtpCodec {
-            mime_type: MIME_TYPE_HEVC.to_owned(),
-            clock_rate: 90_000,
-            channels: 0,
-            sdp_fmtp_line: h265_sprop.unwrap_or("").to_owned(),
-            rtcp_feedback,
-        },
-        VideoCodec::Av1 => RTCRtpCodec {
-            mime_type: MIME_TYPE_AV1.to_owned(),
-            clock_rate: 90_000,
-            channels: 0,
-            sdp_fmtp_line: format!(
+        VideoCodec::Vp8 => RTCRtpCodec::default()
+            .with_mime_type(MIME_TYPE_VP8.to_owned())
+            .with_clock_rate(90_000)
+            .with_channels(0)
+            .with_sdp_fmtp_line("".to_owned())
+            .with_rtcp_feedback(rtcp_feedback),
+        VideoCodec::Vp9 => RTCRtpCodec::default()
+            .with_mime_type(MIME_TYPE_VP9.to_owned())
+            .with_clock_rate(90_000)
+            .with_channels(0)
+            .with_sdp_fmtp_line("profile-id=0".to_owned())
+            .with_rtcp_feedback(rtcp_feedback),
+        VideoCodec::H264 => RTCRtpCodec::default()
+            .with_mime_type(MIME_TYPE_H264.to_owned())
+            .with_clock_rate(90_000)
+            .with_channels(0)
+            .with_sdp_fmtp_line(
+                "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f".to_owned(),
+            )
+            .with_rtcp_feedback(rtcp_feedback),
+        VideoCodec::H265 => RTCRtpCodec::default()
+            .with_mime_type(MIME_TYPE_HEVC.to_owned())
+            .with_clock_rate(90_000)
+            .with_channels(0)
+            .with_sdp_fmtp_line(h265_sprop.unwrap_or("").to_owned())
+            .with_rtcp_feedback(rtcp_feedback),
+        VideoCodec::Av1 => RTCRtpCodec::default()
+            .with_mime_type(MIME_TYPE_AV1.to_owned())
+            .with_clock_rate(90_000)
+            .with_channels(0)
+            .with_sdp_fmtp_line(format!(
                 "profile-id=0;level-idx={};tier=0",
                 av1_level_idx(width, height, fps)
-            ),
-            rtcp_feedback,
-        },
+            ))
+            .with_rtcp_feedback(rtcp_feedback),
     }
 }
 
@@ -460,20 +448,18 @@ pub(crate) fn av1_level_idx(width: u32, height: u32, fps: u32) -> u8 {
 
 fn audio_rtp_codec(codec: AudioCodec) -> RTCRtpCodec {
     match codec {
-        AudioCodec::Opus => RTCRtpCodec {
-            mime_type: MIME_TYPE_OPUS.to_owned(),
-            clock_rate: 48_000,
-            channels: 2,
-            sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
-            rtcp_feedback: vec![],
-        },
-        AudioCodec::G722 => RTCRtpCodec {
-            mime_type: MIME_TYPE_G722.to_owned(),
-            clock_rate: 8_000,
-            channels: 1,
-            sdp_fmtp_line: "".to_owned(),
-            rtcp_feedback: vec![],
-        },
+        AudioCodec::Opus => RTCRtpCodec::default()
+            .with_mime_type(MIME_TYPE_OPUS.to_owned())
+            .with_clock_rate(48_000)
+            .with_channels(2)
+            .with_sdp_fmtp_line("minptime=10;useinbandfec=1".to_owned())
+            .with_rtcp_feedback(vec![]),
+        AudioCodec::G722 => RTCRtpCodec::default()
+            .with_mime_type(MIME_TYPE_G722.to_owned())
+            .with_clock_rate(8_000)
+            .with_channels(1)
+            .with_sdp_fmtp_line("".to_owned())
+            .with_rtcp_feedback(vec![]),
     }
 }
 

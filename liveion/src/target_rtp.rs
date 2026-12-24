@@ -732,16 +732,14 @@ async fn track_send_task(
                 if sr_packets == 0 {
                     continue;
                 }
-                let report = rtc_rtcp::sender_report::SenderReport {
-                    ssrc: sr_ssrc,
-                    ntp_time: system_time_to_ntp(
+                let report = rtc_rtcp::sender_report::SenderReport::default()
+                    .with_ssrc(sr_ssrc)
+                    .with_ntp_time(system_time_to_ntp(
                         std::time::UNIX_EPOCH + Duration::from_millis(sr_ntp_time_ms),
-                    ),
-                    rtp_time: sr_rtp_time,
-                    packet_count: sr_packets,
-                    octet_count: sr_octets,
-                    ..Default::default()
-                };
+                    ))
+                    .with_rtp_time(sr_rtp_time)
+                    .with_packet_count(sr_packets)
+                    .with_octet_count(sr_octets);
                 match report.marshal() {
                     Ok(bytes) => {
                         if let Err(e) = socket.send_to(&bytes, rtcp_dest).await {
@@ -1116,16 +1114,16 @@ mod tests {
             b64.encode(SPS),
             b64.encode(PPS)
         );
-        rtc::rtp_transceiver::rtp_sender::RTCRtpCodecParameters {
-            rtp_codec: RTCRtpCodec {
-                mime_type: MIME_TYPE_H264.to_owned(),
-                clock_rate: 90000,
-                channels: 0,
-                sdp_fmtp_line: fmtp,
-                rtcp_feedback: vec![],
-            },
-            payload_type: 96,
-        }
+        rtc::rtp_transceiver::rtp_sender::RTCRtpCodecParameters::default()
+            .with_rtp_codec(
+                RTCRtpCodec::default()
+                    .with_mime_type(MIME_TYPE_H264.to_owned())
+                    .with_clock_rate(90000)
+                    .with_channels(0)
+                    .with_sdp_fmtp_line(fmtp)
+                    .with_rtcp_feedback(vec![]),
+            )
+            .with_payload_type(96)
     }
 
     /// Build the H264 IDR packet (bare single NAL, marker set) that the
@@ -1145,18 +1143,16 @@ mod tests {
         use bytes::Bytes;
 
         const IDR: [u8; 4] = [0x65, 0x88, 0x84, 0x21];
-        rtc::rtp::packet::Packet {
-            header: rtc::rtp::header::Header {
-                version: 2,
-                marker: true,
-                payload_type,
-                sequence_number: 1,
-                timestamp: 1000,
-                ssrc: 0x1234,
-                ..Default::default()
-            },
-            payload: Bytes::from(IDR.to_vec()),
-        }
+        rtc::rtp::packet::Packet::new(
+            rtc::rtp::header::Header::default()
+                .with_version(2)
+                .with_marker(true)
+                .with_payload_type(payload_type)
+                .with_sequence_number(1)
+                .with_timestamp(1000)
+                .with_ssrc(0x1234),
+            Bytes::from(IDR.to_vec()),
+        )
     }
 
     /// Publish IDRs on `track` every 50 ms until `stop` fires. The send

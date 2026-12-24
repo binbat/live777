@@ -164,7 +164,7 @@ async fn whep_trickle_session(
     media_engine.register_default_codecs().unwrap();
 
     let peer: Arc<dyn PeerConnection> = Arc::new(
-        PeerConnectionBuilder::<SocketAddr>::new()
+        PeerConnectionBuilder::new()
             .with_media_engine(media_engine)
             .with_handler(handler)
             .with_udp_addrs(common::loopback_ice_udp_addrs())
@@ -176,11 +176,12 @@ async fn whep_trickle_session(
 
     peer.add_transceiver_from_kind(
         RtpCodecKind::Video,
-        Some(RTCRtpTransceiverInit {
-            direction: RTCRtpTransceiverDirection::Recvonly,
-            streams: vec![],
-            send_encodings: vec![],
-        }),
+        Some(
+            RTCRtpTransceiverInit::default()
+                .with_direction(RTCRtpTransceiverDirection::Recvonly)
+                .with_streams(vec![])
+                .with_send_encodings(vec![]),
+        ),
     )
     .await
     .unwrap();

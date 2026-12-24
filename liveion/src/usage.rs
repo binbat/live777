@@ -6,7 +6,7 @@ use std::{
     collections::HashMap,
     hash::{Hash, Hasher},
     sync::{Arc, Mutex, Weak},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio_util::sync::CancellationToken;
 use webrtc::peer_connection::{PeerConnection, RTCStatsReportEntry as Entry, StatsSelector};
@@ -194,7 +194,10 @@ impl Tracker {
         }
         let peer = t.peer.upgrade();
         if let Some(peer) = &peer {
-            let report = peer.get_stats(Instant::now(), StatsSelector::None).await;
+            let report = peer
+                .get_stats(StatsSelector::None)
+                .await
+                .unwrap_or_default();
             let mut totals = HashMap::<&str, u64>::new();
             let mut found = false;
             for entry in report.iter() {
@@ -202,16 +205,30 @@ impl Tracker {
                     Entry::Transport(stats) => {
                         found = true;
                         for (key, n) in [
-                            ("sfu.transport.ingress.bytes", stats.bytes_received),
-                            ("sfu.transport.egress.bytes", stats.bytes_sent),
-                            ("sfu.transport.ingress.packets", stats.packets_received),
-                            ("sfu.transport.egress.packets", stats.packets_sent),
+                            (
+                                "sfu.transport.ingress.bytes",
+                                stats.bytes_received.unwrap_or_default(),
+                            ),
+                            (
+                                "sfu.transport.egress.bytes",
+                                stats.bytes_sent.unwrap_or_default(),
+                            ),
+                            (
+                                "sfu.transport.ingress.packets",
+                                stats.packets_received.unwrap_or_default(),
+                            ),
+                            (
+                                "sfu.transport.egress.packets",
+                                stats.packets_sent.unwrap_or_default(),
+                            ),
                         ] {
                             *totals.entry(key).or_default() += n;
                         }
                     }
                     Entry::IceCandidatePair(pair) => {
-                        if pair.bytes_received == 0 && pair.bytes_sent == 0 {
+                        let ingress_bytes = pair.bytes_received.unwrap_or_default();
+                        let egress_bytes = pair.bytes_sent.unwrap_or_default();
+                        if ingress_bytes == 0 && egress_bytes == 0 {
                             continue;
                         }
                         let candidate = |id: &str| match report.get(id) {
@@ -232,15 +249,16 @@ impl Tracker {
                                 .map(|c| c.candidate_type.to_string())
                                 .unwrap_or_else(|| "unknown".into()),
                             protocol: local
-                                .map(|c| c.protocol.clone())
+                                .and_then(|c| c.protocol.clone())
                                 .unwrap_or_else(|| "unknown".into()),
                             relay_protocol: local
                                 .filter(|c| c.candidate_type.to_string() == "relay")
-                                .and_then(|c| serde_json::to_value(c.relay_protocol).ok())
+                                .and_then(|c| c.relay_protocol)
+                                .and_then(|protocol| serde_json::to_value(protocol).ok())
                                 .and_then(|v| v.as_str().map(str::to_string))
                                 .filter(|s| !s.is_empty() && s != "Unspecified"),
-                            ingress_bytes: pair.bytes_received,
-                            egress_bytes: pair.bytes_sent,
+                            ingress_bytes,
+                            egress_bytes,
                         };
                         match t.record.paths.iter_mut().find(|p| p.id == path_id) {
                             Some(old) => {
@@ -257,8 +275,14 @@ impl Tracker {
                     }
                     Entry::DataChannel(dc) => {
                         for (key, n) in [
-                            ("sfu.datachannel.ingress.payload_bytes", dc.bytes_received),
-                            ("sfu.datachannel.egress.payload_bytes", dc.bytes_sent),
+                            (
+                                "sfu.datachannel.ingress.payload_bytes",
+                                dc.bytes_received.unwrap_or_default(),
+                            ),
+                            (
+                                "sfu.datachannel.egress.payload_bytes",
+                                dc.bytes_sent.unwrap_or_default(),
+                            ),
                         ] {
                             *totals.entry(key).or_default() += n;
                         }

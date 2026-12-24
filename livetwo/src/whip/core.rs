@@ -80,8 +80,8 @@ pub async fn create_publish_peer(
     m.register_default_codecs()?;
 
     let registry = Registry::new();
-    let registry = configure_nack(registry, &mut m);
-    let registry = configure_rtcp_reports(registry);
+    let registry = configure_nack(registry, &mut m)?;
+    let registry = configure_rtcp_reports(registry)?;
     configure_simulcast_extension_headers(&mut m)?;
     let registry = configure_twcc(registry, &mut m)?;
     info!("WHIP publish peer configured with NACK, RTCP reports, and TWCC");
@@ -105,7 +105,7 @@ pub async fn create_publish_peer(
         options.ice_addrs
     };
 
-    let builder = PeerConnectionBuilder::<std::net::SocketAddr>::new()
+    let builder = PeerConnectionBuilder::new()
         .with_media_engine(m)
         .with_interceptor_registry(registry)
         .with_setting_engine(utils::webrtc::setting_engine_for_ice(&ice_addrs))
@@ -465,16 +465,17 @@ impl PeerConnectionEventHandler for PublishPeerHandler {
 }
 
 pub async fn format_ice_stats(peer: Arc<dyn PeerConnection>) -> String {
-    let report = peer
-        .get_stats(std::time::Instant::now(), StatsSelector::None)
-        .await;
+    let report = match peer.get_stats(StatsSelector::None).await {
+        Ok(report) => report,
+        Err(error) => return format!("<failed to get ICE candidate stats: {error}>"),
+    };
     let mut lines = Vec::new();
 
     for entry in report.iter() {
         match entry {
             RTCStatsReportEntry::IceCandidatePair(pair) => {
                 lines.push(format!(
-                    "candidate_pair id={} local={} remote={} state={:?} nominated={} packets_sent={} packets_received={} bytes_sent={} bytes_received={} requests_sent={} requests_received={} responses_sent={} responses_received={}",
+                    "candidate_pair id={} local={} remote={} state={:?} nominated={:?} packets_sent={:?} packets_received={:?} bytes_sent={:?} bytes_received={:?} requests_sent={:?} requests_received={:?} responses_sent={:?} responses_received={:?}",
                     pair.stats.id,
                     pair.local_candidate_id,
                     pair.remote_candidate_id,
@@ -492,7 +493,7 @@ pub async fn format_ice_stats(peer: Arc<dyn PeerConnection>) -> String {
             }
             RTCStatsReportEntry::LocalCandidate(candidate) => {
                 lines.push(format!(
-                    "local_candidate id={} address={} port={} protocol={} type={:?} foundation={} related={}:{}",
+                    "local_candidate id={} address={} port={:?} protocol={:?} type={:?} foundation={:?} related={:?}:{:?}",
                     candidate.stats.id,
                     candidate.address.as_deref().unwrap_or("<redacted>"),
                     candidate.port,
@@ -505,7 +506,7 @@ pub async fn format_ice_stats(peer: Arc<dyn PeerConnection>) -> String {
             }
             RTCStatsReportEntry::RemoteCandidate(candidate) => {
                 lines.push(format!(
-                    "remote_candidate id={} address={} port={} protocol={} type={:?} foundation={} related={}:{}",
+                    "remote_candidate id={} address={} port={:?} protocol={:?} type={:?} foundation={:?} related={:?}:{:?}",
                     candidate.stats.id,
                     candidate.address.as_deref().unwrap_or("<redacted>"),
                     candidate.port,

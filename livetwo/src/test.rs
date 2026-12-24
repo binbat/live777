@@ -11,11 +11,12 @@ mod tests {
     #[test]
     fn test_set_get_configuration() {
         let initial_config = RTCConfigurationBuilder::new()
-            .with_ice_servers(vec![RTCIceServer {
-                urls: vec!["stun:stun.l.google.com:19302".to_string()],
-                username: "".to_string(),
-                credential: "".to_string(),
-            }])
+            .with_ice_servers(vec![
+                RTCIceServer::default()
+                    .with_urls(vec!["stun:stun.l.google.com:19302".to_string()])
+                    .with_username("".to_string())
+                    .with_credential("".to_string()),
+            ])
             .build();
 
         let mut peer = RTCPeerConnectionBuilder::new()
@@ -24,14 +25,15 @@ mod tests {
             .expect("Failed to create RTCPeerConnection");
 
         let new_config = RTCConfigurationBuilder::new()
-            .with_ice_servers(vec![RTCIceServer {
-                urls: vec![
-                    "turn:turn.22333.fun".to_string(),
-                    "turn:cn.22333.fun".to_string(),
-                ],
-                username: "live777_username".to_string(),
-                credential: "live777_password".to_string(),
-            }])
+            .with_ice_servers(vec![
+                RTCIceServer::default()
+                    .with_urls(vec![
+                        "turn:turn.22333.fun".to_string(),
+                        "turn:cn.22333.fun".to_string(),
+                    ])
+                    .with_username("live777_username".to_string())
+                    .with_credential("live777_password".to_string()),
+            ])
             .build();
 
         peer.set_configuration(new_config.clone())

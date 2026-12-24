@@ -188,10 +188,9 @@ impl rtsp::server::SessionHandler for RtspHandler {
                                 };
                                 let packet = match msg {
                                     RtcpMessage::PictureLossIndication => {
-                                        let pli = PictureLossIndication {
-                                            sender_ssrc: 0,
-                                            media_ssrc: ssrc,
-                                        };
+                                        let pli = PictureLossIndication::default()
+                                            .with_sender_ssrc(0)
+                                            .with_media_ssrc(ssrc);
                                         match pli.marshal() {
                                             Ok(buf) => buf.to_vec(),
                                             Err(e) => {
@@ -204,11 +203,10 @@ impl rtsp::server::SessionHandler for RtspHandler {
                                         }
                                     }
                                     RtcpMessage::_FullIntraRequest => {
-                                        let fir = FullIntraRequest {
-                                            sender_ssrc: 0,
-                                            media_ssrc: ssrc,
-                                            fir: vec![],
-                                        };
+                                        let fir = FullIntraRequest::default()
+                                            .with_sender_ssrc(0)
+                                            .with_media_ssrc(ssrc)
+                                            .with_fir(vec![]);
                                         match fir.marshal() {
                                             Ok(buf) => buf.to_vec(),
                                             Err(e) => {
@@ -724,18 +722,18 @@ pub(crate) fn video_codec_to_rtc(codec: &rtsp::VideoCodecParams) -> RTCRtpCodecP
 fn audio_codec_to_rtc(codec: &rtsp::AudioCodecParams) -> RTCRtpCodecParameters {
     let mime_type = format!("audio/{}", codec.codec.to_uppercase());
 
-    RTCRtpCodecParameters {
-        rtp_codec: RTCRtpCodec {
-            mime_type,
-            clock_rate: codec.clock_rate,
-            channels: codec.channels,
-            sdp_fmtp_line: if codec.codec.to_lowercase() == "opus" {
-                "minptime=10;useinbandfec=1".to_string()
-            } else {
-                String::new()
-            },
-            rtcp_feedback: vec![],
-        },
-        payload_type: codec.payload_type,
-    }
+    RTCRtpCodecParameters::default()
+        .with_rtp_codec(
+            RTCRtpCodec::default()
+                .with_mime_type(mime_type)
+                .with_clock_rate(codec.clock_rate)
+                .with_channels(codec.channels)
+                .with_sdp_fmtp_line(if codec.codec.to_lowercase() == "opus" {
+                    "minptime=10;useinbandfec=1".to_string()
+                } else {
+                    String::new()
+                })
+                .with_rtcp_feedback(vec![]),
+        )
+        .with_payload_type(codec.payload_type)
 }

@@ -201,7 +201,7 @@ mod cascade_cluster {
         let mut media_engine = MediaEngine::default();
         media_engine.register_default_codecs().unwrap();
         let peer: Arc<dyn PeerConnection> = Arc::new(
-            PeerConnectionBuilder::<SocketAddr>::new()
+            PeerConnectionBuilder::new()
                 .with_media_engine(media_engine)
                 .with_handler(handler)
                 .with_udp_addrs(crate::common::loopback_ice_udp_addrs())
@@ -269,11 +269,12 @@ mod cascade_cluster {
         let (peer, state_rx, gather_complete) = build_peer().await;
         peer.add_transceiver_from_kind(
             RtpCodecKind::Video,
-            Some(RTCRtpTransceiverInit {
-                direction: RTCRtpTransceiverDirection::Recvonly,
-                streams: vec![],
-                send_encodings: vec![],
-            }),
+            Some(
+                RTCRtpTransceiverInit::default()
+                    .with_direction(RTCRtpTransceiverDirection::Recvonly)
+                    .with_streams(vec![])
+                    .with_send_encodings(vec![]),
+            ),
         )
         .await
         .unwrap();
@@ -305,20 +306,20 @@ mod cascade_cluster {
             format!("{stream}-video"),
             stream.to_string(),
             RtpCodecKind::Video,
-            vec![RTCRtpEncodingParameters {
-                rtp_coding_parameters: RTCRtpCodingParameters {
-                    ssrc: Some(0xca5cade0),
-                    ..Default::default()
-                },
-                codec: RTCRtpCodec {
-                    mime_type: "video/VP8".to_owned(),
-                    clock_rate: 90000,
-                    channels: 0,
-                    sdp_fmtp_line: String::new(),
-                    rtcp_feedback: vec![],
-                },
-                ..Default::default()
-            }],
+            vec![
+                RTCRtpEncodingParameters::default()
+                    .with_rtp_coding_parameters(
+                        RTCRtpCodingParameters::default().with_ssrc(0xca5cade0),
+                    )
+                    .with_codec(
+                        RTCRtpCodec::default()
+                            .with_mime_type("video/VP8".to_owned())
+                            .with_clock_rate(90000)
+                            .with_channels(0)
+                            .with_sdp_fmtp_line(String::new())
+                            .with_rtcp_feedback(vec![]),
+                    ),
+            ],
         )));
         peer.add_track(track.clone()).await.unwrap();
         let offer = peer.create_offer(None).await.unwrap();
@@ -348,19 +349,17 @@ mod cascade_cluster {
             let mut sequence_number: u16 = 0;
             let mut timestamp: u32 = 0;
             loop {
-                let packet = Packet {
-                    header: Header {
-                        version: 2,
-                        payload_type: 96,
-                        sequence_number,
-                        timestamp,
-                        ssrc: 0xca5cade0,
-                        ..Default::default()
-                    },
+                let packet = Packet::new(
+                    Header::default()
+                        .with_version(2)
+                        .with_payload_type(96)
+                        .with_sequence_number(sequence_number)
+                        .with_timestamp(timestamp)
+                        .with_ssrc(0xca5cade0),
                     // Minimal VP8 payload descriptor + dummy picture data;
                     // the SFU forwards RTP without parsing the payload.
-                    payload: vec![0x10, 0x80, 0x01, 0x02, 0x03, 0x04].into(),
-                };
+                    vec![0x10, 0x80, 0x01, 0x02, 0x03, 0x04].into(),
+                );
                 if track.write_rtp(packet).await.is_err() {
                     break;
                 }

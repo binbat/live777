@@ -6,12 +6,7 @@ export type WhepMute = {
 };
 
 export type WhepPlaybackStatus =
-    | "idle"
-    | "connecting"
-    | "playing"
-    | "reconnecting"
-    | "stopped"
-    | "error";
+    "idle" | "connecting" | "playing" | "reconnecting" | "stopped" | "error";
 
 export type WhepPlaybackCoreState = {
     stream: MediaStream | null;

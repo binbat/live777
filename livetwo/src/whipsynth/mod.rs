@@ -128,11 +128,12 @@ mod tests {
     }
 
     fn sample_ice_servers() -> Vec<webrtc::peer_connection::RTCIceServer> {
-        vec![webrtc::peer_connection::RTCIceServer {
-            urls: vec!["stun:stun.example.com:19302".to_string()],
-            username: String::new(),
-            credential: String::new(),
-        }]
+        vec![
+            webrtc::peer_connection::RTCIceServer::default()
+                .with_urls(vec!["stun:stun.example.com:19302".to_string()])
+                .with_username(String::new())
+                .with_credential(String::new()),
+        ]
     }
 
     #[test]

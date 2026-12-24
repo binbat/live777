@@ -151,13 +151,12 @@ mod tests {
 
     fn av_codec_info() -> rtsp::CodecInfo {
         let codec = |mime_type: &str, payload_type: u8| {
-            rtc::rtp_transceiver::rtp_sender::RTCRtpCodecParameters {
-                rtp_codec: rtc::rtp_transceiver::rtp_sender::RTCRtpCodec {
-                    mime_type: mime_type.to_string(),
-                    ..Default::default()
-                },
-                payload_type,
-            }
+            rtc::rtp_transceiver::rtp_sender::RTCRtpCodecParameters::default()
+                .with_rtp_codec(
+                    rtc::rtp_transceiver::rtp_sender::RTCRtpCodec::default()
+                        .with_mime_type(mime_type.to_string()),
+                )
+                .with_payload_type(payload_type)
         };
         rtsp::CodecInfo {
             video_codec: Some(codec("video/H264", 96)),

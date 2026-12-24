@@ -65,20 +65,20 @@ async fn publish_media_with_options(
             "recorder-test-video".to_owned(),
             "recorder-test-video".to_owned(),
             RtpCodecKind::Video,
-            vec![RTCRtpEncodingParameters {
-                rtp_coding_parameters: RTCRtpCodingParameters {
-                    ssrc: Some(video_ssrc),
-                    ..Default::default()
-                },
-                codec: RTCRtpCodec {
-                    mime_type: codec_mime.to_owned(),
-                    clock_rate: 90_000,
-                    channels: 0,
-                    sdp_fmtp_line: String::new(),
-                    rtcp_feedback: Vec::new(),
-                },
-                ..Default::default()
-            }],
+            vec![
+                RTCRtpEncodingParameters::default()
+                    .with_rtp_coding_parameters(
+                        RTCRtpCodingParameters::default().with_ssrc(video_ssrc),
+                    )
+                    .with_codec(
+                        RTCRtpCodec::default()
+                            .with_mime_type(codec_mime.to_owned())
+                            .with_clock_rate(90_000)
+                            .with_channels(0)
+                            .with_sdp_fmtp_line(String::new())
+                            .with_rtcp_feedback(Vec::new()),
+                    ),
+            ],
         )));
     peer.add_track(video_track.clone())
         .await
@@ -91,20 +91,20 @@ async fn publish_media_with_options(
             "recorder-test-audio".to_owned(),
             "recorder-test-audio".to_owned(),
             RtpCodecKind::Audio,
-            vec![RTCRtpEncodingParameters {
-                rtp_coding_parameters: RTCRtpCodingParameters {
-                    ssrc: Some(audio_ssrc),
-                    ..Default::default()
-                },
-                codec: RTCRtpCodec {
-                    mime_type: audio_mime.to_owned(),
-                    clock_rate,
-                    channels,
-                    sdp_fmtp_line: String::new(),
-                    rtcp_feedback: Vec::new(),
-                },
-                ..Default::default()
-            }],
+            vec![
+                RTCRtpEncodingParameters::default()
+                    .with_rtp_coding_parameters(
+                        RTCRtpCodingParameters::default().with_ssrc(audio_ssrc),
+                    )
+                    .with_codec(
+                        RTCRtpCodec::default()
+                            .with_mime_type(audio_mime.to_owned())
+                            .with_clock_rate(clock_rate)
+                            .with_channels(channels)
+                            .with_sdp_fmtp_line(String::new())
+                            .with_rtcp_feedback(Vec::new()),
+                    ),
+            ],
         )))
     });
     if let Some(track) = &audio_track {
@@ -150,7 +150,7 @@ async fn publish_media_with_options(
     let mut video_payload_type = None;
     let mut audio_payload_type = None;
     for sender in peer.get_senders().await {
-        let kind = sender.track().kind().await;
+        let kind = sender.track().await.kind().await;
         if let Ok(params) = sender.get_parameters().await
             && let Some(codec) = params.rtp_parameters.codecs.first()
         {
@@ -185,18 +185,16 @@ async fn publish_media_with_options(
                 ];
                 let mut write_failed = false;
                 for &(nalu, marker) in nalus {
-                    let packet = rtc::rtp::packet::Packet {
-                        header: rtc::rtp::header::Header {
-                            version: 2,
-                            marker,
-                            payload_type: video_payload_type,
-                            sequence_number: video_seq,
-                            timestamp: video_timestamp,
-                            ssrc: video_ssrc,
-                            ..Default::default()
-                        },
-                        payload: nalu.to_vec().into(),
-                    };
+                    let packet = rtc::rtp::packet::Packet::new(
+                        rtc::rtp::header::Header::default()
+                            .with_version(2)
+                            .with_marker(marker)
+                            .with_payload_type(video_payload_type)
+                            .with_sequence_number(video_seq)
+                            .with_timestamp(video_timestamp)
+                            .with_ssrc(video_ssrc),
+                        nalu.to_vec().into(),
+                    );
                     if video_track.write_rtp(packet).await.is_err() {
                         write_failed = true;
                         break;
@@ -207,18 +205,16 @@ async fn publish_media_with_options(
                     break;
                 }
             } else {
-                let packet = rtc::rtp::packet::Packet {
-                    header: rtc::rtp::header::Header {
-                        version: 2,
-                        marker: true,
-                        payload_type: video_payload_type,
-                        sequence_number: video_seq,
-                        timestamp: video_timestamp,
-                        ssrc: video_ssrc,
-                        ..Default::default()
-                    },
-                    payload: vec![0u8; 1000].into(),
-                };
+                let packet = rtc::rtp::packet::Packet::new(
+                    rtc::rtp::header::Header::default()
+                        .with_version(2)
+                        .with_marker(true)
+                        .with_payload_type(video_payload_type)
+                        .with_sequence_number(video_seq)
+                        .with_timestamp(video_timestamp)
+                        .with_ssrc(video_ssrc),
+                    vec![0u8; 1000].into(),
+                );
                 if video_track.write_rtp(packet).await.is_err() {
                     break;
                 }
@@ -230,18 +226,16 @@ async fn publish_media_with_options(
                     .as_ref()
                     .is_none_or(|flag| flag.load(Ordering::Acquire))
             {
-                let packet = rtc::rtp::packet::Packet {
-                    header: rtc::rtp::header::Header {
-                        version: 2,
-                        marker: true,
-                        payload_type,
-                        sequence_number: audio_seq,
-                        timestamp: audio_timestamp,
-                        ssrc: audio_ssrc,
-                        ..Default::default()
-                    },
-                    payload: vec![0xf8, 0xff, 0xfe].into(),
-                };
+                let packet = rtc::rtp::packet::Packet::new(
+                    rtc::rtp::header::Header::default()
+                        .with_version(2)
+                        .with_marker(true)
+                        .with_payload_type(payload_type)
+                        .with_sequence_number(audio_seq)
+                        .with_timestamp(audio_timestamp)
+                        .with_ssrc(audio_ssrc),
+                    vec![0xf8, 0xff, 0xfe].into(),
+                );
                 if track.write_rtp(packet).await.is_err() {
                     break;
                 }

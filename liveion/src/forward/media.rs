@@ -202,30 +202,30 @@ pub fn codecs_from_media_description(
             let split: Vec<&str> = raw.split(' ').collect();
 
             let entry = if split.len() == 2 {
-                RTCPFeedback {
-                    typ: split[0].to_string(),
-                    parameter: split[1].to_string(),
-                }
+                RTCPFeedback::default()
+                    .with_typ(split[0].to_string())
+                    .with_parameter(split[1].to_string())
             } else {
-                RTCPFeedback {
-                    typ: split[0].to_string(),
-                    parameter: String::new(),
-                }
+                RTCPFeedback::default()
+                    .with_typ(split[0].to_string())
+                    .with_parameter(String::new())
             };
 
             feedback.push(entry);
         }
 
-        out.push(RTCRtpCodecParameters {
-            rtp_codec: RTCRtpCodec {
-                mime_type: m.media_name.media.clone() + "/" + codec.name.as_str(),
-                clock_rate: codec.clock_rate,
-                channels,
-                sdp_fmtp_line: codec.fmtp.clone(),
-                rtcp_feedback: feedback,
-            },
-            payload_type,
-        })
+        out.push(
+            RTCRtpCodecParameters::default()
+                .with_rtp_codec(
+                    RTCRtpCodec::default()
+                        .with_mime_type(m.media_name.media.clone() + "/" + codec.name.as_str())
+                        .with_clock_rate(codec.clock_rate)
+                        .with_channels(channels)
+                        .with_sdp_fmtp_line(codec.fmtp.clone())
+                        .with_rtcp_feedback(feedback),
+                )
+                .with_payload_type(payload_type),
+        )
     }
 
     Ok(out)
@@ -238,16 +238,18 @@ mod tests {
     #[test]
     fn codec_for_kind_returns_g722_from_publish_media_info() {
         let media_info = MediaInfo {
-            _codec: vec![RTCRtpCodecParameters {
-                rtp_codec: RTCRtpCodec {
-                    mime_type: "audio/G722".to_string(),
-                    clock_rate: 8000,
-                    channels: 0,
-                    sdp_fmtp_line: "".to_string(),
-                    rtcp_feedback: vec![],
-                },
-                payload_type: 9,
-            }],
+            _codec: vec![
+                RTCRtpCodecParameters::default()
+                    .with_rtp_codec(
+                        RTCRtpCodec::default()
+                            .with_mime_type("audio/G722".to_string())
+                            .with_clock_rate(8000)
+                            .with_channels(0)
+                            .with_sdp_fmtp_line("".to_string())
+                            .with_rtcp_feedback(vec![]),
+                    )
+                    .with_payload_type(9),
+            ],
             video_transceiver: (0, 0, false),
             audio_transceiver: (1, 0),
             has_data_channel: false,
@@ -266,26 +268,24 @@ mod tests {
         let old = MediaProfile {
             video: Some(CodecFingerprint::from_rtp_codec(
                 RtpCodecKind::Video,
-                &RTCRtpCodec {
-                    mime_type: "video/H264".to_string(),
-                    clock_rate: 90000,
-                    channels: 0,
-                    sdp_fmtp_line: "packetization-mode=1;profile-level-id=42001f".to_string(),
-                    rtcp_feedback: vec![],
-                },
+                &RTCRtpCodec::default()
+                    .with_mime_type("video/H264".to_string())
+                    .with_clock_rate(90000)
+                    .with_channels(0)
+                    .with_sdp_fmtp_line("packetization-mode=1;profile-level-id=42001f".to_string())
+                    .with_rtcp_feedback(vec![]),
             )),
             audio: None,
         };
         let new = MediaProfile {
             video: Some(CodecFingerprint::from_rtp_codec(
                 RtpCodecKind::Video,
-                &RTCRtpCodec {
-                    mime_type: "video/H264".to_string(),
-                    clock_rate: 90000,
-                    channels: 0,
-                    sdp_fmtp_line: "packetization-mode=1;profile-level-id=640032".to_string(),
-                    rtcp_feedback: vec![],
-                },
+                &RTCRtpCodec::default()
+                    .with_mime_type("video/H264".to_string())
+                    .with_clock_rate(90000)
+                    .with_channels(0)
+                    .with_sdp_fmtp_line("packetization-mode=1;profile-level-id=640032".to_string())
+                    .with_rtcp_feedback(vec![]),
             )),
             audio: None,
         };
@@ -298,26 +298,24 @@ mod tests {
         let vp8 = MediaProfile {
             video: Some(CodecFingerprint::from_rtp_codec(
                 RtpCodecKind::Video,
-                &RTCRtpCodec {
-                    mime_type: "video/VP8".to_string(),
-                    clock_rate: 90000,
-                    channels: 0,
-                    sdp_fmtp_line: "".to_string(),
-                    rtcp_feedback: vec![],
-                },
+                &RTCRtpCodec::default()
+                    .with_mime_type("video/VP8".to_string())
+                    .with_clock_rate(90000)
+                    .with_channels(0)
+                    .with_sdp_fmtp_line("".to_string())
+                    .with_rtcp_feedback(vec![]),
             )),
             audio: None,
         };
         let vp9 = MediaProfile {
             video: Some(CodecFingerprint::from_rtp_codec(
                 RtpCodecKind::Video,
-                &RTCRtpCodec {
-                    mime_type: "video/VP9".to_string(),
-                    clock_rate: 90000,
-                    channels: 0,
-                    sdp_fmtp_line: "profile-id=0".to_string(),
-                    rtcp_feedback: vec![],
-                },
+                &RTCRtpCodec::default()
+                    .with_mime_type("video/VP9".to_string())
+                    .with_clock_rate(90000)
+                    .with_channels(0)
+                    .with_sdp_fmtp_line("profile-id=0".to_string())
+                    .with_rtcp_feedback(vec![]),
             )),
             audio: None,
         };

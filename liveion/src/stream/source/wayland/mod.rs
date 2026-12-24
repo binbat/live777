@@ -685,31 +685,26 @@ impl StreamSource for WaylandSource {
         // first frame is scanned the codec is not known yet.
         let profile = self.dynamic_profile.read().await.clone()?;
 
-        Some(RTCRtpCodecParameters {
-            rtp_codec: RTCRtpCodec {
-                mime_type: "video/H264".into(),
-                clock_rate: VIDEO_CLOCK_RATE,
-                channels: 0,
-                sdp_fmtp_line: format!(
+        Some(RTCRtpCodecParameters::default()
+            .with_rtp_codec(RTCRtpCodec::default()
+                .with_mime_type("video/H264".into())
+                .with_clock_rate(VIDEO_CLOCK_RATE)
+                .with_channels(0)
+                .with_sdp_fmtp_line(format!(
                     "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id={profile}"
-                ),
-                rtcp_feedback: vec![
-                    RTCPFeedback {
-                        typ: "goog-remb".into(),
-                        parameter: "".into(),
-                    },
-                    RTCPFeedback {
-                        typ: "nack".into(),
-                        parameter: "".into(),
-                    },
-                    RTCPFeedback {
-                        typ: "nack".into(),
-                        parameter: "pli".into(),
-                    },
-                ],
-            },
-            payload_type: VIDEO_PAYLOAD_TYPE,
-        })
+                ))
+                .with_rtcp_feedback(vec![
+                    RTCPFeedback::default()
+                        .with_typ("goog-remb".into())
+                        .with_parameter("".into()),
+                    RTCPFeedback::default()
+                        .with_typ("nack".into())
+                        .with_parameter("".into()),
+                    RTCPFeedback::default()
+                        .with_typ("nack".into())
+                        .with_parameter("pli".into()),
+                ]))
+            .with_payload_type(VIDEO_PAYLOAD_TYPE))
     }
 
     async fn get_audio_codec(
@@ -725,16 +720,18 @@ impl StreamSource for WaylandSource {
             return None;
         }
 
-        Some(RTCRtpCodecParameters {
-            rtp_codec: RTCRtpCodec {
-                mime_type: "audio/opus".into(),
-                clock_rate: audio::AUDIO_CLOCK_RATE,
-                channels: 2,
-                sdp_fmtp_line: "minptime=10;useinbandfec=1".into(),
-                rtcp_feedback: vec![],
-            },
-            payload_type: audio::AUDIO_PAYLOAD_TYPE,
-        })
+        Some(
+            RTCRtpCodecParameters::default()
+                .with_rtp_codec(
+                    RTCRtpCodec::default()
+                        .with_mime_type("audio/opus".into())
+                        .with_clock_rate(audio::AUDIO_CLOCK_RATE)
+                        .with_channels(2)
+                        .with_sdp_fmtp_line("minptime=10;useinbandfec=1".into())
+                        .with_rtcp_feedback(vec![]),
+                )
+                .with_payload_type(audio::AUDIO_PAYLOAD_TYPE),
+        )
     }
 
     async fn get_rtcp_sender(&self) -> Option<mpsc::UnboundedSender<Vec<u8>>> {

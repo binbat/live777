@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -54,26 +53,21 @@ const CLOSED_SESSION_TTL_MS: i64 = 30_000;
 
 fn video_rtcp_feedback() -> Vec<rtc::rtp_transceiver::rtp_sender::RTCPFeedback> {
     vec![
-        rtc::rtp_transceiver::rtp_sender::RTCPFeedback {
-            typ: "goog-remb".to_string(),
-            parameter: "".to_string(),
-        },
-        rtc::rtp_transceiver::rtp_sender::RTCPFeedback {
-            typ: "transport-cc".to_string(),
-            parameter: "".to_string(),
-        },
-        rtc::rtp_transceiver::rtp_sender::RTCPFeedback {
-            typ: "ccm".to_string(),
-            parameter: "fir".to_string(),
-        },
-        rtc::rtp_transceiver::rtp_sender::RTCPFeedback {
-            typ: "nack".to_string(),
-            parameter: "".to_string(),
-        },
-        rtc::rtp_transceiver::rtp_sender::RTCPFeedback {
-            typ: "nack".to_string(),
-            parameter: "pli".to_string(),
-        },
+        rtc::rtp_transceiver::rtp_sender::RTCPFeedback::default()
+            .with_typ("goog-remb".to_string())
+            .with_parameter("".to_string()),
+        rtc::rtp_transceiver::rtp_sender::RTCPFeedback::default()
+            .with_typ("transport-cc".to_string())
+            .with_parameter("".to_string()),
+        rtc::rtp_transceiver::rtp_sender::RTCPFeedback::default()
+            .with_typ("ccm".to_string())
+            .with_parameter("fir".to_string()),
+        rtc::rtp_transceiver::rtp_sender::RTCPFeedback::default()
+            .with_typ("nack".to_string())
+            .with_parameter("".to_string()),
+        rtc::rtp_transceiver::rtp_sender::RTCPFeedback::default()
+            .with_typ("nack".to_string())
+            .with_parameter("pli".to_string()),
     ]
 }
 fn ensure_video_rtcp_feedback(codec: &mut RTCRtpCodec) {
@@ -530,7 +524,7 @@ impl PeerConnectionEventHandler for SubscribePeerHandler {
 mod rtcp_egress_probe {
     use crate::metrics;
     use rtc::interceptor::StreamInfo;
-    use rtc::interceptor::{Packet, TaggedPacket};
+    use rtc::interceptor::{Packet, TaggedInterceptorEvent, TaggedPacket};
     use rtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
     use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
     use rtc::rtcp::payload_feedbacks::receiver_estimated_maximum_bitrate::ReceiverEstimatedMaximumBitrate;
@@ -778,10 +772,10 @@ mod rtcp_egress_probe {
     }
 
     // --- sansio::Protocol impl: pass-through queues, tallying egress RTCP ---
-    impl Protocol<TaggedPacket, TaggedPacket, ()> for RtcpEgressProbe {
+    impl Protocol<TaggedPacket, TaggedPacket, TaggedInterceptorEvent> for RtcpEgressProbe {
         type Rout = TaggedPacket;
         type Wout = TaggedPacket;
-        type Eout = ();
+        type Eout = TaggedInterceptorEvent;
         type Time = std::time::Instant;
         type Error = Error;
 
@@ -842,10 +836,10 @@ mod rtcp_egress_probe {
             }
             out
         }
-        fn handle_event(&mut self, _evt: ()) -> Result<(), Error> {
+        fn handle_event(&mut self, _evt: TaggedInterceptorEvent) -> Result<(), Error> {
             Ok(())
         }
-        fn poll_event(&mut self) -> Option<()> {
+        fn poll_event(&mut self) -> Option<TaggedInterceptorEvent> {
             None
         }
         fn handle_timeout(&mut self, _now: std::time::Instant) -> Result<(), Error> {
@@ -854,7 +848,7 @@ mod rtcp_egress_probe {
         fn poll_timeout(&mut self) -> Option<std::time::Instant> {
             None
         }
-        fn close(&mut self) -> Result<(), Error> {
+        fn close(&mut self, _now: std::time::Instant) -> Result<(), Error> {
             self.read_queue.clear();
             self.write_queue.clear();
             Ok(())
@@ -905,15 +899,17 @@ mod rtcp_egress_probe {
                 Box::new(TransportLayerCc::default()),
                 Box::new(ReceiverReport::default()),
                 Box::new(SenderReport::default()),
-                Box::new(PictureLossIndication {
-                    sender_ssrc: 0,
-                    media_ssrc: 1,
-                }),
-                Box::new(FullIntraRequest {
-                    sender_ssrc: 0,
-                    media_ssrc: 1,
-                    fir: vec![],
-                }),
+                Box::new(
+                    PictureLossIndication::default()
+                        .with_sender_ssrc(0)
+                        .with_media_ssrc(1),
+                ),
+                Box::new(
+                    FullIntraRequest::default()
+                        .with_sender_ssrc(0)
+                        .with_media_ssrc(1)
+                        .with_fir(vec![]),
+                ),
                 Box::new(TransportLayerNack::default()),
                 Box::new(ReceiverEstimatedMaximumBitrate::default()),
                 // Unclassified by the probe: lands in the "other" bucket.
@@ -1087,9 +1083,9 @@ impl PeerForwardInternal {
 
     fn apply_ice_transports(
         &self,
-        builder: PeerConnectionBuilder<SocketAddr>,
+        builder: PeerConnectionBuilder,
         direction: IceDirection,
-    ) -> PeerConnectionBuilder<SocketAddr> {
+    ) -> PeerConnectionBuilder {
         match direction {
             IceDirection::Server => {
                 let builder = match &self.ice.udp_mux {
@@ -2260,8 +2256,8 @@ impl PeerForwardInternal {
         m.register_default_codecs()?;
 
         let registry = Registry::new();
-        let registry = configure_nack(registry, &mut m);
-        let registry = configure_rtcp_reports(registry);
+        let registry = configure_nack(registry, &mut m)?;
+        let registry = configure_rtcp_reports(registry)?;
         configure_simulcast_extension_headers(&mut m)?;
         // WHIP publishers need a clear upstream BWE contract: the browser adds
         // transport-wide sequence numbers and liveion returns TWCC feedback for
@@ -2279,7 +2275,7 @@ impl PeerForwardInternal {
         native_twcc_bound.store(false, Ordering::Relaxed);
         *self.manual_twcc_feedback.lock().unwrap() = None;
         let registry = registry.with(
-            rtc::interceptor::Slot::from(500),
+            rtc::interceptor::Slot::Wire.app_side(1),
             rtcp_egress_probe::RtcpEgressProbe::new(stream, c, native_twcc_bound),
         );
         *self.rtcp_egress_counters.lock().unwrap() = Some(egress_counters);
@@ -2313,7 +2309,7 @@ impl PeerForwardInternal {
             gather_complete: gather_complete.clone(),
             connection_state_tx,
         };
-        let builder = PeerConnectionBuilder::<std::net::SocketAddr>::new()
+        let builder = PeerConnectionBuilder::new()
             .with_media_engine(m)
             .with_interceptor_registry(registry)
             .with_setting_engine(s)
@@ -2347,11 +2343,12 @@ impl PeerForwardInternal {
             let _ = peer
                 .add_transceiver_from_kind(
                     kind,
-                    Some(RTCRtpTransceiverInit {
-                        direction: RTCRtpTransceiverDirection::Recvonly,
-                        streams: vec![],
-                        send_encodings: Vec::new(),
-                    }),
+                    Some(
+                        RTCRtpTransceiverInit::default()
+                            .with_direction(RTCRtpTransceiverDirection::Recvonly)
+                            .with_streams(vec![])
+                            .with_send_encodings(Vec::new()),
+                    ),
                 )
                 .await?;
         }
@@ -2428,14 +2425,12 @@ impl PeerForwardInternal {
     /// client-created channel, which the client then silently swallows).
     async fn create_server_cables(&self, peer: &Arc<dyn PeerConnection>, publisher: bool) {
         for cfg in self.cables.server_created().cloned().collect::<Vec<_>>() {
-            let init = webrtc::data_channel::RTCDataChannelInit {
-                // Unset means the WebRTC default: ordered and reliable.
-                ordered: cfg.ordered.unwrap_or(true),
-                max_packet_life_time: cfg.max_packet_life_time,
-                max_retransmits: cfg.max_retransmits,
-                protocol: cfg.protocol.clone(),
-                negotiated: None,
-            };
+            // Unset means the WebRTC default: ordered and reliable.
+            let mut init = webrtc::data_channel::RTCDataChannelInit::default()
+                .with_ordered(cfg.ordered.unwrap_or(true))
+                .with_protocol(cfg.protocol.clone());
+            init.max_packet_life_time = cfg.max_packet_life_time;
+            init.max_retransmits = cfg.max_retransmits;
             match peer.create_data_channel(&cfg.label, Some(init)).await {
                 Ok(dc) => {
                     debug!(
@@ -2588,8 +2583,8 @@ impl PeerForwardInternal {
         m.register_default_codecs()?;
 
         let registry = Registry::new();
-        let registry = configure_nack(registry, &mut m);
-        let registry = configure_rtcp_reports(registry);
+        let registry = configure_nack(registry, &mut m)?;
+        let registry = configure_rtcp_reports(registry)?;
         configure_simulcast_extension_headers(&mut m)?;
         let registry = configure_twcc_sender_only(registry, &mut m)?;
 
@@ -2608,7 +2603,7 @@ impl PeerForwardInternal {
                 .unwrap()
                 .push(std::sync::Arc::downgrade(&stats));
             registry.with(
-                rtc::interceptor::Slot::from(500),
+                rtc::interceptor::Slot::Wire.app_side(1),
                 SubscribeQualityInterceptor::new(stats),
             )
         };
@@ -2637,7 +2632,7 @@ impl PeerForwardInternal {
             watch::channel(RTCPeerConnectionState::New);
         let handler =
             SubscribePeerHandler::new(internal_weak, gather_complete.clone(), connection_state_tx);
-        let builder = PeerConnectionBuilder::<std::net::SocketAddr>::new()
+        let builder = PeerConnectionBuilder::new()
             .with_media_engine(m)
             .with_interceptor_registry(registry)
             .with_setting_engine(s)
@@ -2699,21 +2694,19 @@ impl PeerForwardInternal {
     ) -> Result<Option<Arc<dyn RtpSender>>> {
         Ok(if recv_sender > 0 {
             let default_codec = if kind == RtpCodecKind::Video {
-                RTCRtpCodec {
-                    mime_type: MIME_TYPE_VP8.to_owned(),
-                    clock_rate: 90000,
-                    channels: 0,
-                    sdp_fmtp_line: "".to_owned(),
-                    rtcp_feedback: video_rtcp_feedback(),
-                }
+                RTCRtpCodec::default()
+                    .with_mime_type(MIME_TYPE_VP8.to_owned())
+                    .with_clock_rate(90000)
+                    .with_channels(0)
+                    .with_sdp_fmtp_line("".to_owned())
+                    .with_rtcp_feedback(video_rtcp_feedback())
             } else {
-                RTCRtpCodec {
-                    mime_type: MIME_TYPE_OPUS.to_owned(),
-                    clock_rate: 48000,
-                    channels: 2,
-                    sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
-                    rtcp_feedback: vec![],
-                }
+                RTCRtpCodec::default()
+                    .with_mime_type(MIME_TYPE_OPUS.to_owned())
+                    .with_clock_rate(48000)
+                    .with_channels(2)
+                    .with_sdp_fmtp_line("minptime=10;useinbandfec=1".to_owned())
+                    .with_rtcp_feedback(vec![])
             };
             // Use the publisher's negotiated codec if available, otherwise fall back to default.
             // This ensures the subscriber's sender encoding codec matches the publisher's codec,
@@ -2792,25 +2785,25 @@ impl PeerForwardInternal {
             );
 
             // Use a single SSRC for both the encoding and the track.
-            // The rtc-layer write_rtp validates that packet.ssrc matches sender.track().ssrcs(),
+            // The rtc-layer write_rtp validates that packet.ssrc matches sender.track().await.ssrcs(),
             // so the track's SSRC must match the encoding's SSRC.
             let ssrc = rand::random::<u32>();
 
             let transceiver = peer
                 .add_transceiver_from_kind(
                     kind,
-                    Some(RTCRtpTransceiverInit {
-                        direction: RTCRtpTransceiverDirection::Sendonly,
-                        streams: vec![],
-                        send_encodings: vec![RTCRtpEncodingParameters {
-                            rtp_coding_parameters: RTCRtpCodingParameters {
-                                ssrc: Some(ssrc),
-                                ..Default::default()
-                            },
-                            codec: codec.clone(),
-                            ..Default::default()
-                        }],
-                    }),
+                    Some(
+                        RTCRtpTransceiverInit::default()
+                            .with_direction(RTCRtpTransceiverDirection::Sendonly)
+                            .with_streams(vec![])
+                            .with_send_encodings(vec![
+                                RTCRtpEncodingParameters::default()
+                                    .with_rtp_coding_parameters(
+                                        RTCRtpCodingParameters::default().with_ssrc(ssrc),
+                                    )
+                                    .with_codec(codec.clone()),
+                            ]),
+                    ),
                 )
                 .await?;
 
@@ -2824,7 +2817,7 @@ impl PeerForwardInternal {
                 .get_parameters()
                 .await
                 .map_err(|e| anyhow::anyhow!("Failed to get parameters: {}", e))?;
-            let sender_track = sender.track();
+            let sender_track = sender.track().await;
             let track_codec = sender_track.codec(ssrc).await;
             info!(
                 "[{}] [{}] new sender, kind={}, ssrc={}, requested_codec={}, track_codec={}",
@@ -2885,7 +2878,7 @@ impl PeerForwardInternal {
                 .map_err(|e| anyhow::anyhow!("Failed to get direction: {}", e))?;
             // Determine kind from the sender's track
             if let Some(ref s) = sender {
-                let track_kind = s.track().kind().await;
+                let track_kind = s.track().await.kind().await;
                 match track_kind {
                     RtpCodecKind::Video => video_sender = sender,
                     RtpCodecKind::Audio => audio_sender = sender,
@@ -3293,16 +3286,18 @@ mod dc_tests {
     use std::collections::VecDeque;
     use std::time::Duration;
 
+    use rtc::peer_connection::event::{RTCError, RTCErrorDetailType};
     use tokio::sync::{broadcast, mpsc, watch};
     use webrtc::data_channel::{DataChannelEvent, RTCDataChannelMessage};
 
     use super::*;
 
     fn on_message(data: &[u8]) -> Option<DataChannelEvent> {
-        Some(DataChannelEvent::OnMessage(RTCDataChannelMessage {
-            is_string: false,
-            data: bytes::BytesMut::from(data),
-        }))
+        Some(DataChannelEvent::OnMessage(
+            RTCDataChannelMessage::default()
+                .with_is_string(false)
+                .with_data(bytes::BytesMut::from(data)),
+        ))
     }
 
     /// Canned event source: yields the queued events, then pends forever —
@@ -3363,7 +3358,10 @@ mod dc_tests {
     async fn read_loop_ignores_non_message_events() {
         let events = VecDeque::from([
             Some(DataChannelEvent::OnOpen),
-            Some(DataChannelEvent::OnError),
+            Some(DataChannelEvent::OnError(RTCError::new(
+                RTCErrorDetailType::DataChannelFailure,
+                "test error",
+            ))),
             Some(DataChannelEvent::OnClosing),
             Some(DataChannelEvent::OnBufferedAmountLow),
             Some(DataChannelEvent::OnBufferedAmountHigh),
@@ -3966,9 +3964,9 @@ mod dc_tests {
                 lifecycle_tx,
             );
             let peer: Arc<dyn PeerConnection> = Arc::new(
-                PeerConnectionBuilder::<std::net::SocketAddr>::new()
+                PeerConnectionBuilder::new()
                     .with_handler(Arc::new(NoopPeerHandler))
-                    .with_udp_addrs(vec!["127.0.0.1:0".parse().unwrap()])
+                    .with_udp_addrs(vec!["127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()])
                     .build()
                     .await
                     .unwrap(),

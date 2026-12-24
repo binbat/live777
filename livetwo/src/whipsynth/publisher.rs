@@ -267,31 +267,35 @@ fn extra_video_codecs(config: &PublisherConfig) -> Vec<RTCRtpCodecParameters> {
     let mut codecs = Vec::new();
 
     if let Some(sprop) = h265_sprop(config) {
-        codecs.push(RTCRtpCodecParameters {
-            rtp_codec: RTCRtpCodec {
-                mime_type: MIME_TYPE_HEVC.to_owned(),
-                clock_rate: 90_000,
-                channels: 0,
-                sdp_fmtp_line: sprop,
-                rtcp_feedback: VIDEO_RTCP_FEEDBACK.clone(),
-            },
-            payload_type: 126,
-        });
+        codecs.push(
+            RTCRtpCodecParameters::default()
+                .with_rtp_codec(
+                    RTCRtpCodec::default()
+                        .with_mime_type(MIME_TYPE_HEVC.to_owned())
+                        .with_clock_rate(90_000)
+                        .with_channels(0)
+                        .with_sdp_fmtp_line(sprop)
+                        .with_rtcp_feedback(VIDEO_RTCP_FEEDBACK.clone()),
+                )
+                .with_payload_type(126),
+        );
     }
 
     if config.video_codec == VideoCodec::Av1 {
         let level_idx =
             crate::whipsynth::packetizer::av1_level_idx(config.width, config.height, config.fps);
-        codecs.push(RTCRtpCodecParameters {
-            rtp_codec: RTCRtpCodec {
-                mime_type: MIME_TYPE_AV1.to_owned(),
-                clock_rate: 90_000,
-                channels: 0,
-                sdp_fmtp_line: format!("profile-id=0;level-idx={level_idx};tier=0"),
-                rtcp_feedback: VIDEO_RTCP_FEEDBACK.clone(),
-            },
-            payload_type: 41,
-        });
+        codecs.push(
+            RTCRtpCodecParameters::default()
+                .with_rtp_codec(
+                    RTCRtpCodec::default()
+                        .with_mime_type(MIME_TYPE_AV1.to_owned())
+                        .with_clock_rate(90_000)
+                        .with_channels(0)
+                        .with_sdp_fmtp_line(format!("profile-id=0;level-idx={level_idx};tier=0"))
+                        .with_rtcp_feedback(VIDEO_RTCP_FEEDBACK.clone()),
+                )
+                .with_payload_type(41),
+        );
     }
 
     codecs
@@ -308,7 +312,7 @@ async fn update_payload_types(
 ) {
     let senders = peer.get_senders().await;
     for sender in senders {
-        let sender_track = sender.track().clone();
+        let sender_track = sender.track().await;
         let Ok(params) = sender.get_parameters().await else {
             continue;
         };
@@ -422,13 +426,13 @@ struct RtcpFeedbackCounters {
 }
 
 async fn collect_rtcp_feedback(peer: &Arc<dyn PeerConnection>) -> RtcpFeedbackCounters {
-    let report = peer
-        .get_stats(std::time::Instant::now(), StatsSelector::None)
-        .await;
     let mut counters = RtcpFeedbackCounters::default();
+    let Ok(report) = peer.get_stats(StatsSelector::None).await else {
+        return counters;
+    };
     for outbound in report.outbound_rtp_streams() {
-        counters.nack_count += outbound.nack_count as u64;
-        counters.pli_count += outbound.pli_count as u64;
+        counters.nack_count += outbound.nack_count.unwrap_or_default() as u64;
+        counters.pli_count += outbound.pli_count.unwrap_or_default() as u64;
     }
     counters
 }
