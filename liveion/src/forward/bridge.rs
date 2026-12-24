@@ -5,7 +5,10 @@ use super::PeerForward;
     feature = "source-whep"
 ))]
 use crate::forward::av1_repacketizer::Av1Repacketizer;
-use crate::forward::rtcp::RtcpMessage;
+use crate::forward::rtcp::{
+    FirSequenceTracker, PUBLISHER_KEYFRAME_EGRESS_INTERVAL, PublisherKeyframeThrottle, RtcpMessage,
+    build_fir_packet,
+};
 #[cfg(any(
     feature = "source-rtsp",
     feature = "source-sdp",
@@ -539,6 +542,8 @@ impl SourceBridge {
     ) {
         info!("[{}] RTCP handler started", source_id);
         let mut rtcp_rx = forward.internal.publish_rtcp_channel.subscribe();
+        let mut fir_seq = FirSequenceTracker::default();
+        let mut keyframe_throttle = PublisherKeyframeThrottle::default();
 
         loop {
             tokio::select! {
@@ -573,6 +578,19 @@ impl SourceBridge {
 
                     match rtcp_msg {
                         RtcpMessage::PictureLossIndication => {
+                            let now = std::time::Instant::now();
+                            if !keyframe_throttle.should_allow(
+                                ssrc,
+                                now,
+                                PUBLISHER_KEYFRAME_EGRESS_INTERVAL,
+                            ) {
+                                debug!(
+                                    "[{}] Throttled PLI for SSRC {}",
+                                    source_id, ssrc
+                                );
+                                continue;
+                            }
+
                             debug!(
                                 "[{}] Received PLI for SSRC {}, requesting keyframe",
                                 source_id, ssrc
@@ -598,6 +616,7 @@ impl SourceBridge {
                                             source_id, e
                                         );
                                     } else {
+                                        keyframe_throttle.record_sent(ssrc, now);
                                         debug!("[{}] PLI sent to source successfully", source_id);
                                     }
                                 }
@@ -610,7 +629,20 @@ impl SourceBridge {
                             }
                         }
 
-                        RtcpMessage::_FullIntraRequest => {
+                        RtcpMessage::FullIntraRequest => {
+                            let now = std::time::Instant::now();
+                            if !keyframe_throttle.should_allow(
+                                ssrc,
+                                now,
+                                PUBLISHER_KEYFRAME_EGRESS_INTERVAL,
+                            ) {
+                                debug!(
+                                    "[{}] Throttled FIR for SSRC {}",
+                                    source_id, ssrc
+                                );
+                                continue;
+                            }
+
                             info!(
                                 "[{}] Received FIR for SSRC {}, requesting keyframe",
                                 source_id, ssrc
@@ -624,10 +656,7 @@ impl SourceBridge {
                                 continue;
                             };
 
-                            let fir = rtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest::default()
-                                .with_sender_ssrc(0)
-                                .with_media_ssrc(ssrc)
-                                .with_fir(vec![]);
+                            let fir = build_fir_packet(ssrc, fir_seq.next(ssrc));
 
                             match fir.marshal() {
                                 Ok(buf) => {
@@ -637,6 +666,7 @@ impl SourceBridge {
                                             source_id, e
                                         );
                                     } else {
+                                        keyframe_throttle.record_sent(ssrc, now);
                                         debug!("[{}] FIR sent to source successfully", source_id);
                                     }
                                 }

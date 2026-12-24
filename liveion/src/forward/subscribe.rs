@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use chrono::Utc;
 use rtc::rtp_transceiver::PayloadType;
@@ -10,13 +11,15 @@ use tokio::time::{Duration, Instant, sleep};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use webrtc::data_channel::DataChannel;
-use webrtc::media_stream::track_local::TrackLocal;
+use webrtc::media_stream::track_local::{TrackLocal, TrackLocalEvent};
 use webrtc::peer_connection::{PeerConnection, RTCPeerConnectionState};
 use webrtc::rtp_transceiver::RtpSender;
 
 use crate::error::AppError;
 use crate::forward::message::SessionInfo;
-use crate::forward::rtcp::RtcpMessage;
+use crate::forward::rtcp::{
+    self, RtcpMessage, SUBSCRIBER_KEYFRAME_RELAY_INTERVAL, SubscriberKeyframeThrottle,
+};
 use crate::forward::stats::MediaStats;
 use crate::new_broadcast_channel;
 use crate::{constant, result::Result};
@@ -118,19 +121,50 @@ impl SubscribeRTCPeerConnection {
         let connection_state_rx = runtime.connection_state_rx;
         let track_binding_publish_rid = Arc::new(RwLock::new(HashMap::new()));
         let stats = Arc::new(MediaStats::new());
-        for (sender, kind) in [
-            (video_sender, RtpCodecKind::Video),
-            (audio_sender, RtpCodecKind::Audio),
+        let dc_cancel = CancellationToken::new();
+        let video_source_ssrc = Arc::new(AtomicU32::new(0));
+        let feedback_throttle =
+            Arc::new(std::sync::Mutex::new(SubscriberKeyframeThrottle::default()));
+        let video_sender_ssrc = match video_sender.as_ref() {
+            Some(sender) => Some(Self::resolve_sender_ssrc(sender).await),
+            None => None,
+        };
+        for (sender, kind, pre_ssrc) in [
+            (video_sender, RtpCodecKind::Video, video_sender_ssrc),
+            (audio_sender, RtpCodecKind::Audio, None),
         ] {
-            if sender.is_none() {
+            let Some(sender) = sender else {
                 continue;
+            };
+            let sender_ssrc = match pre_ssrc {
+                Some(ssrc) => ssrc,
+                None => Self::resolve_sender_ssrc(&sender).await,
+            };
+            // In rtc 0.22 (endpoint.rs), compound RTCP packets route to the
+            // track matching the *first* packet's destination SSRC. Under
+            // BUNDLE, [RR(audio), PLI(video)] arrives on the audio sender's
+            // track, so poll every present sender when video is negotiated
+            // and filter by `video_sender_ssrc`.
+            if let Some(expected_video_ssrc) = video_sender_ssrc {
+                let track = sender.track().await;
+                tokio::spawn(Self::relay_track_keyframe_feedback(
+                    stream.clone(),
+                    id.clone(),
+                    track,
+                    expected_video_ssrc,
+                    video_source_ssrc.clone(),
+                    feedback_throttle.clone(),
+                    publish_rtcp_sender.clone(),
+                    dc_cancel.clone(),
+                ));
             }
-            let sender = sender.unwrap();
             tokio::spawn(Self::sender_forward_rtp(
                 stream.clone(),
                 id.clone(),
                 sender,
+                sender_ssrc,
                 kind,
+                video_source_ssrc.clone(),
                 track_binding_publish_rid.clone(),
                 publish_tracks.clone(),
                 SubscribeForwardChannel {
@@ -154,7 +188,7 @@ impl SubscribeRTCPeerConnection {
             media_info,
             connection_state_rx,
             stats,
-            dc_cancel: CancellationToken::new(),
+            dc_cancel,
             cables_spawned: std::sync::atomic::AtomicBool::new(false),
             channels: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
@@ -353,6 +387,7 @@ impl SubscribeRTCPeerConnection {
     #[allow(clippy::too_many_arguments)]
     fn unbind_publish_track(
         kind: RtpCodecKind,
+        video_source_ssrc: &AtomicU32,
         rid_map: &mut HashMap<String, String>,
         virtual_sender: &broadcast::Sender<ForwardData>,
         recv: &mut broadcast::Receiver<ForwardData>,
@@ -372,6 +407,9 @@ impl SubscribeRTCPeerConnection {
         *pre_rid = None;
         *publish_ssrc = None;
         *transient_write_error_since = None;
+        if kind == RtpCodecKind::Video {
+            video_source_ssrc.store(0, Ordering::Relaxed);
+        }
 
         if rid_map
             .get(&kind.to_string())
@@ -557,25 +595,76 @@ impl SubscribeRTCPeerConnection {
         });
     }
 
+    async fn resolve_sender_ssrc(sender: &Arc<dyn RtpSender>) -> u32 {
+        if let Ok(params) = sender.get_parameters().await
+            && let Some(ssrc) = params
+                .encodings
+                .first()
+                .and_then(|e| e.rtp_coding_parameters.ssrc)
+            && ssrc != 0
+        {
+            return ssrc;
+        }
+        sender
+            .track()
+            .await
+            .ssrcs()
+            .await
+            .first()
+            .copied()
+            .filter(|&ssrc| ssrc != 0)
+            .unwrap_or_else(rand::random::<u32>)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn relay_track_keyframe_feedback(
+        stream: String,
+        id: String,
+        track: Arc<dyn TrackLocal>,
+        video_sender_ssrc: u32,
+        video_source_ssrc: Arc<AtomicU32>,
+        throttle: Arc<std::sync::Mutex<SubscriberKeyframeThrottle>>,
+        publish_rtcp_sender: broadcast::Sender<(RtcpMessage, u32)>,
+        cancel: CancellationToken,
+    ) {
+        loop {
+            let event = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                event = track.poll() => event,
+            };
+            match event {
+                Some(TrackLocalEvent::OnRtcpPacket(packets)) => {
+                    handle_subscriber_rtcp_packets(
+                        &stream,
+                        &id,
+                        &packets,
+                        video_sender_ssrc,
+                        &video_source_ssrc,
+                        &throttle,
+                        &publish_rtcp_sender,
+                        std::time::Instant::now(),
+                    );
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn sender_forward_rtp(
         stream: String,
         id: String,
         sender: Arc<dyn RtpSender>,
+        sender_ssrc: u32,
         kind: RtpCodecKind,
+        video_source_ssrc: Arc<AtomicU32>,
         track_binding_publish_rid: Arc<RwLock<HashMap<String, String>>>,
         publish_tracks: Arc<RwLock<Vec<PublishTrackRemote>>>,
         mut forward_channel: SubscribeForwardChannel,
     ) {
         info!("[{}] [{}] {} up", stream, id, kind);
-
-        let sender_ssrc = match sender.get_parameters().await {
-            Ok(params) => params
-                .encodings
-                .first()
-                .and_then(|e| e.rtp_coding_parameters.ssrc)
-                .unwrap_or_else(rand::random::<u32>),
-            Err(_) => rand::random::<u32>(),
-        };
 
         let mut pre_rid: Option<String> = None;
         let virtual_sender = new_broadcast_channel!(1);
@@ -613,6 +702,9 @@ impl SubscribeRTCPeerConnection {
             source_codec = Some(bound.source_codec);
             selected_codec = Some(bound.selected_codec);
             publish_ssrc = Some(bound.publish_ssrc);
+            if kind == RtpCodecKind::Video {
+                video_source_ssrc.store(bound.publish_ssrc, Ordering::Relaxed);
+            }
             transient_write_error_since = None;
         }
 
@@ -634,6 +726,7 @@ impl SubscribeRTCPeerConnection {
                             debug!("{} {} publish track len 0 , probably offline", stream, id);
                             Self::unbind_publish_track(
                                 kind,
+                                &video_source_ssrc,
                                 &mut rid_map,
                                 &virtual_sender,
                                 &mut recv,
@@ -683,6 +776,7 @@ impl SubscribeRTCPeerConnection {
                             );
                             Self::unbind_publish_track(
                                 kind,
+                                &video_source_ssrc,
                                 &mut rid_map,
                                 &virtual_sender,
                                 &mut recv,
@@ -711,6 +805,9 @@ impl SubscribeRTCPeerConnection {
                         source_codec = Some(bound.source_codec);
                         selected_codec = Some(bound.selected_codec);
                         publish_ssrc = Some(bound.publish_ssrc);
+                        if kind == RtpCodecKind::Video {
+                            video_source_ssrc.store(bound.publish_ssrc, Ordering::Relaxed);
+                        }
                         transient_write_error_since = None;
                     }
                 }
@@ -723,6 +820,12 @@ impl SubscribeRTCPeerConnection {
                                 Some(ref local_track) => {
                                     let mut packet = packet.as_ref().clone();
                                     let source_ssrc = packet.header.ssrc;
+                                    if kind == RtpCodecKind::Video && source_ssrc != 0 {
+                                        video_source_ssrc.store(source_ssrc, Ordering::Relaxed);
+                                        if publish_ssrc == Some(0) {
+                                            publish_ssrc = Some(source_ssrc);
+                                        }
+                                    }
                                     let input_payload_type = packet.header.payload_type;
                                     // Rewrite SSRC to match the sender's SSRC.
                                     // The rtc-layer write_rtp validates that packet.ssrc
@@ -886,6 +989,7 @@ impl SubscribeRTCPeerConnection {
                                                     track_binding_publish_rid.write().await;
                                                 Self::unbind_publish_track(
                                                     kind,
+                                                    &video_source_ssrc,
                                                     &mut rid_map,
                                                     &virtual_sender,
                                                     &mut recv,
@@ -969,6 +1073,7 @@ impl SubscribeRTCPeerConnection {
                                     let mut rid_map = track_binding_publish_rid.write().await;
                                     Self::unbind_publish_track(
                                         kind,
+                                        &video_source_ssrc,
                                         &mut rid_map,
                                         &virtual_sender,
                                         &mut recv,
@@ -1030,6 +1135,9 @@ impl SubscribeRTCPeerConnection {
                                     source_codec = None;
                                     selected_codec = None;
                                     publish_ssrc = None;
+                                    if kind == RtpCodecKind::Video {
+                                        video_source_ssrc.store(0, Ordering::Relaxed);
+                                    }
                                     pre_rid = Some(rid.clone());
                                     {
                                         let mut binding = track_binding_publish_rid.write().await;
@@ -1153,6 +1261,9 @@ impl SubscribeRTCPeerConnection {
                                 PublishTrackRemote::Virtual(v) => v.ssrc(),
                             };
                             publish_ssrc = Some(ssrc);
+                            if kind == RtpCodecKind::Video {
+                                video_source_ssrc.store(ssrc, Ordering::Relaxed);
+                            }
 
                             let _ = forward_channel
                                 .publish_rtcp_sender
@@ -1194,6 +1305,65 @@ impl Drop for SubscribeRTCPeerConnection {
     fn drop(&mut self) {
         self.dc_cancel.cancel();
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_subscriber_rtcp_packets(
+    stream: &str,
+    id: &str,
+    packets: &[Box<dyn rtc::rtcp::packet::Packet>],
+    video_sender_ssrc: u32,
+    video_source_ssrc: &AtomicU32,
+    throttle: &std::sync::Mutex<SubscriberKeyframeThrottle>,
+    publish_rtcp_sender: &broadcast::Sender<(RtcpMessage, u32)>,
+    now: std::time::Instant,
+) -> usize {
+    let mapped_ssrc = video_source_ssrc.load(Ordering::Relaxed);
+    if mapped_ssrc == 0 {
+        return 0;
+    }
+
+    // Prefer FIR over PLI when both arrive in the same compound event, and
+    // emit at most one relayed request per event.
+    let mut selected: Option<RtcpMessage> = None;
+    for packet in packets {
+        let Some(msg) = RtcpMessage::from_keyframe_packet(packet.as_ref()) else {
+            continue;
+        };
+        if !rtcp::packet_targets_ssrc(packet.as_ref(), video_sender_ssrc) {
+            continue;
+        }
+        selected = match selected {
+            Some(RtcpMessage::FullIntraRequest) => Some(RtcpMessage::FullIntraRequest),
+            _ => Some(msg),
+        };
+    }
+
+    let Some(msg) = selected else {
+        return 0;
+    };
+
+    let allowed = throttle.lock().unwrap().allow_and_record(
+        mapped_ssrc,
+        now,
+        SUBSCRIBER_KEYFRAME_RELAY_INTERVAL,
+    );
+    if !allowed {
+        debug!(
+            "[{}] [{}] throttled subscriber {:?} for source ssrc {}",
+            stream, id, msg, mapped_ssrc
+        );
+        return 0;
+    }
+
+    // Ignore SendError (no active publisher receiver right now) so the relay
+    // loop stays alive across publisher replacement.
+    let _ = publish_rtcp_sender.send((msg, mapped_ssrc));
+    debug!(
+        "[{}] [{}] relayed subscriber {:?} (sender ssrc {} -> source ssrc {})",
+        stream, id, msg, video_sender_ssrc, mapped_ssrc
+    );
+    1
 }
 
 #[cfg(test)]
@@ -1240,10 +1410,12 @@ mod tests {
             let mut selected_codec = Some(codec.clone());
             let mut pre_rid = Some("f".to_string());
             let mut publish_ssrc = Some(4242);
+            let video_source_ssrc = AtomicU32::new(4242);
             let mut transient_write_error_since = Some(Instant::now());
 
             SubscribeRTCPeerConnection::unbind_publish_track(
                 kind,
+                &video_source_ssrc,
                 &mut rid_map,
                 &virtual_sender,
                 &mut recv,
@@ -1263,6 +1435,10 @@ mod tests {
             assert!(pre_rid.is_none());
             assert!(publish_ssrc.is_none());
             assert!(transient_write_error_since.is_none());
+            assert_eq!(
+                video_source_ssrc.load(Ordering::Relaxed),
+                if kind == RtpCodecKind::Video { 0 } else { 4242 }
+            );
 
             if bound_rid == Some(constant::RID_DISABLE) {
                 assert_eq!(
@@ -1759,5 +1935,113 @@ mod tests {
             &sender_track_codec,
             &selected_codec
         ));
+    }
+
+    #[test]
+    fn subscriber_rtcp_relay_gates_remaps_and_throttles() {
+        use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
+
+        let (tx, mut rx) = broadcast::channel(8);
+        let source_ssrc = AtomicU32::new(0);
+        let throttle = std::sync::Mutex::new(SubscriberKeyframeThrottle::default());
+        let sender_ssrc = 0xaaaa_0001;
+        let t0 = std::time::Instant::now();
+
+        let pli = || -> Box<dyn rtc::rtcp::packet::Packet> {
+            Box::new(
+                PictureLossIndication::default()
+                    .with_sender_ssrc(0x9999)
+                    .with_media_ssrc(sender_ssrc),
+            )
+        };
+        let fir = |ssrc| -> Box<dyn rtc::rtcp::packet::Packet> {
+            Box::new(rtcp::build_fir_packet(ssrc, 4))
+        };
+
+        // Unbound (source_ssrc == 0) drops feedback.
+        assert_eq!(
+            handle_subscriber_rtcp_packets(
+                "s",
+                "sub1",
+                &[pli()],
+                sender_ssrc,
+                &source_ssrc,
+                &throttle,
+                &tx,
+                t0,
+            ),
+            0
+        );
+        assert!(rx.try_recv().is_err());
+
+        // Bound to upstream SSRC: feedback targeting another SSRC is ignored.
+        source_ssrc.store(0xbbbb_0002, Ordering::Relaxed);
+        assert_eq!(
+            handle_subscriber_rtcp_packets(
+                "s",
+                "sub1",
+                &[fir(0xdead_beef)],
+                sender_ssrc,
+                &source_ssrc,
+                &throttle,
+                &tx,
+                t0,
+            ),
+            0
+        );
+
+        // Compound PLI + FIR targeting sender_ssrc prefers FIR and remaps SSRC.
+        assert_eq!(
+            handle_subscriber_rtcp_packets(
+                "s",
+                "sub1",
+                &[pli(), fir(sender_ssrc)],
+                sender_ssrc,
+                &source_ssrc,
+                &throttle,
+                &tx,
+                t0,
+            ),
+            1
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            (RtcpMessage::FullIntraRequest, 0xbbbb_0002)
+        );
+
+        // Within 200ms on the same source SSRC, repeated PLI is throttled.
+        assert_eq!(
+            handle_subscriber_rtcp_packets(
+                "s",
+                "sub1",
+                &[pli()],
+                sender_ssrc,
+                &source_ssrc,
+                &throttle,
+                &tx,
+                t0 + std::time::Duration::from_millis(100),
+            ),
+            0
+        );
+
+        // Switching source SSRC bypasses cooldown and relays immediately.
+        source_ssrc.store(0xcccc_0003, Ordering::Relaxed);
+        assert_eq!(
+            handle_subscriber_rtcp_packets(
+                "s",
+                "sub1",
+                &[pli()],
+                sender_ssrc,
+                &source_ssrc,
+                &throttle,
+                &tx,
+                t0 + std::time::Duration::from_millis(120),
+            ),
+            1
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            (RtcpMessage::PictureLossIndication, 0xcccc_0003)
+        );
     }
 }

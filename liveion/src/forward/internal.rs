@@ -45,6 +45,7 @@ use super::message::CascadeInfo;
 use super::publish::PublishRTCPeerConnection;
 use super::stats::{MediaStats, StreamSample};
 use super::subscribe::SubscribeRTCPeerConnection;
+use super::subscribe_feedback::SubscribeFeedbackInterceptor;
 #[cfg(feature = "source")]
 use super::subscribe_quality::{self, SubscribeQualityInterceptor};
 use super::track::{PublishTrackRemote, SharedManualTwccFeedback};
@@ -2607,6 +2608,15 @@ impl PeerForwardInternal {
                 SubscribeQualityInterceptor::new(stats),
             )
         };
+
+        // Application-most slot: let every interceptor (quality tap, NACK,
+        // TWCC, RR, jitter buffer) inspect the full compound RTCP packet
+        // before narrowing it to PLI/FIR and marking it for delivery to the
+        // subscriber's TrackLocal poller.
+        let registry = registry.with(
+            rtc::interceptor::Slot::App.wire_side(1),
+            SubscribeFeedbackInterceptor::new(),
+        );
 
         let s = self.build_setting_engine(direction);
         let ice_servers = self.effective_ice_servers(direction);

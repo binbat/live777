@@ -63,6 +63,37 @@ interceptor-generated and application-written packets, e.g. relayed
 PLI/FIR), `from_subscriber` from the subscribe-quality tap
 (`forward/subscribe_quality.rs`, compiled only with the `source` feature).
 
+### Keyframe feedback relay & RFC 5104 FIR
+
+Subscriber and cascade-hop PLI/FIR keyframe requests are relayed end-to-end
+to the upstream publisher:
+
+- `SubscribeFeedbackInterceptor` (`forward/subscribe_feedback.rs`, always
+  compiled) sits at `Slot::App.wire_side(1)` in `new_subscription_peer` so
+  every earlier interceptor (quality tap, NACK responder, TWCC, RR, jitter
+  buffer) observes full compound RTCP packets before it narrows them to
+  PLI/FIR and attaches `Attribute::DeliverToApplication`.
+- `SubscribeRTCPeerConnection` (`forward/subscribe.rs`) tracks the currently
+  bound upstream video `source_ssrc` in a shared `AtomicU32` (updated on
+  bind, rebind, first nonzero RTP packet for virtual tracks, and simulcast
+  layer switch; cleared to `0` on unbind or `RID_DISABLE`). When video is
+  negotiated it polls `TrackLocal::poll()` on every present sender (including
+  audio, because `rtc` routes compound RTCP packets by the first packet's
+  destination SSRC under BUNDLE), filters for `video_sender_ssrc`, remaps to
+  `source_ssrc`, prefers FIR when both PLI and FIR arrive together, and
+  forwards to `publish_rtcp_channel` (surviving zero receivers).
+- Two-stage throttling in `forward/rtcp.rs` prevents feedback storms: a
+  200 ms per-subscriber relay throttle (`SubscriberKeyframeThrottle`,
+  keyed by `source_ssrc` so layer switches pass immediately) and a 500 ms
+  per-SSRC publisher egress throttle (`PublisherKeyframeThrottle`, armed
+  only after a successful write) applied in `publish.rs`, `bridge.rs`, and
+  `rtsp_server/mod.rs`.
+- All emitted `FullIntraRequest` packets follow RFC 5104 §4.3.1
+  (`forward/rtcp.rs::build_fir_packet`): common-header `media_ssrc = 0`,
+  target SSRC and per-SSRC wrapping 8-bit `sequence_number` (`FirSequenceTracker`,
+  starting at `1`) inside `fir`. Inbound FIR parsing (`fir_target_ssrcs`)
+  reads `fir` entries with a legacy `media_ssrc` fallback.
+
 Per-stream series: `live777_stream_rtp_bytes_total{stream, direction}`
 shares the RTP accounting points (tick deltas plus final folds), and
 `live777_stream_sessions{stream, kind="publish|subscribe"}` is *set* from

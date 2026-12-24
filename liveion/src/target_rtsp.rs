@@ -883,18 +883,23 @@ async fn forward_server_rtcp(forward: &PeerForward, stream: &str, data: &[u8]) {
 
     for packet in packets {
         let any = packet.as_any();
-        let (msg, ssrc) = if let Some(pli) = any.downcast_ref::<PictureLossIndication>() {
-            (RtcpMessage::PictureLossIndication, pli.media_ssrc)
+        let (msg, target_ssrcs) = if let Some(pli) = any.downcast_ref::<PictureLossIndication>() {
+            (RtcpMessage::PictureLossIndication, vec![pli.media_ssrc])
         } else if let Some(fir) = any.downcast_ref::<FullIntraRequest>() {
-            (RtcpMessage::_FullIntraRequest, fir.media_ssrc)
+            (
+                RtcpMessage::FullIntraRequest,
+                crate::forward::rtcp::fir_target_ssrcs(fir),
+            )
         } else {
             continue;
         };
-        if let Err(e) = forward.send_rtcp_to_publish(msg, ssrc).await {
-            debug!(
-                "[target] [{}] forwarding server RTCP to publish failed: {:?}",
-                stream, e
-            );
+        for ssrc in target_ssrcs {
+            if let Err(e) = forward.send_rtcp_to_publish(msg, ssrc).await {
+                debug!(
+                    "[target] [{}] forwarding server RTCP to publish failed: {:?}",
+                    stream, e
+                );
+            }
         }
     }
 }

@@ -14,7 +14,10 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, trace, warn};
 
 use crate::config::{RtspConfig, RtspListen};
-use crate::forward::rtcp::RtcpMessage;
+use crate::forward::rtcp::{
+    FirSequenceTracker, PUBLISHER_KEYFRAME_EGRESS_INTERVAL, PublisherKeyframeThrottle, RtcpMessage,
+    build_fir_packet, fir_target_ssrcs,
+};
 use crate::forward::track::PublishTrackRemote;
 use crate::stream::manager::Manager;
 use rtc_rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
@@ -178,14 +181,39 @@ impl rtsp::server::SessionHandler for RtspHandler {
                 let push_cancel = cancel.child_token();
                 let rtcp_cancel = push_cancel.clone();
                 tokio::spawn(async move {
+                    let mut fir_seq = FirSequenceTracker::default();
+                    let mut keyframe_throttle = PublisherKeyframeThrottle::default();
                     loop {
                         tokio::select! {
                             _ = rtcp_cancel.cancelled() => break,
                             result = rtcp_rx.recv() => {
                                 let (msg, ssrc) = match result {
                                     Ok(v) => v,
-                                    Err(_) => break,
+                                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                                        debug!(
+                                            "RTCP feedback lagged for {}, skipped {} messages",
+                                            stream_id_for_rtcp, skipped
+                                        );
+                                        continue;
+                                    }
+                                    Err(broadcast::error::RecvError::Closed) => break,
                                 };
+                                let now = std::time::Instant::now();
+                                if matches!(
+                                    msg,
+                                    RtcpMessage::PictureLossIndication
+                                        | RtcpMessage::FullIntraRequest
+                                ) && !keyframe_throttle.should_allow(
+                                    ssrc,
+                                    now,
+                                    PUBLISHER_KEYFRAME_EGRESS_INTERVAL,
+                                ) {
+                                    debug!(
+                                        "Throttled RTCP {:?} for {} ssrc {}",
+                                        msg, stream_id_for_rtcp, ssrc
+                                    );
+                                    continue;
+                                }
                                 let packet = match msg {
                                     RtcpMessage::PictureLossIndication => {
                                         let pli = PictureLossIndication::default()
@@ -202,11 +230,8 @@ impl rtsp::server::SessionHandler for RtspHandler {
                                             }
                                         }
                                     }
-                                    RtcpMessage::_FullIntraRequest => {
-                                        let fir = FullIntraRequest::default()
-                                            .with_sender_ssrc(0)
-                                            .with_media_ssrc(ssrc)
-                                            .with_fir(vec![]);
+                                    RtcpMessage::FullIntraRequest => {
+                                        let fir = build_fir_packet(ssrc, fir_seq.next(ssrc));
                                         match fir.marshal() {
                                             Ok(buf) => buf.to_vec(),
                                             Err(e) => {
@@ -224,6 +249,7 @@ impl rtsp::server::SessionHandler for RtspHandler {
                                     debug!("RTCP feedback channel closed for {}", stream_id_for_rtcp);
                                     break;
                                 }
+                                keyframe_throttle.record_sent(ssrc, now);
                             }
                         }
                     }
@@ -496,10 +522,10 @@ async fn forward_rtcp_to_publish(manager: &Manager, stream_id: &str, data: &[u8]
 
     for packet in packets {
         let any = packet.as_any();
-        let (is_pli, media_ssrc) = if let Some(pli) = any.downcast_ref::<PictureLossIndication>() {
-            (true, pli.media_ssrc)
+        let (msg, target_ssrcs) = if let Some(pli) = any.downcast_ref::<PictureLossIndication>() {
+            (RtcpMessage::PictureLossIndication, vec![pli.media_ssrc])
         } else if let Some(fir) = any.downcast_ref::<FullIntraRequest>() {
-            (false, fir.media_ssrc)
+            (RtcpMessage::FullIntraRequest, fir_target_ssrcs(fir))
         } else {
             continue;
         };
@@ -515,28 +541,25 @@ async fn forward_rtcp_to_publish(manager: &Manager, stream_id: &str, data: &[u8]
                 .cloned()
                 .collect()
         };
-        let mut matches = false;
-        for t in &video_tracks {
-            if t.source_ssrc().await == media_ssrc {
-                matches = true;
-                break;
+        for media_ssrc in target_ssrcs {
+            let mut matches = false;
+            for t in &video_tracks {
+                if t.source_ssrc().await == media_ssrc {
+                    matches = true;
+                    break;
+                }
             }
-        }
 
-        if matches {
-            let msg = if is_pli {
-                RtcpMessage::PictureLossIndication
-            } else {
-                RtcpMessage::_FullIntraRequest
-            };
-            let _ = forward
-                .internal
-                .publish_rtcp_channel
-                .send((msg, media_ssrc));
-            debug!(
-                "Forwarded RTCP keyframe request {:?} for stream {} ssrc {}",
-                msg, stream_id, media_ssrc
-            );
+            if matches {
+                let _ = forward
+                    .internal
+                    .publish_rtcp_channel
+                    .send((msg, media_ssrc));
+                debug!(
+                    "Forwarded RTCP keyframe request {:?} for stream {} ssrc {}",
+                    msg, stream_id, media_ssrc
+                );
+            }
         }
     }
 }
