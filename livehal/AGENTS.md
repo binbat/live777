@@ -9,7 +9,8 @@ you change behavior documented here, update this file.
 - The C++ native pipeline (`native-pipeline/`) behind the capture/encoder
   features (`capture-libcamera`, `capture-v4l2`, `capture-mock`,
   `capture-isp-mpp`,
-  `encoder-v4l2-m2m`, `encoder-rdk`, `encoder-rkmpp`, `encoder-cedar`);
+  `encoder-v4l2-m2m`, `encoder-rdk`, `encoder-rkmpp`, `encoder-cedar`,
+  `encoder-axera`);
   `native-source` is the required base feature. Native capture/encoder
   features require Linux.
 - A pure-Rust audio path: `encoder-opus` (opus-rs, no C++ pipeline
@@ -96,9 +97,21 @@ you change behavior documented here, update this file.
     none (the online H.265 channel emits them in-band — duplicating them
     breaks decoders); H.264 is forced to High
     profile (the only one that yields a valid stream on the A733 VE family).
+- `encoder-axera` (`encoder_axera.cpp`) is the Axera MSP VENC hardware encoder
+  backend (AX620Q / AX620E / AX630C / AX650N; H.264 + H.265, CBR + VBR). It is
+  architecture-independent (supports 32-bit ARMv7 uClibc/glibc and 64-bit
+  AArch64 glibc) and falls back to a host-compilable stub when `AXERA_SYSROOT`
+  (or `/opt/include/ax_venc_api.h` + `/opt/lib/libax_{venc,sys}.so`) is absent.
+  A ref-counted process-global `AxeraRuntime` guards `AX_SYS_Init`/`AX_VENC_Init`
+  and allocates free VENC channels (`0..15`) so multi-stream and pipeline
+  rebuilds (tiers / on-demand) never collide; NV12 frames are copied into a
+  dedicated non-cached CMM user pool (`AX_POOL_CreatePool`), submitted via
+  `AX_VENC_SendFrame`, and drained on a dedicated `AX_VENC_GetStream` thread.
+  Runtime bitrate retuning (`setBitrate`) uses `AX_VENC_GetRcParam` +
+  `AX_VENC_SetRcParam`; IDR forcing uses `AX_VENC_RequestIDR`.
 - Runtime encoder bitrate retuning (`EncoderBackend::setBitrate`) is
-  supported by rkmpp, v4l2-m2m and cedar (both API generations) — used by
-  liveion's adaptive bitrate controller and tier API (see
+  supported by rkmpp, v4l2-m2m, cedar (both API generations), and axera — used
+  by liveion's adaptive bitrate controller and tier API (see
   [liveion/AGENTS.md](../liveion/AGENTS.md)).
 - `capture-mock` (`mock_capture.cpp`) synthesizes NV12 frames on a pacing
   thread — camera-free bring-up and regression testing of the hardware
@@ -248,5 +261,31 @@ CROSS_TARGET_AARCH64_UNKNOWN_LINUX_GNU_IMAGE=ghcr.io/binbat/crossbuilder-aarch64
   --no-default-features --features native-rkmpp,webui
 ```
 
-`build.rs` reads `RPI_SYSROOT`/`RDK_SYSROOT`/`RKMPP_SYSROOT`/`SUNXI_SYSROOT`
+- Axera AX620Q / AX620E (Axera Pi Zero, 32-bit ARMv7 hard-float uClibc): stage
+  the flat MSP sysroot
+  (`include/` + `lib/libax_{venc,sys,ivps,proton,engine,interpreter}.so`)
+  with `livehal/native-pipeline/axera/build-ax620q-sysroot.sh`, then cross-build
+  with nightly `-Zbuild-std=std,panic_abort` and the vendor uClibc toolchain
+  (`arm-AX620E-linux-uclibcgnueabihf`):
+
+  ```bash
+  ./livehal/native-pipeline/axera/build-ax620q-sysroot.sh \
+    /path/to/ax620q_bsp_sdk/msp/out/arm_uclibc /path/to/ax620q-sysroot \
+    /path/to/board-opt-lib
+
+  TC=/path/to/arm-AX620E-linux-uclibcgnueabihf/bin
+  export PATH="$TC:$PATH"
+  export AXERA_SYSROOT=/path/to/ax620q-sysroot
+  export CC_armv7_unknown_linux_uclibceabihf="$TC/arm-AX620E-linux-uclibcgnueabihf-gcc"
+  export CXX_armv7_unknown_linux_uclibceabihf="$TC/arm-AX620E-linux-uclibcgnueabihf-g++"
+  export AR_armv7_unknown_linux_uclibceabihf="$TC/arm-AX620E-linux-uclibcgnueabihf-ar"
+  export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_UCLIBCEABIHF_LINKER="$TC/arm-AX620E-linux-uclibcgnueabihf-gcc"
+  export RUSTFLAGS="-C link-arg=-Wl,-rpath,/opt/lib"
+
+  cargo +nightly build --target armv7-unknown-linux-uclibceabihf \
+    -Zbuild-std=std,panic_abort --release --bin live777 \
+    --no-default-features --features capture-mock,encoder-axera,rtsp,webui
+  ```
+
+`build.rs` reads `RPI_SYSROOT`/`RDK_SYSROOT`/`RKMPP_SYSROOT`/`SUNXI_SYSROOT`/`AXERA_SYSROOT`
 to configure `pkg-config` and linker paths.

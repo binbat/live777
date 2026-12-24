@@ -207,7 +207,7 @@ pixel_format = "nv12"
                          # checkers / gradient / zone-plate
 
 [stream.encoder-test.sources.encoder]
-backend = "v4l2-m2m"     # 或 "rkmpp" / "cedar" / "rdk"
+backend = "v4l2-m2m"     # 或 "rkmpp" / "cedar" / "rdk" / "axera"
 codec = "h264"
 bitrate = 2_000_000
 profile = "640028"
@@ -392,7 +392,7 @@ OV5647 上的 480p60 档 —— 不支持的模式会在应用时被拒绝并回
 | 层级 | 取值 |
 |-------|-------|
 | `capture.backend` | `"libcamera"`, `"v4l2"`, `"mock"` |
-| `encoder.backend` | `"v4l2-m2m"`, `"rdk"`, `"rkmpp"`, `"cedar"` |
+| `encoder.backend` | `"v4l2-m2m"`, `"rdk"`, `"rkmpp"`, `"cedar"`, `"axera"` |
 
 ### pixel_format 取值
 
@@ -436,6 +436,7 @@ OV5647 上的 480p60 档 —— 不支持的模式会在应用时被拒绝并回
 | `encoder-rdk` | 地平线 RDK X5 硬件编码器 |
 | `encoder-rkmpp` | 瑞芯微 MPP 硬件编码器（仅 aarch64） |
 | `encoder-cedar` | 全志 cedar VE 硬件编码器（`libcedarc` 动态库接口，如 A733/sun60iw2；`libcedarc_mpp` 异步/在线通道接口，如 V861/sun252iw1 —— 按 `vencoder.h` 自动检测） |
+| `encoder-axera` | 爱芯元智 MSP VENC 硬件编码器（AX620Q / AX620E / AX630C / AX650N；支持 H.264/H.265、CBR/VBR 与运行时动态调码率） |
 | `encoder-opus` | Opus 音频编码器（纯 Rust `opus-rs`；搭配 `sine` 测试音或 ALSA 麦克风） |
 
 ### 平台预设
@@ -447,6 +448,7 @@ OV5647 上的 480p60 档 —— 不支持的模式会在应用时被拒绝并回
 | `native-rdk` | `capture-v4l2, encoder-rdk` |
 | `native-rkmpp` | `capture-v4l2, encoder-rkmpp` |
 | `native-cedar` | `capture-v4l2, encoder-cedar`（全志 A733，另为 V4L2 采集编译进 `AWIspApi` ISP 钩子） |
+| `native-axera` | `capture-v4l2, encoder-axera`（爱芯元智 MSP 平台：AX620Q、AX620E、AX630C、AX650N） |
 
 无需额外加 `--features source`——预设已经包含自动启动。
 
@@ -574,6 +576,31 @@ cargo +nightly build --target riscv64gc-unknown-linux-musl \
 
 上板如需覆盖内置 `ov13850_mipi_isp610` 调优参数，请将传感器 ISP 调优文件放到 `/tmp/isp_test/color/isp_param_config.bin`。启用零拷贝 VI→VE 在线通道时需同时设置 `capture.ve_online = true` 与 `encoder.online_channel = true`（见下方配置示例）。
 
+### 爱芯元智 AX620Q / AX620E（爱芯派 Zero）
+
+爱芯元智平台使用 MSP VENC 用户态库（`libax_venc.so` + `libax_sys.so`）进行 H.264 / H.265 硬件编码（`encoder.backend = "axera"`）。在 32 位 uClibc 板卡（如爱芯派 Zero / AX620Q）上，先用 `livehal/native-pipeline/axera/build-ax620q-sysroot.sh` 准备 sysroot，再使用 nightly `-Zbuild-std=std,panic_abort` 交叉编译：
+
+```bash
+./livehal/native-pipeline/axera/build-ax620q-sysroot.sh \
+  /path/to/ax620q_bsp_sdk/msp/out/arm_uclibc /path/to/ax620q-sysroot \
+  /path/to/board-opt-lib
+
+TC=/path/to/arm-AX620E-linux-uclibcgnueabihf/bin
+export PATH="$TC:$PATH"
+export AXERA_SYSROOT=/path/to/ax620q-sysroot
+export CC_armv7_unknown_linux_uclibceabihf="$TC/arm-AX620E-linux-uclibcgnueabihf-gcc"
+export CXX_armv7_unknown_linux_uclibceabihf="$TC/arm-AX620E-linux-uclibcgnueabihf-g++"
+export AR_armv7_unknown_linux_uclibceabihf="$TC/arm-AX620E-linux-uclibcgnueabihf-ar"
+export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_UCLIBCEABIHF_LINKER="$TC/arm-AX620E-linux-uclibcgnueabihf-gcc"
+export RUSTFLAGS="-C link-arg=-Wl,-rpath,/opt/lib"
+
+cargo +nightly build --target armv7-unknown-linux-uclibceabihf \
+  -Zbuild-std=std,panic_abort --release --bin live777 \
+  --no-default-features --features capture-mock,encoder-axera,rtsp,webui
+```
+
+`axera` 编码器接受 NV12 输入（`pixel_format = "nv12"`），支持 `h264`（通过 6 位十六进制 `profile-level-id` 指定 Baseline/Main/High）与 `h265`（`profile = "main"`），支持 `bitrate_mode`（默认 `"cbr"` 或 `"vbr"`），并通过 `AX_VENC_SetRcParam` 支持自适应码率与质量档位热切换。
+
 ### macOS（仅开发 / 检查）
 
 ```bash
@@ -591,6 +618,7 @@ cargo check --features native-rpi,webui
 | `RDK_SYSROOT` | 地平线 RDK X5 SDK sysroot 路径。在 aarch64 上构建 `encoder-rdk` / `native-rdk` 时**必须**设置。 |
 | `RKMPP_SYSROOT` | 包含 Rockchip MPP 库和头文件的 sysroot 路径。在 aarch64 上构建 `encoder-rkmpp` / `native-rkmpp` 时使用。 |
 | `SUNXI_SYSROOT` | 全志 cedar/ISP SDK sysroot（`include/` + `lib/`）。为 A733（`aarch64`）或 V861（`riscv64`，使用 `native-pipeline/v861/build-rv64-sysroot.sh` 构建）提供头文件和库。 |
+| `AXERA_SYSROOT` | 爱芯元智 MSP SDK sysroot（`include/` + `lib/`），包含 `ax_venc_api.h`、`ax_sys_api.h` 与 `libax_{venc,sys,ivps,proton,engine,interpreter}.so`（可用 `native-pipeline/axera/build-ax620q-sysroot.sh` 准备）。 |
 | `LIVEHAL_CXX_STDLIB` | 覆盖要链接的 C++ 标准库（如 `stdc++`、`c++` 等），用于交叉编译工具链。 |
 | `LIVEHAL_RDK_ALLOW_UNDEFINED` | 设为 `1` 可在 sysroot 不完整时允许 RDK 共享库存在未解析符号。 |
 
@@ -605,6 +633,7 @@ CMake 后端根据启用的采集/编码特性推断：
 | aarch64 上的 `encoder-rkmpp` | `rkmpp` | `ENABLE_CAPTURE_V4L2`, `ENABLE_ENCODER_RKMPP` |
 | `encoder-cedar` + `capture-v4l2`（`libcedarc`） | `sunxi` | `ENABLE_BACKEND_SUNXI`, `ENABLE_CAPTURE_V4L2`, `ENABLE_ENCODER_CEDAR` |
 | `capture-isp-mpp` / `encoder-cedar`（`libcedarc_mpp`） | `sunxi` | `ENABLE_CAPTURE_ISP_MPP`, `ENABLE_ENCODER_CEDAR` |
+| `encoder-axera` | `axera` | `ENABLE_ENCODER_AXERA`（+ `ENABLE_CAPTURE_V4L2` / `ENABLE_CAPTURE_MOCK`） |
 | `capture-v4l2` / `encoder-v4l2-m2m` | `generic-v4l2` | `ENABLE_CAPTURE_V4L2`, `ENABLE_ENCODER_V4L2_M2M` |
 | `capture-mock`（未选定平台编码器时） | `generic-v4l2` | `ENABLE_CAPTURE_MOCK` |
 
@@ -612,7 +641,7 @@ CMake 后端根据启用的采集/编码特性推断：
 
 当没有启用任何 `capture-*` 特性时，CMake 会被完全跳过。仅启用编码特性**不会**触发 CMake 构建——SourcePipeline 需要一个采集后端。
 
-`capture-libcamera` 与 `encoder-rdk`、`encoder-rkmpp`、`encoder-cedar`、`capture-isp-mpp` 互斥。如果同时启用，构建脚本会发出警告并忽略不兼容的特性，选择 `rpi`（libcamera）后端。
+`capture-libcamera` 与 `encoder-rdk`、`encoder-rkmpp`、`encoder-cedar`、`encoder-axera`、`capture-isp-mpp` 互斥。如果同时启用，构建脚本会发出警告并忽略不兼容的特性，选择 `rpi`（libcamera）后端。
 
 ## 配置示例
 

@@ -23,6 +23,7 @@ option(ENABLE_ENCODER_V4L2_M2M "Enable V4L2 M2M encoder backend" OFF)
 option(ENABLE_ENCODER_RDK_X5 "Enable RDK X5 encoder backend" OFF)
 option(ENABLE_ENCODER_RKMPP "Enable Rockchip MPP encoder backend" OFF)
 option(ENABLE_ENCODER_CEDAR "Enable Allwinner cedar VE encoder backend" OFF)
+option(ENABLE_ENCODER_AXERA "Enable Axera MSP VENC encoder backend" OFF)
 option(BUILD_NATIVE_PIPELINE_TESTS "Build native-pipeline unit tests" OFF)
 # --- Collect sources based on enabled options ---
 
@@ -106,6 +107,11 @@ if(ENABLE_ENCODER_CEDAR)
     endif()
 endif()
 
+if(ENABLE_ENCODER_AXERA)
+    message(STATUS "native-pipeline: Axera MSP VENC encoder enabled")
+    list(APPEND SOURCES encoder_axera.cpp)
+endif()
+
 # Allwinner VIN ISP hooks (AWIspApi lifecycle around STREAMON/STREAMOFF).
 # Compiled into the shared V4L2CaptureImpl for the sunxi backend only.
 if(ENABLE_BACKEND_SUNXI)
@@ -160,6 +166,9 @@ if(ENABLE_ENCODER_RKMPP)
 endif()
 if(ENABLE_ENCODER_CEDAR)
     target_compile_definitions(native-pipeline PRIVATE ENABLE_ENCODER_CEDAR=1)
+endif()
+if(ENABLE_ENCODER_AXERA)
+    target_compile_definitions(native-pipeline PRIVATE ENABLE_ENCODER_AXERA=1)
 endif()
 if(ENABLE_BACKEND_SUNXI)
     target_compile_definitions(native-pipeline PRIVATE ENABLE_BACKEND_SUNXI=1)
@@ -306,6 +315,52 @@ if(ENABLE_ENCODER_CEDAR AND NOT DEFINED SUNXI_SYSROOT)
     else()
         message(STATUS "native-pipeline: cedar SDK headers not found "
                        "(no SUNXI_SYSROOT, no /usr/include/vencoder.h); building stub")
+    endif()
+endif()
+
+# Axera MSP VENC (AX620Q / AX620E / AX630C / AX650N): flat sysroot
+# {AXERA_SYSROOT}/include + {AXERA_SYSROOT}/lib. When the SDK headers and core
+# libraries (libax_venc.so + libax_sys.so) are present, encoder_axera.cpp
+# compiles the real AX_VENC implementation (AXERA_HAS_VENC_SDK). Otherwise it
+# falls back to a host-compilable stub.
+set(AXERA_VENC_REQUIRED_LIBS ax_venc ax_sys)
+set(AXERA_VENC_OPTIONAL_LIBS ax_ivps ax_proton ax_engine ax_interpreter)
+set(AXERA_VENC_SDK_READY OFF)
+set(AXERA_SYSTEM_SDK OFF)
+
+if(ENABLE_ENCODER_AXERA AND DEFINED AXERA_SYSROOT)
+    target_include_directories(native-pipeline PRIVATE ${AXERA_SYSROOT}/include)
+    if(EXISTS "${AXERA_SYSROOT}/include/ax_venc_api.h"
+       AND EXISTS "${AXERA_SYSROOT}/include/ax_sys_api.h")
+        set(_missing_axera_libs "")
+        foreach(ax_lib ${AXERA_VENC_REQUIRED_LIBS})
+            if(NOT EXISTS "${AXERA_SYSROOT}/lib/lib${ax_lib}.so")
+                list(APPEND _missing_axera_libs "lib${ax_lib}.so")
+            endif()
+        endforeach()
+        if(_missing_axera_libs)
+            message(WARNING
+                "AXERA_SYSROOT has ax_venc_api.h but missing shared "
+                "library(ies): ${_missing_axera_libs}; building axera stub.")
+        else()
+            message(STATUS "native-pipeline: Axera MSP VENC SDK found at ${AXERA_SYSROOT}")
+            target_compile_definitions(native-pipeline PRIVATE AXERA_HAS_VENC_SDK=1)
+            set(AXERA_VENC_SDK_READY ON)
+        endif()
+    else()
+        message(WARNING "AXERA_SYSROOT set but ${AXERA_SYSROOT}/include/ax_venc_api.h "
+                        "not found; axera encoder will be a stub.")
+    endif()
+elseif(ENABLE_ENCODER_AXERA AND NOT DEFINED AXERA_SYSROOT)
+    if(EXISTS "/opt/include/ax_venc_api.h" AND EXISTS "/opt/lib/libax_venc.so"
+       AND EXISTS "/opt/lib/libax_sys.so")
+        message(STATUS "native-pipeline: Axera MSP VENC SDK found in /opt (native build)")
+        target_include_directories(native-pipeline PRIVATE /opt/include)
+        target_compile_definitions(native-pipeline PRIVATE AXERA_HAS_VENC_SDK=1)
+        set(AXERA_SYSTEM_SDK ON)
+    else()
+        message(STATUS "native-pipeline: Axera MSP SDK not found "
+                       "(no AXERA_SYSROOT, no /opt/include/ax_venc_api.h); building stub")
     endif()
 endif()
 
@@ -507,6 +562,25 @@ endif()
 endif()
 
 
+if(ENABLE_ENCODER_AXERA AND AXERA_VENC_SDK_READY)
+    foreach(ax_lib ${AXERA_VENC_REQUIRED_LIBS})
+        target_link_libraries(native-pipeline PRIVATE "${AXERA_SYSROOT}/lib/lib${ax_lib}.so")
+    endforeach()
+    foreach(ax_lib ${AXERA_VENC_OPTIONAL_LIBS})
+        if(EXISTS "${AXERA_SYSROOT}/lib/lib${ax_lib}.so")
+            target_link_libraries(native-pipeline PRIVATE "${AXERA_SYSROOT}/lib/lib${ax_lib}.so")
+        endif()
+    endforeach()
+elseif(ENABLE_ENCODER_AXERA AND AXERA_SYSTEM_SDK)
+    target_link_directories(native-pipeline PRIVATE /opt/lib)
+    target_link_libraries(native-pipeline PRIVATE ${AXERA_VENC_REQUIRED_LIBS})
+    foreach(ax_lib ${AXERA_VENC_OPTIONAL_LIBS})
+        if(EXISTS "/opt/lib/lib${ax_lib}.so")
+            target_link_libraries(native-pipeline PRIVATE ${ax_lib})
+        endif()
+    endforeach()
+endif()
+
 # --- Compile options ---
 target_compile_options(native-pipeline PRIVATE -Wall -Wextra)
 
@@ -537,4 +611,7 @@ if(BUILD_NATIVE_PIPELINE_TESTS)
     add_executable(sunxi-mpp-test tests/sunxi_mpp_test.cpp)
     target_include_directories(sunxi-mpp-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     add_test(NAME sunxi-mpp-test COMMAND sunxi-mpp-test)
+    add_executable(axera-venc-test tests/axera_venc_test.cpp)
+    target_include_directories(axera-venc-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    add_test(NAME axera-venc-test COMMAND axera-venc-test)
 endif()

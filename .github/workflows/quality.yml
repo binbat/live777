@@ -70,6 +70,12 @@ jobs:
           -DSUNXI_SYSROOT="$PWD/target/dummy-cedar-mpp-sysroot"
           -DCMAKE_BUILD_TYPE=Release &&
           cmake --build target/native-pipeline-cedar-mpp-stub
+      - name: Build the axera stub variant
+        run: >-
+          cmake -S livehal/native-pipeline -B target/native-pipeline-axera-stub
+          -DENABLE_CAPTURE_MOCK=ON -DENABLE_ENCODER_AXERA=ON
+          -DCMAKE_BUILD_TYPE=Release &&
+          cmake --build target/native-pipeline-axera-stub
 
   clippy:
     runs-on: ubuntu-26.04

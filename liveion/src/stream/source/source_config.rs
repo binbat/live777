@@ -175,7 +175,7 @@ pub struct CaptureSpec {
 /// Encoder specification.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct EncoderSpec {
-    /// Encoder backend: `"v4l2-m2m"`, `"rdk"`, `"rkmpp"`, or `"cedar"`.
+    /// Encoder backend: `"v4l2-m2m"`, `"rdk"`, `"rkmpp"`, `"cedar"`, or `"axera"`.
     pub backend: String,
     /// Video codec: `"h264"` or `"h265"`.
     pub codec: String,
@@ -234,8 +234,8 @@ pub struct EncoderSpec {
     /// subscribers report congestion and ramps it back up when the links
     /// stay clean; a clean link is never touched, so a fixed-looking rate
     /// is just an AIMD that never triggers.  Effective only with encoder
-    /// backends that support runtime retuning (`rkmpp`, `v4l2-m2m`, and
-    /// `cedar`; others log a warning and disable it).
+    /// backends that support runtime retuning (`rkmpp`, `v4l2-m2m`, `cedar`,
+    /// and `axera`; others log a warning and disable it).
     ///
     /// Three self-describing forms:
     /// - absent: enabled; the floor is the lowest tier's bitrate when
@@ -509,6 +509,7 @@ impl SourceSpec {
         let codec_str = encoder.codec.to_ascii_lowercase();
         let is_rkmpp = encoder.backend.eq_ignore_ascii_case("rkmpp");
         let is_cedar = encoder.backend.eq_ignore_ascii_case("cedar");
+        let is_axera = encoder.backend.eq_ignore_ascii_case("axera");
 
         if is_rkmpp && !matches!(codec_str.as_str(), "h264" | "h265" | "hevc") {
             anyhow::bail!(
@@ -522,14 +523,19 @@ impl SourceSpec {
                 encoder.codec
             );
         }
+        if is_axera && !matches!(codec_str.as_str(), "h264" | "h265" | "hevc") {
+            anyhow::bail!(
+                "encoder backend 'axera' supports only h264 and h265, got '{}'",
+                encoder.codec
+            );
+        }
 
         // Resolve profile_idc / level_idc / tier_flag per codec.
         // Rust is the sole parsing layer; C++ receives numeric values directly.
-        // rkmpp passes them to the encoder; cedar does too (the cedar VE
-        // profile/level enums share the profile_idc/level_idc numbering), and
-        // every backend needs the H.265 numerics for the SDP fmtp line.
+        // rkmpp, cedar, and axera pass them to the encoder, and every backend
+        // needs the H.265 numerics for the SDP fmtp line.
         let (profile_idc, level_idc, tier_flag) = match codec_str.as_str() {
-            "h264" if is_rkmpp || is_cedar => {
+            "h264" if is_rkmpp || is_cedar || is_axera => {
                 let (pidc, lidc) = encoder.h264_profile_level_id()?;
                 if is_cedar && pidc != 100 {
                     // The A733 cedar VE emits a stream whose slices do not match
@@ -678,13 +684,13 @@ impl SourceSpec {
                         .capture
                         .as_ref()
                         .is_some_and(|c| c.backend.eq_ignore_ascii_case("isp-mpp"))
-                        || self
-                            .encoder
-                            .as_ref()
-                            .is_some_and(|e| e.backend.eq_ignore_ascii_case("cedar"));
+                        || self.encoder.as_ref().is_some_and(|e| {
+                            e.backend.eq_ignore_ascii_case("cedar")
+                                || e.backend.eq_ignore_ascii_case("axera")
+                        });
                     if requires_even && ((w & 1) != 0 || (h & 1) != 0) {
                         anyhow::bail!(
-                            "tier '{}': capture.width/height must be even for isp-mpp/cedar, got {}x{}",
+                            "tier '{}': capture.width/height must be even for isp-mpp/cedar/axera, got {}x{}",
                             tier.name,
                             w,
                             h
@@ -804,11 +810,13 @@ impl SourceSpec {
         if capture.width == 0 || capture.height == 0 {
             anyhow::bail!("capture width/height must be non-zero");
         }
-        if (backend == "isp-mpp" || encoder.backend.eq_ignore_ascii_case("cedar"))
+        if (backend == "isp-mpp"
+            || encoder.backend.eq_ignore_ascii_case("cedar")
+            || encoder.backend.eq_ignore_ascii_case("axera"))
             && ((capture.width & 1) != 0 || (capture.height & 1) != 0)
         {
             anyhow::bail!(
-                "capture.width/height must be even for isp-mpp/cedar, got {}x{}",
+                "capture.width/height must be even for isp-mpp/cedar/axera, got {}x{}",
                 capture.width,
                 capture.height
             );
@@ -851,9 +859,10 @@ impl SourceSpec {
             && encoder_backend != "rdk"
             && encoder_backend != "rkmpp"
             && encoder_backend != "cedar"
+            && encoder_backend != "axera"
         {
             anyhow::bail!(
-                "encoder.backend must be 'v4l2-m2m', 'rdk', 'rkmpp', or 'cedar', got '{}'",
+                "encoder.backend must be 'v4l2-m2m', 'rdk', 'rkmpp', 'cedar', or 'axera', got '{}'",
                 encoder.backend
             );
         }
@@ -2726,6 +2735,115 @@ mod tests {
         let mut spec = cedar_spec();
         spec.encoder.as_mut().unwrap().codec = "vp9".into();
         assert!(spec.validate().is_err());
+    }
+
+    fn axera_spec() -> SourceSpec {
+        SourceSpec {
+            stream_id: "axera-cam".into(),
+            capture: Some(CaptureSpec {
+                backend: "mock".into(),
+                device: None,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                pixel_format: "nv12".into(),
+                prefer_dmabuf: false,
+                hflip: false,
+                vflip: false,
+                ve_online: false,
+                ve_online_share_buf_num: None,
+                pattern: Some("smpte75".into()),
+            }),
+            encoder: Some(EncoderSpec {
+                backend: "axera".into(),
+                codec: "h264".into(),
+                bitrate: 4_000_000,
+                profile: "4d0033".into(), // Main Level 5.1
+                level: None,
+                tier: None,
+                gop: 60,
+                bitrate_mode: Some("cbr".into()),
+                prefer_dmabuf: false,
+                online_channel: false,
+                online_sensor_id: None,
+                online_bk_id: None,
+                online_share_buf_num: None,
+                adaptive: None,
+            }),
+            audio_capture: None,
+            audio_encoder: None,
+            output: OutputSpec::default(),
+            tiers: vec![],
+        }
+    }
+
+    #[test]
+    fn test_source_spec_validate_axera_ok() {
+        assert!(axera_spec().validate().is_ok());
+
+        let mut spec = axera_spec();
+        spec.encoder.as_mut().unwrap().profile = "420028".into(); // Baseline
+        assert!(spec.validate().is_ok());
+
+        spec.encoder.as_mut().unwrap().profile = "640033".into(); // High
+        spec.encoder.as_mut().unwrap().bitrate_mode = Some("vbr".into());
+        assert!(spec.validate().is_ok());
+    }
+
+    #[test]
+    fn test_axera_rejects_odd_dimensions_and_bad_codec() {
+        let mut spec = axera_spec();
+        spec.capture.as_mut().unwrap().width = 1921;
+        assert!(spec.validate().is_err());
+
+        let mut spec = axera_spec();
+        spec.tiers.push(TierSpec {
+            name: "odd".into(),
+            capture: TierCaptureSpec {
+                width: Some(1280),
+                height: Some(721),
+                fps: None,
+            },
+            encoder: TierEncoderSpec::default(),
+        });
+        assert!(spec.validate().is_err());
+
+        let mut spec = axera_spec();
+        spec.encoder.as_mut().unwrap().codec = "av1".into();
+        assert!(spec.validate().is_err());
+    }
+
+    #[test]
+    #[cfg(feature = "native-source")]
+    fn test_to_native_params_axera_h264() {
+        let params = axera_spec().to_native_params().unwrap().unwrap();
+        assert_eq!(params.capture_backend, "mock");
+        assert_eq!(params.capture_pixel_format, 1); // nv12
+        assert_eq!(params.encoder_backend, "axera");
+        assert_eq!(params.codec, 100); // h264
+        assert_eq!(params.profile, "4d0033");
+        assert_eq!(params.profile_idc, 77); // Main
+        assert_eq!(params.level_idc, 51); // Level 5.1
+        assert_eq!(params.bitrate_mode, 2); // CBR
+    }
+
+    #[test]
+    #[cfg(feature = "native-source")]
+    fn test_to_native_params_axera_h265() {
+        let mut spec = axera_spec();
+        spec.encoder.as_mut().unwrap().codec = "h265".into();
+        spec.encoder.as_mut().unwrap().profile = "main".into();
+        spec.encoder.as_mut().unwrap().level = Some("5.1".into());
+        spec.encoder.as_mut().unwrap().bitrate_mode = Some("vbr".into());
+        assert!(spec.validate().is_ok());
+        let params = spec.to_native_params().unwrap().unwrap();
+        assert_eq!(params.encoder_backend, "axera");
+        assert_eq!(params.codec, 101); // h265
+        assert_eq!(params.profile_idc, 1); // Main
+        assert_eq!(params.level_idc, 153); // Level 5.1
+        assert_eq!(params.tier_flag, 0);
+        assert_eq!(params.bitrate_mode, 1); // VBR
+        assert!(params.profile.is_empty());
     }
 
     #[test]

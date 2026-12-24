@@ -27,6 +27,7 @@ const NAME: &str = "liveman";
     "encoder-rdk",
     "encoder-rkmpp",
     "encoder-cedar",
+    "encoder-axera",
     "encoder-opus",
     "capture-alsa",
     "native-rpi",
@@ -34,6 +35,7 @@ const NAME: &str = "liveman";
     "native-rdk",
     "native-rkmpp",
     "native-cedar",
+    "native-axera",
 ))]
 struct Args {
     /// Set config file path

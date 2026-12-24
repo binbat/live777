@@ -230,7 +230,7 @@ pixel_format = "nv12"
                          # checkers / gradient / zone-plate
 
 [stream.encoder-test.sources.encoder]
-backend = "v4l2-m2m"     # or "rkmpp" / "cedar" / "rdk"
+backend = "v4l2-m2m"     # or "rkmpp" / "cedar" / "rdk" / "axera"
 codec = "h264"
 bitrate = 2_000_000
 profile = "640028"
@@ -445,7 +445,7 @@ internals.
 | Layer | Value |
 |-------|-------|
 | `capture.backend` | `"libcamera"`, `"v4l2"`, `"mock"` |
-| `encoder.backend` | `"v4l2-m2m"`, `"rdk"`, `"rkmpp"`, `"cedar"` |
+| `encoder.backend` | `"v4l2-m2m"`, `"rdk"`, `"rkmpp"`, `"cedar"`, `"axera"` |
 
 ### pixel_format values
 
@@ -491,6 +491,7 @@ presets.  All backend features imply `native-source`, which in turn enables
 | `encoder-rdk` | Horizon RDK X5 hardware encoder |
 | `encoder-rkmpp` | Rockchip MPP hardware encoder (aarch64 only) |
 | `encoder-cedar` | Allwinner cedar VE hardware encoder (`libcedarc` shared-lib API, e.g. A733/sun60iw2; `libcedarc_mpp` async/online API, e.g. V861/sun252iw1 — auto-detected from `vencoder.h`) |
+| `encoder-axera` | Axera MSP VENC hardware encoder (AX620Q / AX620E / AX630C / AX650N; H.264 + H.265, CBR/VBR, runtime bitrate retuning) |
 | `encoder-opus` | Opus audio encoder (pure-Rust `opus-rs`; pairs with the `sine` test-tone or an ALSA microphone) |
 
 ### Platform presets
@@ -502,6 +503,7 @@ presets.  All backend features imply `native-source`, which in turn enables
 | `native-rdk` | `capture-v4l2, encoder-rdk` |
 | `native-rkmpp` | `capture-v4l2, encoder-rkmpp` |
 | `native-cedar` | `capture-v4l2, encoder-cedar` (Allwinner A733; also compiles AWIspApi ISP hooks into the V4L2 capture path) |
+| `native-axera` | `capture-v4l2, encoder-axera` (Axera MSP SoCs: AX620Q, AX620E, AX630C, AX650N) |
 
 No additional `--features source` is needed — presets include autostart.
 
@@ -631,6 +633,31 @@ cargo +nightly build --target riscv64gc-unknown-linux-musl \
 
 On the board, deploy the sensor's ISP tuning binary to `/tmp/isp_test/color/isp_param_config.bin` if overriding the built-in `ov13850_mipi_isp610` fallback. Pair `capture.ve_online = true` with `encoder.online_channel = true` for the zero-copy VI→VE online channel (see the config example below).
 
+### Axera AX620Q / AX620E (Axera Pi Zero)
+
+Axera SoCs use the MSP VENC userspace library (`libax_venc.so` + `libax_sys.so`) for hardware H.264 and H.265 encoding (`encoder.backend = "axera"`). On 32-bit uClibc boards such as Axera Pi Zero (AX620Q), stage the flat MSP sysroot with `livehal/native-pipeline/axera/build-ax620q-sysroot.sh` and cross-build with nightly `-Zbuild-std=std,panic_abort`:
+
+```bash
+./livehal/native-pipeline/axera/build-ax620q-sysroot.sh \
+  /path/to/ax620q_bsp_sdk/msp/out/arm_uclibc /path/to/ax620q-sysroot \
+  /path/to/board-opt-lib
+
+TC=/path/to/arm-AX620E-linux-uclibcgnueabihf/bin
+export PATH="$TC:$PATH"
+export AXERA_SYSROOT=/path/to/ax620q-sysroot
+export CC_armv7_unknown_linux_uclibceabihf="$TC/arm-AX620E-linux-uclibcgnueabihf-gcc"
+export CXX_armv7_unknown_linux_uclibceabihf="$TC/arm-AX620E-linux-uclibcgnueabihf-g++"
+export AR_armv7_unknown_linux_uclibceabihf="$TC/arm-AX620E-linux-uclibcgnueabihf-ar"
+export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_UCLIBCEABIHF_LINKER="$TC/arm-AX620E-linux-uclibcgnueabihf-gcc"
+export RUSTFLAGS="-C link-arg=-Wl,-rpath,/opt/lib"
+
+cargo +nightly build --target armv7-unknown-linux-uclibceabihf \
+  -Zbuild-std=std,panic_abort --release --bin live777 \
+  --no-default-features --features capture-mock,encoder-axera,rtsp,webui
+```
+
+The `axera` encoder accepts NV12 input (`pixel_format = "nv12"`), supports both `h264` (Baseline/Main/High via 6-char `profile-level-id` hex) and `h265` (`profile = "main"`), honors `bitrate_mode` (`"cbr"` default or `"vbr"`), and supports runtime bitrate retuning (`AX_VENC_SetRcParam`) for adaptive bitrate and quality tiers.
+
 ### macOS (development / check only)
 
 ```bash
@@ -648,6 +675,7 @@ cargo check --features native-rpi,webui
 | `RDK_SYSROOT` | Path to the Horizon RDK X5 SDK sysroot. **Required** when building `encoder-rdk` / `native-rdk` for aarch64. |
 | `RKMPP_SYSROOT` | Path to a sysroot containing the Rockchip MPP library and headers. Used when building `encoder-rkmpp` / `native-rkmpp` for aarch64. |
 | `SUNXI_SYSROOT` | Allwinner cedar/ISP SDK sysroot (`include/` + `lib/`). Provides headers and libraries for A733 (`aarch64`) or V861 (`riscv64`, staged with `native-pipeline/v861/build-rv64-sysroot.sh`). |
+| `AXERA_SYSROOT` | Axera MSP SDK sysroot (`include/` + `lib/`). Provides `ax_venc_api.h`, `ax_sys_api.h`, and `libax_{venc,sys,ivps,proton,engine,interpreter}.so` (staged with `native-pipeline/axera/build-ax620q-sysroot.sh`). |
 | `LIVEHAL_CXX_STDLIB` | Override the C++ standard library to link (`stdc++`, `c++`, etc.). Useful for cross-compilation toolchains. |
 | `LIVEHAL_RDK_ALLOW_UNDEFINED` | Set to `1` to allow unresolved symbols in RDK shared libraries during cross-compilation with an incomplete sysroot. |
 
@@ -662,6 +690,7 @@ The CMake backend is inferred from the enabled capture/encoder features:
 | `encoder-rkmpp` on aarch64 | `rkmpp` | `ENABLE_CAPTURE_V4L2`, `ENABLE_ENCODER_RKMPP` |
 | `encoder-cedar` + `capture-v4l2` (`libcedarc`) | `sunxi` | `ENABLE_BACKEND_SUNXI`, `ENABLE_CAPTURE_V4L2`, `ENABLE_ENCODER_CEDAR` |
 | `capture-isp-mpp` / `encoder-cedar` (`libcedarc_mpp`) | `sunxi` | `ENABLE_CAPTURE_ISP_MPP`, `ENABLE_ENCODER_CEDAR` |
+| `encoder-axera` | `axera` | `ENABLE_ENCODER_AXERA` (+ `ENABLE_CAPTURE_V4L2` / `ENABLE_CAPTURE_MOCK`) |
 | `capture-v4l2` / `encoder-v4l2-m2m` | `generic-v4l2` | `ENABLE_CAPTURE_V4L2`, `ENABLE_ENCODER_V4L2_M2M` |
 | `capture-mock` (no platform encoder selected) | `generic-v4l2` | `ENABLE_CAPTURE_MOCK` |
 
@@ -669,7 +698,7 @@ The CMake backend is inferred from the enabled capture/encoder features:
 
 When no `capture-*` feature is enabled, CMake is skipped entirely. Encoder-only features do **not** trigger a CMake build — the SourcePipeline requires a capture backend.
 
-`capture-libcamera` is mutually exclusive with `encoder-rdk`, `encoder-rkmpp`, `encoder-cedar`, and `capture-isp-mpp`. If enabled together, the incompatible feature is ignored with a build warning and the `rpi` (libcamera) backend is selected.
+`capture-libcamera` is mutually exclusive with `encoder-rdk`, `encoder-rkmpp`, `encoder-cedar`, `encoder-axera`, and `capture-isp-mpp`. If enabled together, the incompatible feature is ignored with a build warning and the `rpi` (libcamera) backend is selected.
 
 ## Config examples
 

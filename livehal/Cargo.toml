@@ -43,6 +43,7 @@ encoder-v4l2-m2m = []
 encoder-rdk = []
 encoder-rkmpp = []
 encoder-cedar = []
+encoder-axera = []
 
 # --- audio (pure Rust) ---
 encoder-opus = ["dep:opus-rs", "dep:tracing"]

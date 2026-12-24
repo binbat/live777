@@ -147,6 +147,7 @@ encoder-v4l2-m2m = ["native-source", "livehal/encoder-v4l2-m2m"]
 encoder-rdk = ["native-source", "livehal/encoder-rdk"]
 encoder-rkmpp = ["native-source", "livehal/encoder-rkmpp"]
 encoder-cedar = ["native-source", "livehal/encoder-cedar"]
+encoder-axera = ["native-source", "livehal/encoder-axera"]
 
 # Audio (pure-Rust Opus encode in livehal; pairs with the `sine` capture or
 # an ALSA microphone via capture-alsa)
@@ -165,6 +166,8 @@ native-rkmpp = ["capture-v4l2", "encoder-rkmpp"]
 # native-cedar: Allwinner A733 / sun60iw2 (Orange Pi Zero 3W) — V4L2 capture +
 # cedar VE encoder (preset named after the encoder, mirroring native-rkmpp).
 native-cedar = ["capture-v4l2", "encoder-cedar"]
+# native-axera: Axera MSP boards (AX620Q, AX620E, AX630C, AX650N) — V4L2 capture + Axera VENC.
+native-axera = ["capture-v4l2", "encoder-axera"]
 
 [dev-dependencies]
 tempfile = "3.26"
