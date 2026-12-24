@@ -37,8 +37,8 @@ capture-mock = []
 # Allwinner isp-mpp (libAWIspApi/libisp) VIN capture (e.g. V861 / sun252iw1;
 # needs the static sysroot — see native-pipeline/v861/build-rv64-sysroot.sh)
 capture-isp-mpp = []
-# Axera MSP MIPI VIN -> minimal 1-channel IVPS capture backend (AX620Q / AX620E;
-# pairs with encoder-axera via AX_SYS_Link zero-copy online channel).
+# Axera MSP MIPI VIN zero-copy capture backend (AX620Q / AX620E; bypasses IVPS
+# and passes VIN CMM blocks directly to encoder-axera via prefer_dmabuf = true).
 capture-axera = []
 
 # --- encoder backends (C++ native-pipeline) ---

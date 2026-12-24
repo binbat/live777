@@ -1,16 +1,19 @@
-//! Axera MSP MIPI VIN -> minimal single-channel IVPS capture backend
-//! (AX620Q / AX620E; Scheme A hardware zero-copy).
+//! Axera MSP MIPI VIN zero-copy capture backend (AX620Q / AX620E; Scheme B).
 //!
-//! AX620Q's `ax_proton` ISP firmware requires an online `IVPS/VPP` stage
-//! downstream of `VIN` when running in `AX_VIN_DEV_ONLINE` + `LOW_MEM` mode.
-//! Compared to stock FRTDemo (which runs TDP + GDC/VPP + 3 IVPS channels +
-//! an extra VENC1 channel + grp_in_fifo_depth=2), this backend builds the
-//! minimal single-channel pipeline:
-//!   SC200AI (MIPI_RAW, online) -> VIN(0,0) -> IVPS(0,0: VPP+SCL, grp_in=1)
-//!     -> AX_SYS_Link -> VENC(0, chn, AX_LINK_MODE)
+//! Bypasses `IVPS` entirely (`AX_IVPS_*` / `TDP` / `GDC` / `grp_in` queue are
+//! never initialized) and hands VIN-owned CMM NV12 blocks straight to
+//! `encoder-axera` via `RawFrame::native_frame`:
+//!   SC200AI (MIPI_RAW) -> VIN(0,0, low_mem, depth=1, FRAME_MODE_OFF)
+//!     -> AX_VIN_GetYuvFrame -> AX_VENC_SendFrame (zero CPU copy)
+//!     -> AX_VIN_ReleaseYuvFrame
 //!
-//! No unused IVPS Chn1/Chn2, no OSD TDP pass, and zero CPU frame copies.
-//! Pair with `encoder.backend = "axera"` and `encoder.online_channel = true`.
+//! Select `dev_mode` via `capture.device`:
+//!   - `""` or `"sc200ai"`        -> SC200AI, `AX_VIN_DEV_ONLINE` (default, lower CMM use)
+//!   - `"sc200ai:offline"`        -> SC200AI, `AX_VIN_DEV_OFFLINE` (slightly lower median G2G)
+//!   - `"/path/libsns.so:symbol"` -> custom sensor shared object (`AX_VIN_DEV_ONLINE`)
+//!
+//! Pair with `encoder.backend = "axera"` and `prefer_dmabuf = true` on both
+//! sides so `encoder-axera` skips allocating an unused user CMM input pool.
 //!
 //! Compiled with the real MSP implementation when `AXERA_HAS_CAPTURE_SDK` is
 //! defined by CMake; otherwise compiles a host-safe stub.
@@ -37,7 +40,6 @@ extern "C" {
 #include "ax_global_type.h"
 #include "ax_isp_3a_api.h"
 #include "ax_isp_api.h"
-#include "ax_ivps_api.h"
 #include "ax_mipi_rx_api.h"
 #include "ax_pool_type.h"
 #include "ax_sensor_struct.h"
@@ -59,14 +61,16 @@ struct SensorPreset {
     AX_U32 data_rate_mbps = 800;
     AX_U32 setting_index = 10;
     bool is_sc200ai = true;
+    bool dev_offline = false;
 };
 
-// Parse cfg.device:
-//   "" or "sc200ai" -> SC200AI defaults (Axera Pi Zero)
-//   "/path/to/libsns_xxx.so:gSnsXxxObj" -> custom sensor library + symbol
 SensorPreset parse_sensor_preset(const std::string& device) {
     SensorPreset p;
     if (device.empty() || device == "sc200ai") {
+        return p;
+    }
+    if (device == "sc200ai:offline") {
+        p.dev_offline = true;
         return p;
     }
     const auto colon = device.find(':');
@@ -81,8 +85,8 @@ SensorPreset parse_sensor_preset(const std::string& device) {
     return p;
 }
 
-// Write an SC200AI 16-bit register directly via /dev/i2c-N with I2C_SLAVE_FORCE
-// so the settle thread uses the kernel I2C adapter lock instead of mutating
+// Write an SC200AI 16-bit register via /dev/i2c-N with I2C_SLAVE_FORCE so the
+// settle thread uses the kernel I2C adapter lock instead of mutating
 // libsns_sc200ai.so's internal state concurrently with the ISP AE thread.
 static bool i2c_write_reg16(uint8_t bus, uint8_t addr, uint16_t reg, uint8_t val) {
     char dev[32];
@@ -118,10 +122,11 @@ public:
             if (err) *err = "axera-capture: NV12 output only";
             return false;
         }
-        if (!cfg.ve_online) {
+        if (cfg.ve_online) {
             if (err) {
-                *err = "axera-capture: requires capture.ve_online = true paired with "
-                       "encoder.online_channel = true (AX_SYS_Link zero-copy)";
+                *err = "axera-capture: ve_online is not used on axera; "
+                       "use ve_online = false with prefer_dmabuf = true "
+                       "(zero-copy no-IVPS VIN->VENC path)";
             }
             return false;
         }
@@ -141,16 +146,7 @@ public:
         }
         sys_acquired_ = true;
 
-        // Bind VIN pipe -> IVPS group in AX_GDC_ONLINE_VPP mode (required by AX620Q
-        // firmware before starting VIN/IVPS online flow).
-        if (auto r = AX_SYS_SetVINIVPSMode(kPipeId, kIvpsGrp, AX_GDC_ONLINE_VPP);
-            r != AX_SUCCESS) {
-            fail(err, "AX_SYS_SetVINIVPSMode", r);
-            cleanup_locked();
-            return false;
-        }
-
-        // 1. Initialize VIN (low-mem online mode), MIPI RX, and IVPS.
+        // 1. Initialize VIN (low-mem mode required for 120fps without IVPS) and MIPI RX.
         if (auto r = AX_VIN_Init(); r != AX_SUCCESS) {
             fail(err, "AX_VIN_Init", r);
             cleanup_locked();
@@ -166,93 +162,13 @@ public:
         }
         mipi_inited_ = true;
 
-        if (auto r = AX_IVPS_Init(); r != AX_SUCCESS) {
-            fail(err, "AX_IVPS_Init", r);
-            cleanup_locked();
-            return false;
-        }
-        ivps_inited_ = true;
-
-        // 2. Link VIN(0,0) -> IVPS(0,0) (hardware zero-copy).
-        vin_mod_ = {AX_ID_VIN, kPipeId, AX_VIN_CHN_ID_MAIN};
-        ivps_mod_ = {AX_ID_IVPS, kIvpsGrp, kIvpsChn};
-        if (auto r = AX_SYS_Link(&vin_mod_, &ivps_mod_); r != AX_SUCCESS) {
-            fail(err, "AX_SYS_Link(VIN->IVPS)", r);
-            cleanup_locked();
-            return false;
-        }
-        vin_ivps_linked_ = true;
-
-        // 3. Minimal single-channel IVPS group (no Chn1/Chn2, no OSD TDP, grp_in=1).
-        AX_IVPS_GRP_ATTR_T gattr{};
-        gattr.nInFifoDepth = 1;
-        gattr.ePipeline = AX_IVPS_PIPELINE_DEFAULT;
-        if (auto r = AX_IVPS_CreateGrp(kIvpsGrp, &gattr); r != AX_SUCCESS) {
-            fail(err, "AX_IVPS_CreateGrp", r);
-            cleanup_locked();
-            return false;
-        }
-        ivps_grp_created_ = true;
-
-        AX_IVPS_PIPELINE_ATTR_T pattr{};
-        pattr.nOutChnNum = 1;
-        pattr.nInDebugFifoDepth = 0;
-        pattr.nOutFifoDepth[0] = 0;
-        // Group filter 0: disabled; Group filter 1: VPP (required online link for SCL).
-        pattr.tFilter[0][0].bEngage = AX_FALSE;
-        pattr.tFilter[0][0].eEngine = AX_IVPS_ENGINE_BUTT;
-
-        auto& gf1 = pattr.tFilter[0][1];
-        gf1.bEngage = AX_TRUE;
-        gf1.eEngine = AX_IVPS_ENGINE_VPP;
-        gf1.nDstPicWidth = static_cast<AX_U16>(width_);
-        gf1.nDstPicHeight = static_cast<AX_U16>(height_);
-        gf1.nDstPicStride = static_cast<AX_U16>(width_);
-        gf1.eDstPicFormat = AX_FORMAT_YUV420_SEMIPLANAR;
-        gf1.tCompressInfo = {AX_COMPRESS_MODE_NONE, 0};
-        gf1.bInplace = AX_FALSE;
-
-        // Channel 0 filter 0: SCL outputting LOSSY-4 NV12 directly to VENC via AX_SYS_Link.
-        auto& cf0 = pattr.tFilter[1][0];
-        cf0.bEngage = AX_TRUE;
-        cf0.eEngine = AX_IVPS_ENGINE_SCL;
-        cf0.tFRC = {static_cast<AX_F32>(fps_), static_cast<AX_F32>(fps_)};
-        cf0.nDstPicWidth = static_cast<AX_U16>(width_);
-        cf0.nDstPicHeight = static_cast<AX_U16>(height_);
-        cf0.nDstPicStride = static_cast<AX_U16>(width_);
-        cf0.eDstPicFormat = AX_FORMAT_YUV420_SEMIPLANAR;
-        cf0.tCompressInfo = {AX_COMPRESS_MODE_LOSSY, 4};
-        cf0.bInplace = AX_FALSE;
-        cf0.eSclType = AX_IVPS_SCL_TYPE_PHASE_FILTER;
-
-        // Channel 0 filter 1: disabled (no OSD TDP needed).
-        pattr.tFilter[1][1].bEngage = AX_FALSE;
-        pattr.tFilter[1][1].eEngine = AX_IVPS_ENGINE_BUTT;
-
-        if (auto r = AX_IVPS_SetPipelineAttr(kIvpsGrp, &pattr); r != AX_SUCCESS) {
-            fail(err, "AX_IVPS_SetPipelineAttr", r);
-            cleanup_locked();
-            return false;
-        }
-        if (auto r = AX_IVPS_EnableChn(kIvpsGrp, kIvpsChn); r != AX_SUCCESS) {
-            fail(err, "AX_IVPS_EnableChn", r);
-            cleanup_locked();
-            return false;
-        }
-        ivps_chn_enabled_ = true;
-        if (auto r = AX_IVPS_StartGrp(kIvpsGrp); r != AX_SUCCESS) {
-            fail(err, "AX_IVPS_StartGrp", r);
-            cleanup_locked();
-            return false;
-        }
-        ivps_grp_started_ = true;
-
-        // 4. Configure compact CMM common pools (sized for 1920x540 or 1920x1080).
+        // 2. Configure compact CMM common pools + required private VIN pool.
         const bool is_hd_tall = (height_ > 540u);
+        const bool use_offline = preset_.dev_offline;
         AX_POOL_FLOORPLAN_T fp{};
         fp.CommPool[0].MetaSize = 4096;
         fp.CommPool[0].BlkSize = is_hd_tall ? 2764800u : 1382400u;
-        fp.CommPool[0].BlkCnt = 2;
+        fp.CommPool[0].BlkCnt = use_offline ? 4 : 2;
         fp.CommPool[0].CacheMode = AX_POOL_CACHE_MODE_NONCACHE;
         std::snprintf(reinterpret_cast<char*>(fp.CommPool[0].PartitionName),
                       sizeof(fp.CommPool[0].PartitionName), "anonymous");
@@ -276,7 +192,7 @@ public:
         }
         pool_inited_ = true;
 
-        // Private VIN pool required in AX_VIN_LOW_MEM_ENABLE mode (matches FRTDemo).
+        // Private VIN pool required in AX_VIN_LOW_MEM_ENABLE mode.
         AX_POOL_FLOORPLAN_T vin_fp{};
         vin_fp.CommPool[0].MetaSize = 4096;
         vin_fp.CommPool[0].BlkSize = is_hd_tall ? 2764832u : 1382432u;
@@ -290,7 +206,7 @@ public:
             return false;
         }
 
-        // 5. Load sensor shared object via dlopen.
+        // 3. Load sensor shared object via dlopen.
         sns_dl_ = dlopen(preset_.lib_path.c_str(), RTLD_LAZY);
         if (!sns_dl_) {
             if (err) {
@@ -309,7 +225,7 @@ public:
             return false;
         }
 
-        // 6. Open sensor clock, reset, and configure MIPI RX (2-lane DPHY 800 Mbps).
+        // 4. Open sensor clock, reset, and configure MIPI RX (2-lane DPHY 800 Mbps).
         if (auto r = AX_ISP_OpenSnsClk(kClkId, AX_SNS_CLK_24M); r != AX_SUCCESS) {
             fail(err, "AX_ISP_OpenSnsClk", r);
             cleanup_locked();
@@ -354,9 +270,9 @@ public:
         }
         mipi_started_ = true;
 
-        // 7. Create VIN device & pipe (exact parameters verified against frtdemo_120).
+        // 5. Create VIN device & pipe (verified against AX620Q FRTDemo).
         AX_VIN_DEV_ATTR_T dev{};
-        dev.eDevMode = AX_VIN_DEV_ONLINE;
+        dev.eDevMode = use_offline ? AX_VIN_DEV_OFFLINE : AX_VIN_DEV_ONLINE;
         dev.eDevWorkMode = AX_VIN_DEV_WORK_MODE_1MULTIPLEX;
         dev.bImgDataEnable = AX_TRUE;
         dev.bNonImgDataEnable = AX_FALSE;
@@ -365,10 +281,11 @@ public:
         dev.eBayerPattern = AX_BP_RGGB;
         dev.ePixelFmt = AX_FORMAT_BAYER_RAW_10BPP_PACKED;
         dev.tDevImgRgn[0] = {0, 0, width_, height_};
-        dev.nWidthStride[0] = 0;
+        dev.nWidthStride[0] = use_offline ? width_ : 0;
         dev.eSnsOutputMode = AX_SNS_NORMAL;
         dev.tFrameRateCtrl = {0.0f, 0.0f};
-        dev.tCompressInfo = {AX_COMPRESS_MODE_NONE, 0};
+        dev.tCompressInfo = use_offline ? AX_FRAME_COMPRESS_INFO_T{AX_COMPRESS_MODE_LOSSY, 4}
+                                        : AX_FRAME_COMPRESS_INFO_T{AX_COMPRESS_MODE_NONE, 0};
         dev.tMipiIntfAttr.szImgVc[0] = 0;
         dev.tMipiIntfAttr.szImgDt[0] = 0x2b;
         dev.tMipiIntfAttr.szInfoVc[0] = 0x1f;
@@ -419,7 +336,6 @@ public:
             cleanup_locked();
             return false;
         }
-        // Only IFE source is set (verified against frtdemo_120).
         if (auto r = AX_VIN_SetPipeFrameSource(kPipeId, AX_VIN_FRAME_SOURCE_ID_IFE,
                                                AX_VIN_FRAME_SOURCE_TYPE_DEV);
             r != AX_SUCCESS) {
@@ -427,8 +343,14 @@ public:
             cleanup_locked();
             return false;
         }
+        if (use_offline) {
+            AX_VIN_SetPipeFrameSource(kPipeId, AX_VIN_FRAME_SOURCE_ID_ITP,
+                                      AX_VIN_FRAME_SOURCE_TYPE_DEV);
+            AX_VIN_SetPipeFrameSource(kPipeId, AX_VIN_FRAME_SOURCE_ID_YUV,
+                                      AX_VIN_FRAME_SOURCE_TYPE_DEV);
+        }
 
-        // 8. Register sensor, set mode (1920x1080@fps idx=10) BEFORE AX_ISP_Create,
+        // 6. Register sensor, set mode (1920x1080@fps idx=10) BEFORE AX_ISP_Create,
         //    then register AE/AWB and open ISP.
         if (auto r = AX_ISP_RegisterSensor(kPipeId, sns_); r != AX_SUCCESS) {
             fail(err, "AX_ISP_RegisterSensor", r);
@@ -508,13 +430,14 @@ public:
         }
         isp_opened_ = true;
 
-        // 9. Configure VIN channel 0 AFTER AX_ISP_Open (verified against frtdemo_120).
+        // 7. Configure VIN channel 0 AFTER AX_ISP_Open for direct GetYuvFrame
+        //    (depth=1 + FRAME_MODE_OFF bypasses IVPS with lowest latency).
         AX_VIN_CHN_ATTR_T cattr{};
         cattr.nWidth = width_;
         cattr.nHeight = height_;
         cattr.nWidthStride = width_;
         cattr.eImgFormat = AX_FORMAT_YUV420_SEMIPLANAR;
-        cattr.nDepth = 0;
+        cattr.nDepth = 1;
         cattr.tCompressInfo = {AX_COMPRESS_MODE_LOSSY, 4};
         cattr.tFrameRateCtrl = {static_cast<AX_F32>(fps_), static_cast<AX_F32>(fps_)};
         if (auto r = AX_VIN_SetChnAttr(kPipeId, AX_VIN_CHN_ID_MAIN, &cattr); r != AX_SUCCESS) {
@@ -522,7 +445,7 @@ public:
             cleanup_locked();
             return false;
         }
-        if (auto r = AX_VIN_SetChnFrameMode(kPipeId, AX_VIN_CHN_ID_MAIN, AX_VIN_FRAME_MODE_RING);
+        if (auto r = AX_VIN_SetChnFrameMode(kPipeId, AX_VIN_CHN_ID_MAIN, AX_VIN_FRAME_MODE_OFF);
             r != AX_SUCCESS) {
             fail(err, "AX_VIN_SetChnFrameMode", r);
             cleanup_locked();
@@ -531,13 +454,12 @@ public:
 
         initialised_ = true;
         std::fprintf(stderr,
-                     "[AxeraCapture] initialised %ux%u@%ufps (online VIN->IVPS[1chn,grp_in=1]->VENC link)\n",
-                     width_, height_, fps_);
+                     "[AxeraCapture] initialised %ux%u@%ufps (no-IVPS %s VIN->VENC zero-copy)\n",
+                     width_, height_, fps_, use_offline ? "OFFLINE" : "ONLINE");
         return true;
     }
 
     bool start(CaptureFrameCallback cb, std::string* err) override {
-        (void)cb;
         std::lock_guard<std::mutex> lock(api_mutex_);
         if (!initialised_) {
             if (err) *err = "axera-capture: not initialised";
@@ -546,6 +468,7 @@ public:
         if (running_.load()) {
             return true;
         }
+        frame_cb_ = std::move(cb);
 
         if (auto r = AX_VIN_EnableChn(kPipeId, AX_VIN_CHN_ID_MAIN); r != AX_SUCCESS) {
             fail(err, "AX_VIN_EnableChn", r);
@@ -578,8 +501,9 @@ public:
         isp_streaming_ = true;
 
         running_.store(true);
+        capture_thread_ = std::thread(&AxeraCapture::capture_loop, this);
 
-        // Apply SC200AI ROI / VTS register overrides via /dev/i2c-N (mirrors start-qbfpv.sh).
+        // Apply SC200AI ROI / VTS register overrides via /dev/i2c-N.
         if (preset_.is_sc200ai) {
             const uint8_t bus = preset_.i2c_dev;
             const uint8_t addr = preset_.i2c_addr;
@@ -620,25 +544,27 @@ public:
     void stop() override {
         settle_stop_.store(true);
         running_.store(false);
+        if (capture_thread_.joinable()) {
+            capture_thread_.join();
+        }
         if (settle_thread_.joinable()) {
             settle_thread_.join();
         }
         std::lock_guard<std::mutex> lock(api_mutex_);
+        frame_cb_ = nullptr;
         cleanup_locked();
     }
 
     bool isRunning() const override { return running_.load(); }
     RawPixelFormat outputFormat() const override { return RawPixelFormat::Nv12; }
     std::pair<uint32_t, uint32_t> negotiatedSize() const override { return {width_, height_}; }
-    bool emitsDmabufFrames() const override { return false; }
+    bool emitsDmabufFrames() const override { return true; }
 
 private:
     static constexpr AX_U8 kDevId = 0;
     static constexpr AX_U8 kPipeId = 0;
     static constexpr AX_U8 kClkId = 0;
     static constexpr AX_U8 kMipiId = 0;
-    static constexpr IVPS_GRP kIvpsGrp = 0;
-    static constexpr IVPS_CHN kIvpsChn = 0;
 
     static void fail(std::string* err, const char* op, AX_S32 rc) {
         if (err) {
@@ -646,6 +572,35 @@ private:
             std::snprintf(buf, sizeof(buf), "axera-capture: %s failed (0x%x)", op,
                           static_cast<unsigned>(rc));
             *err = buf;
+        }
+    }
+
+    void capture_loop() {
+        uint64_t seq = 0;
+        while (running_.load()) {
+            AX_IMG_INFO_T img{};
+            const AX_S32 rc = AX_VIN_GetYuvFrame(kPipeId, AX_VIN_CHN_ID_MAIN, &img, 200);
+            if (rc != AX_SUCCESS) {
+                continue;
+            }
+            if (running_.load() && frame_cb_) {
+                const auto& vf = img.tFrameInfo.stVFrame;
+                RawFrame rf{};
+                rf.kind = BufferKind::DmaBuf;
+                rf.format = RawPixelFormat::Nv12;
+                rf.width = vf.u32Width;
+                rf.height = vf.u32Height;
+                rf.pts_us = vf.u64PTS;
+                rf.seq = ++seq;
+                rf.plane_count = 2;
+                rf.planes[0].stride = vf.u32PicStride[0];
+                rf.planes[0].dma_fd = -1;
+                rf.planes[1].stride = vf.u32PicStride[1];
+                rf.planes[1].dma_fd = -1;
+                rf.native_frame = &img.tFrameInfo;
+                frame_cb_(rf);
+            }
+            AX_VIN_ReleaseYuvFrame(kPipeId, AX_VIN_CHN_ID_MAIN, &img);
         }
     }
 
@@ -708,26 +663,6 @@ private:
             AX_ISP_CloseSnsClk(kClkId);
             sns_clk_open_ = false;
         }
-        if (vin_ivps_linked_) {
-            AX_SYS_UnLink(&vin_mod_, &ivps_mod_);
-            vin_ivps_linked_ = false;
-        }
-        if (ivps_grp_started_) {
-            AX_IVPS_StopGrp(kIvpsGrp);
-            ivps_grp_started_ = false;
-        }
-        if (ivps_chn_enabled_) {
-            AX_IVPS_DisableChn(kIvpsGrp, kIvpsChn);
-            ivps_chn_enabled_ = false;
-        }
-        if (ivps_grp_created_) {
-            AX_IVPS_DestoryGrp(kIvpsGrp);
-            ivps_grp_created_ = false;
-        }
-        if (ivps_inited_) {
-            AX_IVPS_Deinit();
-            ivps_inited_ = false;
-        }
         if (mipi_inited_) {
             AX_MIPI_RX_DeInit();
             mipi_inited_ = false;
@@ -755,7 +690,9 @@ private:
     std::mutex api_mutex_;
     std::atomic<bool> running_{false};
     std::atomic<bool> settle_stop_{false};
+    std::thread capture_thread_;
     std::thread settle_thread_;
+    CaptureFrameCallback frame_cb_;
 
     uint32_t width_ = 0;
     uint32_t height_ = 0;
@@ -764,18 +701,11 @@ private:
 
     void* sns_dl_ = nullptr;
     AX_SENSOR_REGISTER_FUNC_T* sns_ = nullptr;
-    AX_MOD_INFO_T vin_mod_{};
-    AX_MOD_INFO_T ivps_mod_{};
 
     bool initialised_ = false;
     bool sys_acquired_ = false;
     bool vin_inited_ = false;
     bool mipi_inited_ = false;
-    bool ivps_inited_ = false;
-    bool vin_ivps_linked_ = false;
-    bool ivps_grp_created_ = false;
-    bool ivps_chn_enabled_ = false;
-    bool ivps_grp_started_ = false;
     bool pool_inited_ = false;
     bool sns_clk_open_ = false;
     bool mipi_started_ = false;

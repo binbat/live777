@@ -278,8 +278,7 @@ const ISP_MPP_ALGO_LIBS: &[&str] = &[
 
 const AXERA_VENC_REQUIRED_LIBS: &[&str] = &["ax_venc", "ax_sys"];
 const AXERA_VENC_OPTIONAL_LIBS: &[&str] = &["ax_ivps", "ax_proton", "ax_engine", "ax_interpreter"];
-const AXERA_CAPTURE_REQUIRED_LIBS: &[&str] =
-    &["ax_proton", "ax_mipi", "ax_ivps", "ax_ae", "ax_awb", "ax_sys"];
+const AXERA_CAPTURE_REQUIRED_LIBS: &[&str] = &["ax_proton", "ax_mipi", "ax_ae", "ax_awb", "ax_sys"];
 const AXERA_CAPTURE_OPTIONAL_LIBS: &[&str] = &["ax_af", "ax_engine", "ax_interpreter"];
 
 fn main() {
@@ -889,7 +888,6 @@ fn build_native_pipeline() -> bool {
     let axera_has_capture_sysroot = axera_sysroot_dir.as_ref().is_some_and(|s| {
         s.join("include/ax_vin_api.h").exists()
             && s.join("include/ax_mipi_rx_api.h").exists()
-            && s.join("include/ax_ivps_api.h").exists()
             && AXERA_CAPTURE_REQUIRED_LIBS
                 .iter()
                 .all(|lib| s.join(format!("lib/lib{lib}.so")).exists())

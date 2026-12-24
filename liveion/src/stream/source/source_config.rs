@@ -892,10 +892,8 @@ impl SourceSpec {
         // configured as a matched pair — the VI side pushes frames into the
         // CSIC BK write-back buffer and the VE side reads them by physical
         // address; either half alone streams nothing.
-        if capture.ve_online && backend != "isp-mpp" && backend != "axera" {
-            anyhow::bail!(
-                "capture.ve_online is supported only by the isp-mpp and axera capture backends"
-            );
+        if capture.ve_online && backend != "isp-mpp" {
+            anyhow::bail!("capture.ve_online is supported only by the isp-mpp capture backend");
         }
         if let Some(n) = capture.ve_online_share_buf_num {
             if !capture.ve_online {
@@ -906,20 +904,14 @@ impl SourceSpec {
             }
         }
         if encoder.online_channel {
-            if encoder_backend != "cedar" && encoder_backend != "axera" {
+            if encoder_backend != "cedar" {
                 anyhow::bail!(
-                    "encoder.online_channel is supported only by the cedar and axera encoder backends"
+                    "encoder.online_channel is supported only by the cedar encoder backend"
                 );
             }
-            if encoder_backend == "cedar" && (backend != "isp-mpp" || !capture.ve_online) {
+            if backend != "isp-mpp" || !capture.ve_online {
                 anyhow::bail!(
                     "encoder.online_channel requires capture.backend = \"isp-mpp\" \
-                     with capture.ve_online = true"
-                );
-            }
-            if encoder_backend == "axera" && (backend != "axera" || !capture.ve_online) {
-                anyhow::bail!(
-                    "encoder.online_channel on axera requires capture.backend = \"axera\" \
                      with capture.ve_online = true"
                 );
             }
@@ -2878,6 +2870,26 @@ mod tests {
         assert_eq!(params.tier_flag, 0);
         assert_eq!(params.bitrate_mode, 1); // VBR
         assert!(params.profile.is_empty());
+    }
+
+    #[test]
+    fn test_axera_capture_zero_copy_and_rejects_online_link() {
+        let mut spec = axera_spec();
+        let cap = spec.capture.as_mut().unwrap();
+        cap.backend = "axera".into();
+        cap.device = None;
+        cap.pattern = None;
+        cap.prefer_dmabuf = true;
+        spec.encoder.as_mut().unwrap().prefer_dmabuf = true;
+        assert!(spec.validate().is_ok());
+
+        let mut bad_ve = spec.clone();
+        bad_ve.capture.as_mut().unwrap().ve_online = true;
+        assert!(bad_ve.validate().is_err());
+
+        let mut bad_enc = spec.clone();
+        bad_enc.encoder.as_mut().unwrap().online_channel = true;
+        assert!(bad_enc.validate().is_err());
     }
 
     #[test]

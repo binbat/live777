@@ -16,8 +16,10 @@
 //!   - Runtime keyframe forcing (`AX_VENC_RequestIDR`)
 //!   - Runtime bitrate retuning (`AX_VENC_GetRcParam` / `AX_VENC_SetRcParam`)
 //!     for liveion's adaptive bitrate controller and quality tiers
-//!   - Multi-channel and pipeline-rebuild safety via a ref-counted runtime
-//!     singleton that allocates free channel IDs (`0..AX_MAX_VENC_CHN_NUM`)
+//!   - Zero-copy CMM frame-handle fast path (`prefer_dmabuf = true` paired
+//!     with `capture-axera`, passing `RawFrame::native_frame` directly to
+//!     `AX_VENC_SendFrame` without IVPS or a user CMM input pool)
+//!   - CPU NV12 copy fallback via an internal CMM pool (e.g. `capture-mock`)
 //!
 //! The real SDK implementation is compiled only when `AXERA_HAS_VENC_SDK` is
 //! defined by CMake (headers + `libax_venc.so` + `libax_sys.so` found in
@@ -221,7 +223,7 @@ public:
         height_ = cfg.height;
         fps_ = cfg.fps;
         codec_ = cfg.codec;
-        online_channel_ = cfg.online_channel;
+        native_zero_copy_ = cfg.prefer_dmabuf;
         stride_ = axera_venc::aligned_stride(width_);
         blk_size_ = axera_venc::nv12_block_size(width_, height_);
         uv_offset_ = static_cast<uint64_t>(stride_) * height_;
@@ -231,9 +233,9 @@ public:
             return false;
         }
 
-        // In online_channel mode, frames flow directly from IVPS via AX_SYS_Link
-        // (zero CPU copies, no user CMM input pool needed).
-        if (!online_channel_) {
+        // In native zero-copy mode (capture-axera no-IVPS path), frames already
+        // live in CMM blocks owned by VIN — skip the user CMM input pool.
+        if (!native_zero_copy_) {
             AX_POOL_CONFIG_T pool_cfg{};
             pool_cfg.MetaSize = 0;
             pool_cfg.BlkSize = blk_size_;
@@ -278,14 +280,14 @@ public:
         attr.stVencAttr.u32PicHeightSrc = height_;
         attr.stVencAttr.u32MaxPicWidth = width_;
         attr.stVencAttr.u32MaxPicHeight = height_;
-        attr.stVencAttr.enLinkMode = online_channel_ ? AX_LINK_MODE : AX_UNLINK_MODE;
+        attr.stVencAttr.enLinkMode = AX_UNLINK_MODE;
         attr.stVencAttr.enMemSource = AX_MEMORY_SOURCE_CMM;
         const uint64_t min_buf = 512u * 1024u;
         const uint64_t calc_buf = static_cast<uint64_t>(width_) * height_ * 3u / 2u;
         attr.stVencAttr.u32BufSize = static_cast<AX_U32>(std::max(calc_buf, min_buf));
-        // On AX620Q at 120fps, depth=2 avoids the 11.7% frame drops seen at depth=1.
-        attr.stVencAttr.u8InFifoDepth = online_channel_ ? 2 : 4;
-        attr.stVencAttr.u8OutFifoDepth = online_channel_ ? 2 : 4;
+        // On AX620Q at 120fps, depth=2 avoids the frame drops seen at depth=1.
+        attr.stVencAttr.u8InFifoDepth = native_zero_copy_ ? 2 : 4;
+        attr.stVencAttr.u8OutFifoDepth = native_zero_copy_ ? 2 : 4;
         attr.stVencAttr.s32StopWaitTime = 0;
 
         if (is_h265) {
@@ -386,7 +388,7 @@ public:
                      "[AxeraVencEncoder] initialised chn=%d %ux%u@%ufps %s %s %ukbps gop=%u%s\n",
                      chn_, width_, height_, fps_, is_h265 ? "H.265" : "H.264",
                      use_vbr ? "VBR" : "CBR", kbps, gop,
-                     online_channel_ ? " (online AX_SYS_Link)" : "");
+                     native_zero_copy_ ? " (native zero-copy CMM)" : "");
         return true;
     }
 
@@ -400,31 +402,10 @@ public:
             return true;
         }
 
-        if (online_channel_) {
-            ivps_mod_ = {AX_ID_IVPS, 0, 0};
-            venc_mod_ = {AX_ID_VENC, 0, chn_};
-            AX_S32 lret = AX_SYS_Link(&ivps_mod_, &venc_mod_);
-            if (lret != AX_SUCCESS) {
-                if (err) {
-                    char buf[96];
-                    std::snprintf(buf, sizeof(buf),
-                                  "axera: AX_SYS_Link(IVPS->VENC chn=%d) failed (0x%x)",
-                                  chn_, static_cast<unsigned>(lret));
-                    *err = buf;
-                }
-                return false;
-            }
-            ivps_linked_ = true;
-        }
-
         AX_VENC_RECV_PIC_PARAM_T recv_param{};
         recv_param.s32RecvPicNum = -1;
         AX_S32 ret = AX_VENC_StartRecvFrame(chn_, &recv_param);
         if (ret != AX_SUCCESS) {
-            if (ivps_linked_) {
-                AX_SYS_UnLink(&ivps_mod_, &venc_mod_);
-                ivps_linked_ = false;
-            }
             if (err) {
                 char buf[96];
                 std::snprintf(buf, sizeof(buf),
@@ -440,17 +421,34 @@ public:
         return true;
     }
 
-    bool isOnlineChannel() const override { return online_channel_; }
-
     bool submit(const RawFrame& frame, std::string* err) override {
         // Release any capture-side buffer handle on every return path.
         FrameReleaseGuard release_guard(frame);
-        if (online_channel_) {
-            return true;
-        }
-
         if (!running_.load()) {
             if (err) *err = "axera: encoder is not running";
+            return false;
+        }
+        // Direct zero-copy path: submit capture-owned CMM frame handle straight
+        // to VENC (AX_VENC_SendFrame takes its own block refcount, so capture
+        // can release its handle right after submit() returns).
+        if (frame.native_frame != nullptr) {
+            const auto* vf = static_cast<const AX_VIDEO_FRAME_INFO_T*>(frame.native_frame);
+            const AX_S32 ret = AX_VENC_SendFrame(chn_, vf, kSendTimeoutMs);
+            if (ret != AX_SUCCESS) {
+                if (!running_.load()) return false;
+                if (err) {
+                    char buf[96];
+                    std::snprintf(buf, sizeof(buf),
+                                  "axera: AX_VENC_SendFrame(zc chn=%d) failed (0x%x)",
+                                  chn_, static_cast<unsigned>(ret));
+                    *err = buf;
+                }
+                return false;
+            }
+            return true;
+        }
+        if (native_zero_copy_) {
+            if (err) *err = "axera: encoder expects native CMM frame handle";
             return false;
         }
         if (!axera_venc::validate_nv12_frame(frame, width_, height_, err)) {
@@ -666,10 +664,6 @@ private:
             AX_VENC_StopRecvFrame(chn_);
             recv_started_ = false;
         }
-        if (ivps_linked_) {
-            AX_SYS_UnLink(&ivps_mod_, &venc_mod_);
-            ivps_linked_ = false;
-        }
         if (chn_created_ && chn_ >= 0) {
             AX_S32 ret = AX_SUCCESS;
             for (int retry = 0; retry < 10; ++retry) {
@@ -705,10 +699,7 @@ private:
     bool pool_mapped_ = false;
     bool chn_created_ = false;
     bool recv_started_ = false;
-    bool online_channel_ = false;
-    bool ivps_linked_ = false;
-    AX_MOD_INFO_T ivps_mod_{};
-    AX_MOD_INFO_T venc_mod_{};
+    bool native_zero_copy_ = false;
 
     uint32_t width_ = 0;
     uint32_t height_ = 0;

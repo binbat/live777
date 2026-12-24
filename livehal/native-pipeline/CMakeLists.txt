@@ -334,7 +334,7 @@ endif()
 # falls back to a host-compilable stub.
 set(AXERA_VENC_REQUIRED_LIBS ax_venc ax_sys)
 set(AXERA_VENC_OPTIONAL_LIBS ax_ivps ax_proton ax_engine ax_interpreter)
-set(AXERA_CAPTURE_REQUIRED_LIBS ax_proton ax_mipi ax_ivps ax_ae ax_awb ax_sys)
+set(AXERA_CAPTURE_REQUIRED_LIBS ax_proton ax_mipi ax_ae ax_awb ax_sys)
 set(AXERA_CAPTURE_OPTIONAL_LIBS ax_af ax_engine ax_interpreter)
 set(AXERA_VENC_SDK_READY OFF)
 set(AXERA_CAPTURE_SDK_READY OFF)
@@ -366,7 +366,6 @@ if((ENABLE_ENCODER_AXERA OR ENABLE_CAPTURE_AXERA) AND DEFINED AXERA_SYSROOT)
     if(ENABLE_CAPTURE_AXERA
        AND EXISTS "${AXERA_SYSROOT}/include/ax_vin_api.h"
        AND EXISTS "${AXERA_SYSROOT}/include/ax_mipi_rx_api.h"
-       AND EXISTS "${AXERA_SYSROOT}/include/ax_ivps_api.h"
        AND EXISTS "${AXERA_SYSROOT}/include/ax_isp_api.h"
        AND EXISTS "${AXERA_SYSROOT}/include/ax_isp_3a_api.h")
         set(_missing_axcap_libs "")
@@ -385,7 +384,7 @@ if((ENABLE_ENCODER_AXERA OR ENABLE_CAPTURE_AXERA) AND DEFINED AXERA_SYSROOT)
             set(AXERA_CAPTURE_SDK_READY ON)
         endif()
     elseif(ENABLE_CAPTURE_AXERA)
-        message(WARNING "AXERA_SYSROOT missing VIN/MIPI/IVPS/ISP headers; axera capture will be a stub.")
+        message(WARNING "AXERA_SYSROOT missing VIN/MIPI/ISP headers; axera capture will be a stub.")
     endif()
 elseif((ENABLE_ENCODER_AXERA OR ENABLE_CAPTURE_AXERA) AND NOT DEFINED AXERA_SYSROOT)
     if(EXISTS "/opt/include/ax_venc_api.h" AND EXISTS "/opt/lib/libax_venc.so"
@@ -396,7 +395,7 @@ elseif((ENABLE_ENCODER_AXERA OR ENABLE_CAPTURE_AXERA) AND NOT DEFINED AXERA_SYSR
             target_compile_definitions(native-pipeline PRIVATE AXERA_HAS_VENC_SDK=1)
         endif()
         if(ENABLE_CAPTURE_AXERA AND EXISTS "/opt/include/ax_vin_api.h"
-           AND EXISTS "/opt/lib/libax_mipi.so" AND EXISTS "/opt/lib/libax_ivps.so")
+           AND EXISTS "/opt/lib/libax_mipi.so")
             target_compile_definitions(native-pipeline PRIVATE AXERA_HAS_CAPTURE_SDK=1)
         endif()
         set(AXERA_SYSTEM_SDK ON)
