@@ -2988,7 +2988,7 @@ impl PeerForwardInternal {
         if let Some(cascade) = subscribe.cascade.clone() {
             metrics::REFORWARD.dec();
 
-            match Client::get_authorization_header_map(cascade.token.clone()) {
+            match super::cascade_bearer_headers(cascade.token.as_deref()) {
                 Ok(auth) => {
                     let client = Client::build(
                         cascade.target_url.clone().unwrap(),

@@ -21,7 +21,9 @@ pub struct QueryInfo {
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Cascade {
-    // server auth
+    // Bearer token for the upstream/downstream WHIP/WHEP HTTP leg.
+    // The `Bearer ` prefix is added automatically if not already present;
+    // an omitted or empty string means no auth.
     pub token: Option<String>,
     // pull mode ,value : whep_url
     pub source_url: Option<String>,

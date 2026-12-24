@@ -209,7 +209,7 @@ Request:
 }
 ```
 
-- `token`: Option, auth header
+- `token`: `Option<String>`，上下游 WHIP/WHEP 节点的 Bearer 令牌（自动作为 `Authorization: Bearer <token>` 发送；无鉴权时省略或留空 `""`）
 - `sourceUrl`: `Option<WHEP url>`. if has, use pull mode
 - `targetUrl`: `Option<WHIP url>`. if has, use push mode
 - `sourceUrl` and `targetUrl` at the same time can only one

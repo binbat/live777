@@ -211,7 +211,7 @@ Request:
 }
 ```
 
-- `token`: Option, auth header
+- `token`: `Option<String>`, Bearer token for the upstream/downstream WHIP/WHEP endpoint (sent as `Authorization: Bearer <token>`; omit or `""` when unauthenticated)
 - `sourceUrl`: `Option<WHEP url>`. if has, use pull mode
 - `targetUrl`: `Option<WHIP url>`. if has, use push mode
 - `sourceUrl` and `targetUrl` at the same time can only one

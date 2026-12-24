@@ -110,6 +110,37 @@ pub(crate) const VIRTUAL_SOURCE_SESSION: &str = "virtual-source";
 #[cfg(feature = "source")]
 pub mod bridge;
 
+/// Normalize an optional cascade credential into an `Authorization: Bearer <token>`
+/// header map.
+///
+/// Accepts either a raw Bearer token (from `parse_whip_url`, `liveman`, or
+/// `POST /api/cascade/{stream}`) or a legacy pre-prefixed `"Bearer <token>"`
+/// value without doubling the scheme. An omitted or empty string (`""`)
+/// produces `Ok(None)` so unauthenticated callers send no `Authorization`
+/// header and do not clobber userinfo tokens in `whep(s)://` / `whip(s)://` URLs.
+#[cfg(feature = "cascade")]
+pub(crate) fn cascade_bearer_headers(
+    token: Option<&str>,
+) -> anyhow::Result<Option<http::HeaderMap>> {
+    let Some(raw) = token.filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let bearer_token = if raw
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bearer"))
+        && raw.as_bytes().get(6).is_some_and(u8::is_ascii_whitespace)
+    {
+        let rest = raw[6..].trim_start_matches(|c: char| c.is_ascii_whitespace());
+        if rest.is_empty() {
+            anyhow::bail!("empty Bearer token");
+        }
+        rest
+    } else {
+        raw
+    };
+    Client::get_auth_header_map(Some(bearer_token.to_owned()))
+}
+
 #[derive(Clone)]
 pub struct PeerForward {
     pub(crate) stream: String,
@@ -539,11 +570,9 @@ impl PeerForward {
                 .await
                 .ok_or(AppError::throw("pending_local_description error"))?;
 
-            let mut client = Client::new(
-                src.clone(),
-                Client::get_authorization_header_map(token.clone())?,
-            );
-            let resolved_token = token.or_else(|| client.authorization_header());
+            let auth_headers = cascade_bearer_headers(token.as_deref())?;
+            let mut client = Client::new(src.clone(), auth_headers);
+            let resolved_token = client.authorization_header();
 
             let (target_sdp, _) = client
                 .wish(description.sdp.clone())
@@ -913,11 +942,9 @@ impl PeerForward {
                 .await
                 .ok_or(AppError::throw("pending_local_description error"))?;
 
-            let mut client = Client::new(
-                dst.clone(),
-                Client::get_authorization_header_map(token.clone())?,
-            );
-            let resolved_token = token.clone().or_else(|| client.authorization_header());
+            let auth_headers = cascade_bearer_headers(token.as_deref())?;
+            let mut client = Client::new(dst.clone(), auth_headers);
+            let resolved_token = client.authorization_header();
 
             let (target_sdp, _) = client.wish(description.sdp.clone()).await.map_err(|err| {
                 error!(
@@ -2388,49 +2415,94 @@ a=end-of-candidates";
     }
 
     #[cfg(feature = "cascade")]
+    async fn read_http_request(
+        stream: &mut tokio::net::TcpStream,
+    ) -> (String, Option<String>, String) {
+        use tokio::io::AsyncReadExt;
+
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut tmp).await.expect("read request headers");
+            assert!(n > 0, "unexpected EOF reading HTTP request");
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let header_text = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        let mut lines = header_text.split("\r\n");
+        let request_line = lines.next().unwrap_or_default().to_string();
+        let mut auth = None;
+        let mut content_len = 0usize;
+        for line in lines {
+            if let Some((name, val)) = line.split_once(':') {
+                let name = name.trim();
+                let val = val.trim();
+                if name.eq_ignore_ascii_case("authorization") {
+                    auth = Some(val.to_string());
+                } else if name.eq_ignore_ascii_case("content-length") {
+                    content_len = val.parse().unwrap_or(0);
+                }
+            }
+        }
+        while buf.len() < header_end + content_len {
+            let n = stream.read(&mut tmp).await.expect("read request body");
+            assert!(n > 0, "unexpected EOF reading HTTP body");
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let body = String::from_utf8_lossy(&buf[header_end..header_end + content_len]).into_owned();
+        (request_line, auth, body)
+    }
+
+    #[cfg(feature = "cascade")]
+    #[test]
+    fn cascade_bearer_headers_normalizes_raw_prefixed_empty_and_invalid_tokens() {
+        assert!(super::cascade_bearer_headers(None).unwrap().is_none());
+        assert!(super::cascade_bearer_headers(Some("")).unwrap().is_none());
+
+        for (input, expected) in [
+            ("s3cret", "Bearer s3cret"),
+            ("bearer", "Bearer bearer"),
+            ("Bearer s3cret", "Bearer s3cret"),
+            ("bearer   s3cret", "Bearer s3cret"),
+            ("BEARER\ts3cret", "Bearer s3cret"),
+        ] {
+            let headers = super::cascade_bearer_headers(Some(input))
+                .unwrap_or_else(|e| panic!("unexpected error for {input:?}: {e}"))
+                .unwrap_or_else(|| panic!("expected headers for {input:?}"));
+            assert_eq!(
+                headers
+                    .get(http::header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok()),
+                Some(expected),
+                "input={input:?}"
+            );
+        }
+
+        for empty in ["Bearer ", "bearer \t"] {
+            let err = super::cascade_bearer_headers(Some(empty)).unwrap_err();
+            assert!(
+                err.to_string().contains("empty Bearer token"),
+                "unexpected error for {empty:?}: {err}"
+            );
+        }
+
+        for invalid in ["s3cret\ninjected", "Bearer s3cret\ninjected"] {
+            let err = super::cascade_bearer_headers(Some(invalid)).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                !msg.contains("s3cret"),
+                "error leaked secret for {invalid:?}: {msg}"
+            );
+        }
+    }
+
+    #[cfg(feature = "cascade")]
     #[tokio::test]
     async fn subscribe_push_userinfo_token_redacts_api_and_authenticates_delete()
     -> crate::result::Result<()> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        async fn read_http_request(
-            stream: &mut tokio::net::TcpStream,
-        ) -> (String, Option<String>, String) {
-            let mut buf = Vec::new();
-            let mut tmp = [0u8; 4096];
-            let header_end = loop {
-                let n = stream.read(&mut tmp).await.expect("read request headers");
-                assert!(n > 0, "unexpected EOF reading HTTP request");
-                buf.extend_from_slice(&tmp[..n]);
-                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break pos + 4;
-                }
-            };
-            let header_text = String::from_utf8_lossy(&buf[..header_end]).into_owned();
-            let mut lines = header_text.split("\r\n");
-            let request_line = lines.next().unwrap_or_default().to_string();
-            let mut auth = None;
-            let mut content_len = 0usize;
-            for line in lines {
-                if let Some((name, val)) = line.split_once(':') {
-                    let name = name.trim();
-                    let val = val.trim();
-                    if name.eq_ignore_ascii_case("authorization") {
-                        auth = Some(val.to_string());
-                    } else if name.eq_ignore_ascii_case("content-length") {
-                        content_len = val.parse().unwrap_or(0);
-                    }
-                }
-            }
-            while buf.len() < header_end + content_len {
-                let n = stream.read(&mut tmp).await.expect("read request body");
-                assert!(n > 0, "unexpected EOF reading HTTP body");
-                buf.extend_from_slice(&tmp[..n]);
-            }
-            let body =
-                String::from_utf8_lossy(&buf[header_end..header_end + content_len]).into_owned();
-            (request_line, auth, body)
-        }
+        use tokio::io::AsyncWriteExt;
 
         let ice_cfg = || {
             super::IceConfig::unmuxed(
@@ -2535,6 +2607,184 @@ a=end-of-candidates";
 
         upstream.close().await?;
         downstream.close().await?;
+        Ok(())
+    }
+
+    #[cfg(feature = "cascade")]
+    #[tokio::test]
+    async fn subscribe_push_raw_and_empty_tokens_send_bearer_auth_and_cleanup()
+    -> crate::result::Result<()> {
+        use tokio::io::AsyncWriteExt;
+
+        let ice_cfg = || {
+            super::IceConfig::unmuxed(
+                vec![],
+                vec!["127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()],
+                true,
+            )
+        };
+
+        for (case, use_userinfo, token_arg) in [
+            ("raw", false, Some("s3cret".to_string())),
+            ("empty-with-userinfo", true, Some(String::new())),
+        ] {
+            let upstream = PeerForward::new(
+                format!("cascade-push-{case}-up"),
+                ice_cfg(),
+                std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
+                api::strategy::Strategy::default(),
+                tokio::sync::broadcast::channel(4).0,
+            );
+            let downstream = PeerForward::new(
+                format!("cascade-push-{case}-down"),
+                ice_cfg(),
+                std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
+                api::strategy::Strategy::default(),
+                tokio::sync::broadcast::channel(4).0,
+            );
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind mock WHIP server");
+            let addr = listener.local_addr().expect("local addr");
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let down_clone = downstream.clone();
+            let server = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.expect("accept POST");
+                let (post_line, post_auth, offer_sdp) = read_http_request(&mut sock).await;
+                assert!(
+                    post_line.starts_with("POST /whip/down "),
+                    "unexpected POST line: {post_line}"
+                );
+                let offer = webrtc::peer_connection::RTCSessionDescription::offer(offer_sdp)
+                    .expect("parse offer");
+                let (answer, _) = down_clone
+                    .set_publish(offer)
+                    .await
+                    .expect("downstream set_publish");
+                let resp = format!(
+                    "HTTP/1.1 201 Created\r\nLocation: /session/down/1\r\n\
+                     Content-Type: application/sdp\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{}",
+                    answer.sdp.len(),
+                    answer.sdp
+                );
+                sock.write_all(resp.as_bytes()).await.expect("write 201");
+                drop(sock);
+
+                let (mut sock, _) = listener.accept().await.expect("accept DELETE");
+                let (delete_line, delete_auth, _) = read_http_request(&mut sock).await;
+                sock.write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .expect("write 204");
+                drop(sock);
+
+                let _ = tx.send((post_auth, delete_line, delete_auth));
+            });
+
+            let dst = if use_userinfo {
+                format!("whip://s3cret@{addr}/whip/down")
+            } else {
+                format!("http://{addr}/whip/down")
+            };
+            let session_id = upstream.subscribe_push(dst, token_arg).await?;
+            upstream.remove_peer(session_id).await?;
+            let (post_auth, delete_line, delete_auth) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+                    .await
+                    .expect("timed out waiting for DELETE")
+                    .expect("mock server channel closed");
+            let _ = server.await;
+
+            assert_eq!(post_auth.as_deref(), Some("Bearer s3cret"), "case={case}");
+            assert!(
+                delete_line.starts_with("DELETE /session/down/1 "),
+                "case={case}, unexpected DELETE line: {delete_line}"
+            );
+            assert_eq!(delete_auth.as_deref(), Some("Bearer s3cret"), "case={case}");
+
+            upstream.close().await?;
+            downstream.close().await?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cascade")]
+    #[tokio::test]
+    async fn publish_pull_raw_token_sends_bearer_auth() -> crate::result::Result<()> {
+        use tokio::io::AsyncWriteExt;
+
+        let ice_cfg = || {
+            super::IceConfig::unmuxed(
+                vec![],
+                vec!["127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()],
+                true,
+            )
+        };
+        let upstream = PeerForward::new(
+            "cascade-pull-auth-up",
+            ice_cfg(),
+            std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
+            api::strategy::Strategy::default(),
+            tokio::sync::broadcast::channel(4).0,
+        );
+        let downstream = PeerForward::new(
+            "cascade-pull-auth-down",
+            ice_cfg(),
+            std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
+            api::strategy::Strategy::default(),
+            tokio::sync::broadcast::channel(4).0,
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock WHEP server");
+        let addr = listener.local_addr().expect("local addr");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let up_clone = upstream.clone();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept POST");
+            let (post_line, post_auth, offer_sdp) = read_http_request(&mut sock).await;
+            assert!(
+                post_line.starts_with("POST /whep/up "),
+                "unexpected POST line: {post_line}"
+            );
+            let offer = webrtc::peer_connection::RTCSessionDescription::offer(offer_sdp)
+                .expect("parse offer");
+            let (answer, _) = up_clone
+                .add_subscribe(offer)
+                .await
+                .expect("upstream add_subscribe");
+            let resp = format!(
+                "HTTP/1.1 201 Created\r\nLocation: /session/up/1\r\n\
+                 Content-Type: application/sdp\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n{}",
+                answer.sdp.len(),
+                answer.sdp
+            );
+            sock.write_all(resp.as_bytes()).await.expect("write 201");
+            drop(sock);
+            let _ = tx.send(post_auth);
+        });
+
+        downstream
+            .publish_pull(
+                format!("http://{addr}/whep/up"),
+                Some("pull-s3cret".to_string()),
+            )
+            .await?;
+
+        let post_auth = tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+            .await
+            .expect("timed out waiting for POST")
+            .expect("mock server channel closed");
+        let _ = server.await;
+        assert_eq!(post_auth.as_deref(), Some("Bearer pull-s3cret"));
+
+        downstream.close().await?;
+        upstream.close().await?;
         Ok(())
     }
 }
