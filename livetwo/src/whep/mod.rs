@@ -548,6 +548,54 @@ mod tests {
         assert!(result.is_ok(), "{result:?}");
     }
 
+    #[tokio::test]
+    async fn setup_failure_propagates_err() {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+        });
+
+        let ct = CancellationToken::new();
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            from(
+                ct.clone(),
+                "rtp://127.0.0.1:9000".to_string(),
+                format!("http://{addr}/whep/test"),
+                None,
+                None,
+                None,
+                None,
+                "-".to_string(),
+                Vec::new(),
+                api::webrtc::IceClientAddrs::loopback_udp(),
+            ),
+        )
+        .await
+        .expect("WHEP setup failure did not return");
+        let _ = server.await;
+
+        assert!(
+            result.is_err(),
+            "expected setup failure error, got {result:?}"
+        );
+        assert!(
+            !ct.is_cancelled(),
+            "setup failure must not cancel caller token"
+        );
+    }
+
     #[test]
     fn codec_wait_requires_every_negotiated_track_without_output_filters() {
         let base = CodecWaitInput {
