@@ -1,26 +1,26 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
-#[cfg(any(feature = "metrics", feature = "usage"))]
+#[cfg(any(feature = "metrics", feature = "usage", feature = "target-whip"))]
 use std::sync::Arc;
 #[cfg(feature = "metrics")]
 use std::sync::Once;
 
-#[cfg(any(feature = "metrics", feature = "usage"))]
+#[cfg(any(feature = "metrics", feature = "usage", feature = "target-whip"))]
 use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
 };
 use tokio::net::TcpListener;
-#[cfg(any(feature = "metrics", feature = "usage"))]
+#[cfg(any(feature = "metrics", feature = "usage", feature = "target-whip"))]
 use tokio::sync::Notify;
 #[cfg(any(feature = "rsmpeg", feature = "metrics"))]
 use tokio_util::sync::CancellationToken;
-#[cfg(any(feature = "metrics", feature = "usage"))]
+#[cfg(any(feature = "metrics", feature = "usage", feature = "target-whip"))]
 use webrtc::media_stream::MediaStreamTrack;
-#[cfg(any(feature = "metrics", feature = "usage"))]
+#[cfg(any(feature = "metrics", feature = "usage", feature = "target-whip"))]
 use webrtc::media_stream::track_local::TrackLocal;
-#[cfg(any(feature = "metrics", feature = "usage"))]
+#[cfg(any(feature = "metrics", feature = "usage", feature = "target-whip"))]
 use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
-#[cfg(any(feature = "metrics", feature = "usage"))]
+#[cfg(any(feature = "metrics", feature = "usage", feature = "target-whip"))]
 use webrtc::peer_connection::{PeerConnection, RTCSessionDescription};
 
 mod common;
@@ -1080,21 +1080,26 @@ async fn poll_stream_gone(addr: &SocketAddr, what: &str) {
 /// DELETEs first, and aborting it only leaves the server-side peer to the
 /// disconnected watchdog, whose teardown does not complete (the local
 /// `close()` never surfaces a `Closed` state with this webrtc stack).
-#[cfg(any(feature = "metrics", feature = "usage"))]
+#[cfg(any(feature = "metrics", feature = "usage", feature = "target-whip"))]
 struct RawPublisher {
     peer: Arc<dyn PeerConnection>,
     pump: Option<tokio::task::JoinHandle<()>>,
 }
 
-#[cfg(any(feature = "metrics", feature = "usage"))]
+#[cfg(any(feature = "metrics", feature = "usage", feature = "target-whip"))]
 impl RawPublisher {
     /// Publish a single VP8 video track of synthetic RTP packets (the
     /// payload is never decoded, only forwarded and counted) to the `"-"`
     /// stream, returning once the peer is connected and media is flowing.
+    #[cfg(any(feature = "metrics", feature = "usage"))]
     async fn start(addr: &SocketAddr) -> Self {
         Self::start_authorized(addr, "").await
     }
+    #[cfg(any(feature = "metrics", feature = "usage"))]
     async fn start_authorized(addr: &SocketAddr, token: &str) -> Self {
+        Self::start_on_stream(addr, "-", token).await
+    }
+    async fn start_on_stream(addr: &SocketAddr, stream: &str, token: &str) -> Self {
         let gather_complete = Arc::new(Notify::new());
         let publish = livetwo::whip::core::create_publish_peer(
             gather_complete.clone(),
@@ -1147,7 +1152,7 @@ impl RawPublisher {
             .expect("local description after gathering");
 
         let res = reqwest::Client::new()
-            .post(format!("http://{addr}{}", api::path::whip("-")))
+            .post(format!("http://{addr}{}", api::path::whip(stream)))
             .bearer_auth(token)
             .header("content-type", "application/sdp")
             .body(local.sdp)
@@ -1227,6 +1232,133 @@ impl RawPublisher {
         self.pause_pump().await;
         self.peer.close().await.expect("close publish peer");
     }
+}
+
+#[cfg(feature = "target-whip")]
+#[tokio::test]
+async fn target_whip_authenticates_push_and_teardown() {
+    const TARGET_TOKEN: &str = "target-s3cret";
+    let mut down_cfg = liveion::config::Config::default();
+    down_cfg.auth.tokens = vec![TARGET_TOKEN.to_string()];
+    down_cfg.webrtc.ice_addrs = vec!["udp://127.0.0.1:0".to_string()];
+    let down_listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .unwrap();
+    let down_addr = down_listener.local_addr().unwrap();
+    tokio::spawn(liveion::serve(down_cfg, down_listener, shutdown_signal()));
+
+    let mut up_cfg = liveion::config::Config::default();
+    up_cfg.webrtc.ice_addrs = vec!["udp://127.0.0.1:0".to_string()];
+    up_cfg.stream.streams.insert(
+        "cam1".to_string(),
+        liveion::config::StreamEntry {
+            targets: vec![liveion::config::TargetConfig {
+                url: format!("whip://{TARGET_TOKEN}@{down_addr}/whip/cam1"),
+                cables: vec![],
+                multicast_interface: None,
+                ttl: None,
+                payload_type: None,
+                sdp_file: None,
+            }],
+            ..Default::default()
+        },
+    );
+    up_cfg.validate().unwrap();
+    let up_listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    tokio::spawn(liveion::serve(up_cfg, up_listener, shutdown_signal()));
+
+    let publisher = RawPublisher::start_on_stream(&up_addr, "cam1", "").await;
+    let client = reqwest::Client::new();
+
+    let established = tokio::time::timeout(tokio::time::Duration::from_secs(15), async {
+        loop {
+            let res = client
+                .get(format!("http://{down_addr}{}", api::path::streams("cam1")))
+                .bearer_auth(TARGET_TOKEN)
+                .send()
+                .await;
+            if let Ok(resp) = res
+                && resp.status() == http::StatusCode::OK
+                && let Ok(stream) = resp.json::<api::response::Stream>().await
+                && stream
+                    .publish
+                    .sessions
+                    .iter()
+                    .any(|s| s.state == api::response::RTCPeerConnectionState::Connected)
+            {
+                return true;
+            }
+            tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        established,
+        "downstream did not accept authenticated WHIP target push"
+    );
+
+    let up_stream: api::response::Stream = client
+        .get(format!("http://{up_addr}{}", api::path::streams("cam1")))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pub_id = up_stream
+        .publish
+        .sessions
+        .iter()
+        .find(|s| s.state != api::response::RTCPeerConnectionState::Closed)
+        .map(|s| s.id.clone())
+        .expect("upstream active publish session");
+    let del_res = client
+        .delete(format!(
+            "http://{up_addr}{}",
+            api::path::session("cam1", &pub_id)
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(http::StatusCode::NO_CONTENT, del_res.status());
+
+    let torn_down = tokio::time::timeout(tokio::time::Duration::from_secs(15), async {
+        loop {
+            let res = client
+                .get(format!("http://{down_addr}{}", api::path::streams("cam1")))
+                .bearer_auth(TARGET_TOKEN)
+                .send()
+                .await;
+            match res {
+                Ok(resp) if resp.status() == http::StatusCode::NOT_FOUND => return true,
+                Ok(resp) if resp.status() == http::StatusCode::OK => {
+                    if let Ok(stream) = resp.json::<api::response::Stream>().await
+                        && stream
+                            .publish
+                            .sessions
+                            .iter()
+                            .all(|s| s.state == api::response::RTCPeerConnectionState::Closed)
+                    {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+            tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        torn_down,
+        "downstream publish session was not torn down after authenticated DELETE"
+    );
+
+    publisher.stop().await;
 }
 
 /// Issue #252 follow-up: stream totals stay monotonic across subscriber

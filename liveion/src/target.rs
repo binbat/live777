@@ -296,10 +296,10 @@ impl TargetContext {
     ) -> anyhow::Result<Self> {
         let (url, token) = parse_whip_url(&target.url)
             .map_err(|e| anyhow::anyhow!("[{}] invalid WHIP target: {}", stream, e))?;
-        // The token reaches the Authorization header verbatim on every push;
-        // reject an invalid header value now instead of inside the retry
-        // loop.
-        Client::get_authorization_header_map(token.clone())
+        // The token reaches the `Authorization: Bearer <token>` header on
+        // every push; reject an invalid header value now instead of inside the
+        // retry loop.
+        Client::get_auth_header_map(token.clone())
             .map_err(|e| anyhow::anyhow!("[{}] invalid WHIP target: {}", stream, e))?;
         Ok(Self {
             manager,
@@ -543,8 +543,8 @@ impl TargetContext {
 #[cfg(feature = "target-whip")]
 pub(crate) fn validate_target_url(raw: &str) -> anyhow::Result<()> {
     let (_, token) = parse_whip_url(raw)?;
-    // The token reaches the Authorization header verbatim on every push.
-    Client::get_authorization_header_map(token)?;
+    // The token reaches the `Authorization: Bearer <token>` header on every push.
+    Client::get_auth_header_map(token)?;
     Ok(())
 }
 
@@ -566,6 +566,16 @@ mod tests {
             virtual_target_session_id("whips://edge.example.com/whip/cam?x=1"),
             "virtual-target-whips-edge.example.com_whip_cam_x_1"
         );
+    }
+
+    #[cfg(feature = "target-whip")]
+    #[test]
+    fn validate_target_url_checks_bearer_token_without_leaking_secret() {
+        super::validate_target_url("whip://s3cret@edge-1:7777/whip/cam1").unwrap();
+        let err = super::validate_target_url("whip://s3cret%0Avalue@edge-1:7777/whip/cam1")
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("s3cret"), "error leaked token: {err}");
     }
 
     #[cfg(feature = "target-rtp")]

@@ -26,6 +26,13 @@ you change behavior documented here, update this file.
 
 ## Forwarding Core (`src/forward/`)
 
+`api::request::Cascade.token` and `target-whip` userinfo tokens are normalized
+to `Authorization: Bearer <token>` via `cascade_bearer_headers` across
+`publish_pull`, `subscribe_push`, and cascade teardown `DELETE` (accepting both
+raw tokens and pre-prefixed `Bearer <token>`, treating `""` as unauthenticated
+so `whep(s)://`/`whip(s)://` userinfo tokens are preserved, and never echoing
+credentials on parse failure).
+
 ### Media statistics (issue #252)
 
 Per-track and per-session counters live in `forward/stats.rs`

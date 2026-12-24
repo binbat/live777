@@ -696,6 +696,105 @@ mod cascade_cluster {
         run_edge_cloud_loop(CascadeMode::Push).await;
     }
 
+    /// Pull-mode cascade between auth-protected nodes: liveman forwards the
+    /// source node's raw token in `POST /api/cascade/{stream}`, and the
+    /// destination node must emit `Authorization: Bearer <token>` on the
+    /// upstream WHEP leg.
+    #[tokio::test]
+    async fn cascade_pull_authenticates_protected_nodes() {
+        init_test_environment();
+        const EDGE0_TOK: &str = "edge0-tok";
+        const EDGE1_TOK: &str = "edge1-tok";
+        const CLOUD_TOK: &str = "cloud-tok";
+        let edge0 = boot_liveion(|cfg| {
+            cfg.auth.tokens = vec![EDGE0_TOK.to_string()];
+        })
+        .await;
+        let edge1 = boot_liveion(|cfg| {
+            cfg.auth.tokens = vec![EDGE1_TOK.to_string()];
+        })
+        .await;
+        let cloud = boot_liveion(|cfg| {
+            cfg.auth.tokens = vec![CLOUD_TOK.to_string()];
+            cfg.strategy.auto_delete_whep = api::strategy::AutoDestrayTime(500);
+        })
+        .await;
+
+        let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .unwrap();
+        let liveman_addr = listener.local_addr().unwrap();
+        let mut cfg = liveman_config(CascadeMode::Pull, liveman_addr, edge0, edge1, cloud);
+        cfg.nodes[0].token = EDGE0_TOK.to_string();
+        cfg.nodes[1].token = EDGE1_TOK.to_string();
+        cfg.nodes[2].token = CLOUD_TOK.to_string();
+        cfg.validate().unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        tokio::spawn(liveman::serve(cfg, listener, async {
+            let _ = rx.await;
+        }));
+        let cluster = Cluster {
+            liveman: liveman_addr,
+            edge0,
+            edge1,
+            cloud,
+            _liveman_shutdown: tx,
+        };
+
+        let stream = "cam0";
+        let publisher = whip_publish(&cluster, "edge0", stream).await;
+        wait_liveman_sees(&cluster, stream).await;
+
+        let (v1, _) = whep_viewer(&cluster, stream, "viewer1").await;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        wait_until(
+            "edge0 has one direct viewer",
+            Duration::from_secs(10),
+            || async {
+                let res = client
+                    .get(format!("http://{edge0}{}", api::path::streams("")))
+                    .bearer_auth(EDGE0_TOK)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(res.status(), http::StatusCode::OK);
+                let streams: Vec<api::response::Stream> = res.json().await.unwrap();
+                find_stream(&streams, stream).is_some_and(|s| active_subs(s).len() == 1)
+            },
+        )
+        .await;
+
+        let (v2, _) = whep_viewer(&cluster, stream, "viewer2").await;
+        wait_until(
+            "cloud establishes authenticated pull cascade from edge0",
+            Duration::from_secs(20),
+            || async {
+                let res = client
+                    .get(format!("http://{cloud}{}", api::path::streams("")))
+                    .bearer_auth(CLOUD_TOK)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(res.status(), http::StatusCode::OK);
+                let streams: Vec<api::response::Stream> = res.json().await.unwrap();
+                find_stream(&streams, stream).is_some_and(|s| {
+                    s.publish
+                        .sessions
+                        .iter()
+                        .any(|p| p.state == api::response::RTCPeerConnectionState::Connected)
+                })
+            },
+        )
+        .await;
+
+        for peer in [publisher, v1, v2] {
+            let _ = peer.close().await;
+        }
+    }
+
     /// Cluster operators manage per-node sources through liveman only
     /// (alias-pinned proxy of liveion's `/api/sources/...`): create a WHEP
     /// source on the cloud pulling from the edge, watch the bridge come up,
