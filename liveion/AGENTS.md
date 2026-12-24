@@ -12,8 +12,8 @@ you change behavior documented here, update this file.
   source, recorder, info, sdp).
 - `src/forward/` — SFU forwarding core (publish, subscribe, channel, track,
   bridge, media, RTCP); see "Forwarding Core" below.
-- `src/stream/` — stream manager + source adapters; see "Stream Manager"
-  below.
+- `src/stream/` — stream manager, cascade lifecycle manager
+  (`src/stream/cascade.rs`), and source adapters; see "Stream Manager" below.
 - `src/event.rs` — typed stream-lifecycle events (`stream_created` …
   `subscribe_stopped` with reasons) on a single manager-wide broadcast bus.
   Consumers must tolerate `broadcast::RecvError::Lagged` by continuing the
@@ -26,12 +26,14 @@ you change behavior documented here, update this file.
 
 ## Forwarding Core (`src/forward/`)
 
-`api::request::Cascade.token` and `target-whip` userinfo tokens are normalized
-to `Authorization: Bearer <token>` via `cascade_bearer_headers` across
-`publish_pull`, `subscribe_push`, and cascade teardown `DELETE` (accepting both
-raw tokens and pre-prefixed `Bearer <token>`, treating `""` as unauthenticated
-so `whep(s)://`/`whip(s)://` userinfo tokens are preserved, and never echoing
-credentials on parse failure).
+`PeerForward` is a pure media-plane forwarder (zero `libwish` or outbound HTTP
+signaling state). Outgoing cascade setup delegates pure WebRTC primitives
+(`prepare_outgoing_publish`/`commit_outgoing_publish`/`rollback_outgoing_publish`,
+`prepare_outgoing_subscribe`/`commit_outgoing_subscribe`/`rollback_outgoing_subscribe`,
+`wait_for_publish_tracks_cancellable`, `evict_dead_publish_session` /
+`evict_dead_subscribe_session`, `ensure_publish_vacant`, and `epoch_id`) to
+`PeerForward`; `CascadeInfo` stores only redacted URLs (`source_url`,
+`target_url`, `session_url`) and never credentials.
 
 ### Media statistics (issue #252)
 
@@ -196,6 +198,45 @@ series are removed at stream teardown (`emit_stream_deleted`) like the RTP
 ones.
 
 ## Stream Manager (`src/stream/`)
+
+### Cascade manager (`src/stream/cascade.rs`, `cascade`)
+
+`CascadeManager` lives on `stream::Manager` alongside `SourceManager`,
+`targets`, and `cable_hubs`, owning outbound WHIP/WHEP cascade lifecycle across
+stream epochs:
+
+- `cascade_bearer_headers` normalizes `api::request::Cascade.token` and
+  `target-whip` userinfo tokens to `Authorization: Bearer <token>` (accepting
+  raw tokens and pre-prefixed `Bearer <token>`, treating `""` as unauthenticated
+  so `whep(s)://`/`whip(s)://` userinfo tokens are preserved, and never echoing
+  credentials on parse failure).
+- `canonical_cascade_endpoint` strips credentials and normalizes
+  `whip(s)://`/`whep(s)://` to `http(s)://` for lock keys and idempotency
+  matching (while `CascadeInfo` retains the redacted original URL).
+- A single leak-free `Weak`-backed lock table (`CascadeLockKey`) holds owned
+  lock guards that serialize pulls per `stream` and pushes per
+  `(stream, canonical_dst)` across provisioned-stream resets, staying held
+  until any cancelled in-flight `wish` settles and cleans up.
+- Each `PeerForward` epoch gets a child `CancellationToken`
+  (`Manager::cancel` → `shutdown_cancel` → `StreamCascadeEpoch`), closed under
+  the `stream_map` write lock on `teardown_stream`, `publish_check_tick`, and
+  `subscribe_check_tick`. Teardown cancels track waits
+  (`wait_for_publish_tracks_cancellable`, 10 s total / 1 s secondary-track
+  grace), ICE gathering, and in-flight HTTP `wish()` calls immediately.
+  `PendingRemoteSession` binds an unregistered `Client` to its lock guard so
+  any post-`wish` failure or concurrent epoch close spawns a bounded (5 s),
+  shutdown-aware orphan `DELETE` while holding the lock.
+- Unified `inspect_link` / `resolve_existing_link` health checks reuse healthy
+  push/pull sessions, reject conflicting pulls (`409`), and symmetrically evict
+  dead (`Disconnected`/`Failed`/`Closed`) sessions by `session_id`
+  (`evict_dead_publish_session` / `evict_dead_subscribe_session`, returning a
+  3-state `DeadSessionOutcome` so `Disconnected -> Connected` recoveries stay
+  idempotent or report `409` instead of duplicating). Per-session cleanup
+  watchers react to session `dc_cancel` or epoch cancellation to send remote
+  HTTP `DELETE` symmetrically for **both** WHIP push and WHEP pull sessions,
+  and `CascadeManager::shutdown` marks the registry shutting down, drains and
+  cancels `shutdown_cancel`, and deletes remaining remote sessions within a 2 s
+  budget before `Manager::cancel` fires.
 
 ### Provisioned streams
 

@@ -368,6 +368,8 @@ where
 
     #[cfg(feature = "usage")]
     let usage_manager = app_state.stream_manager.clone();
+    #[cfg(feature = "cascade")]
+    let cascade_manager_ref = app_state.stream_manager.clone();
     #[cfg(feature = "source")]
     let stream_manager = app_state.stream_manager.clone();
 
@@ -379,6 +381,8 @@ where
             if let Some(usage) = &usage_manager.usage {
                 usage.shutdown().await;
             }
+            #[cfg(feature = "cascade")]
+            cascade_manager_ref.cascade_manager.shutdown().await;
             cancel.cancel();
 
             #[cfg(feature = "source")]

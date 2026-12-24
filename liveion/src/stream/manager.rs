@@ -166,6 +166,8 @@ pub struct Manager {
     targets: Arc<std::sync::Mutex<HashMap<(String, String), crate::target::TargetEntry>>>,
     #[cfg(feature = "source")]
     pub source_manager: SourceManager,
+    #[cfg(feature = "cascade")]
+    pub(crate) cascade_manager: crate::stream::cascade::CascadeManager,
     /// Bumped by the stats tick on every sample, so SSE stream subscribers
     /// refresh their snapshot on a fixed cadence even without lifecycle
     /// events (snapshot equality ignores stats). A `watch` version is
@@ -320,6 +322,8 @@ impl Manager {
 
         #[cfg(feature = "source")]
         let source_manager = SourceManager::with_tier_hooks(&config);
+        #[cfg(feature = "cascade")]
+        let cascade_manager = crate::stream::cascade::CascadeManager::new(cancel.clone());
 
         tokio::spawn(Self::publish_check_tick(
             stream_map.clone(),
@@ -328,6 +332,8 @@ impl Manager {
             cable_hubs.clone(),
             #[cfg(feature = "source")]
             source_manager.clone(),
+            #[cfg(feature = "cascade")]
+            cascade_manager.clone(),
             cancel.clone(),
         ));
         tokio::spawn(Self::subscribe_check_tick(
@@ -337,6 +343,8 @@ impl Manager {
             cable_hubs.clone(),
             #[cfg(feature = "source")]
             source_manager.clone(),
+            #[cfg(feature = "cascade")]
+            cascade_manager.clone(),
             cancel.clone(),
         ));
 
@@ -374,6 +382,8 @@ impl Manager {
             targets: Default::default(),
             #[cfg(feature = "source")]
             source_manager,
+            #[cfg(feature = "cascade")]
+            cascade_manager,
             stats_version,
         };
 
@@ -455,6 +465,7 @@ impl Manager {
         provisioned: Arc<HashSet<String>>,
         cable_hubs: Arc<std::sync::Mutex<HashMap<String, Arc<CableHub>>>>,
         #[cfg(feature = "source")] source_manager: SourceManager,
+        #[cfg(feature = "cascade")] cascade_manager: crate::stream::cascade::CascadeManager,
         cancel: CancellationToken,
     ) {
         loop {
@@ -507,6 +518,8 @@ impl Manager {
                     if forward_info.publish_leave_at > 0
                         && Utc::now().timestamp_millis() - forward_info.publish_leave_at > timeout
                     {
+                        #[cfg(feature = "cascade")]
+                        cascade_manager.close_epoch(stream, forward.epoch_id());
                         let _ = forward.close().await;
                         stream_map.remove(stream);
                         // The stream is gone for good: drop its cable hub,
@@ -542,6 +555,7 @@ impl Manager {
         provisioned: Arc<HashSet<String>>,
         cable_hubs: Arc<std::sync::Mutex<HashMap<String, Arc<CableHub>>>>,
         #[cfg(feature = "source")] source_manager: SourceManager,
+        #[cfg(feature = "cascade")] cascade_manager: crate::stream::cascade::CascadeManager,
         cancel: CancellationToken,
     ) {
         loop {
@@ -622,6 +636,8 @@ impl Manager {
                     if !orphaned && !leave_timeout {
                         continue;
                     }
+                    #[cfg(feature = "cascade")]
+                    cascade_manager.close_epoch(stream, forward.epoch_id());
                     let _ = forward.close().await;
                     stream_map.remove(stream);
                     // The stream is gone for good: drop its cable hub,
@@ -834,7 +850,12 @@ impl Manager {
     ) -> std::result::Result<(), anyhow::Error> {
         let forward = {
             let mut stream_map = self.stream_map.write().await;
-            stream_map.remove(stream)
+            let forward = stream_map.remove(stream);
+            #[cfg(feature = "cascade")]
+            if let Some(ref f) = forward {
+                self.cascade_manager.close_epoch(stream, f.epoch_id());
+            }
+            forward
         };
         let _ = match forward {
             Some(forward) => forward.close().await,
@@ -1390,23 +1411,77 @@ impl Manager {
     }
 
     #[cfg(feature = "cascade")]
+    pub(crate) fn effective_auto_create_whip(&self, stream: &str) -> bool {
+        self.config.effective_strategy(stream).auto_create_whip
+    }
+
+    #[cfg(feature = "cascade")]
+    pub(crate) async fn get_or_create_forward_with_cascade_epoch(
+        &self,
+        stream: &str,
+        auto_create: bool,
+    ) -> Option<(PeerForward, Arc<crate::stream::cascade::StreamCascadeEpoch>)> {
+        {
+            let stream_map = self.stream_map.read().await;
+            if let Some(forward) = stream_map.get(stream) {
+                let epoch = self
+                    .cascade_manager
+                    .ensure_epoch(stream, forward.epoch_id());
+                return Some((forward.clone(), epoch));
+            }
+        }
+
+        if !auto_create {
+            return None;
+        }
+
+        let raw_forward = self.build_forward(stream);
+        let (forward, epoch, duplicate_to_close) = {
+            let mut stream_map = self.stream_map.write().await;
+            if let Some(existing) = stream_map.get(stream) {
+                let epoch = self
+                    .cascade_manager
+                    .ensure_epoch(stream, existing.epoch_id());
+                (existing.clone(), epoch, Some(raw_forward.clone()))
+            } else {
+                stream_map.insert(stream.to_string(), raw_forward.clone());
+                let epoch = self
+                    .cascade_manager
+                    .ensure_epoch(stream, raw_forward.epoch_id());
+                (raw_forward.clone(), epoch, None)
+            }
+        };
+        if let Some(duplicate) = duplicate_to_close {
+            let _ = duplicate.close().await;
+        } else {
+            self.register_stream_created(stream);
+            self.init_stream_forward(stream, &forward).await;
+        }
+        Some((forward, epoch))
+    }
+
+    #[cfg(feature = "cascade")]
+    pub(crate) async fn get_forward_with_cascade_epoch(
+        &self,
+        stream: &str,
+    ) -> Option<(PeerForward, Arc<crate::stream::cascade::StreamCascadeEpoch>)> {
+        let stream_map = self.stream_map.read().await;
+        let forward = stream_map.get(stream)?;
+        let epoch = self
+            .cascade_manager
+            .ensure_epoch(stream, forward.epoch_id());
+        Some((forward.clone(), epoch))
+    }
+
+    #[cfg(feature = "cascade")]
     pub async fn cascade_pull(
         &self,
         stream: String,
         src: String,
         token: Option<String>,
     ) -> Result<()> {
-        let forward = self
-            .get_or_create_forward_for_operation(
-                &stream,
-                self.config.effective_strategy(&stream).auto_create_whip,
-            )
-            .await;
-
-        match forward {
-            Some(forward) => forward.publish_pull(src, token).await,
-            None => Err(AppError::stream_not_found("stream not exists")),
-        }
+        let cascade_manager = self.cascade_manager.clone();
+        cascade_manager.pull(self, stream, src, token).await
     }
 
     #[cfg(feature = "cascade")]
@@ -1420,25 +1495,8 @@ impl Manager {
         // sources before the reforward session is set up.
         #[cfg(feature = "source")]
         self.ensure_on_demand_source(&stream).await?;
-        let streams = self.stream_map.read().await;
-        let forward = streams.get(&stream).cloned();
-        drop(streams);
-        if let Some(forward) = forward {
-            let session_id = forward.subscribe_push(dst, token).await?;
-            if forward.strategy().cascade_push_close_sub {
-                for subscribe_session_info in forward.info().await.subscribe_session_infos {
-                    if subscribe_session_info.cascade.is_none() {
-                        // Return value discarded: if this removal orphans the
-                        // stream, the subscribe_check_tick reaper tears it
-                        // down after the grace period.
-                        let _ = forward.remove_peer(subscribe_session_info.id).await;
-                    }
-                }
-            }
-            Ok(session_id)
-        } else {
-            Err(AppError::stream_not_found("stream not exists"))
-        }
+        let cascade_manager = self.cascade_manager.clone();
+        cascade_manager.push(self, stream, dst, token).await
     }
 
     /// Periodic media-statistics sampler: refreshes per-session bitrates,

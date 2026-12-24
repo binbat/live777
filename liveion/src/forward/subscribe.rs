@@ -200,6 +200,11 @@ impl SubscribeRTCPeerConnection {
         self.connection_state_rx.clone()
     }
 
+    #[cfg(feature = "cascade")]
+    pub(crate) fn connection_state(&self) -> RTCPeerConnectionState {
+        *self.connection_state_rx.borrow()
+    }
+
     /// Token that stops this session's data-channel forwarding tasks.
     pub(crate) fn dc_cancel_token(&self) -> CancellationToken {
         self.dc_cancel.clone()
