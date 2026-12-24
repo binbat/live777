@@ -39,7 +39,6 @@ async-stream = "0.3.5"
 tracing = { workspace = true }
 webrtc = { workspace = true }
 rtc = { workspace = true }
-sdp = { workspace = true }
 rtc-rtp = { workspace = true }
 rtc-rtcp = { workspace = true }
 sansio = "2.0"

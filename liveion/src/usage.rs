@@ -288,14 +288,12 @@ impl Tracker {
                         }
                     }
                     Entry::InboundRtp(s) => {
-                        let v = serde_json::to_value(s).unwrap_or_default();
                         *totals.entry("sfu.rtp.ingress.payload_bytes").or_default() +=
-                            v["bytesReceived"].as_u64().unwrap_or(0);
+                            s.bytes_received.unwrap_or_default();
                     }
                     Entry::OutboundRtp(s) => {
-                        let v = serde_json::to_value(s).unwrap_or_default();
                         *totals.entry("sfu.rtp.egress.payload_bytes").or_default() +=
-                            v["bytesSent"].as_u64().unwrap_or(0);
+                            s.sent_rtp_stream_stats.bytes_sent.unwrap_or_default();
                     }
                     _ => {}
                 }

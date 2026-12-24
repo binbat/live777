@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, anyhow};
 use cli::codec_from_str;
-use sdp::description::common::{Address, ConnectionInformation};
-use sdp::{SessionDescription, description::media::RangedPort};
+use rtc::sdp::description::common::{Address, ConnectionInformation};
+use rtc::sdp::{SessionDescription, description::media::RangedPort};
 use std::io::Cursor;
 use std::net::{IpAddr, Ipv6Addr};
 use std::path::Path;
@@ -187,20 +187,17 @@ pub async fn setup_rtp_output(
     // receivers join the group either way, so the suffix is omitted rather
     // than risk tripping stricter SDP parsers on the receive side
     // (livetwo's own SDP file input included).
-    let connection_info = ConnectionInformation {
-        network_type: "IN".to_string(),
-        address_type: if target_host.parse::<Ipv6Addr>().is_ok() {
-            "IP6"
-        } else {
-            "IP4"
-        }
-        .to_string(),
-        address: Some(Address {
-            address: target_host.to_string(),
-            ttl: None,
-            range: None,
-        }),
-    };
+    let connection_info = ConnectionInformation::default()
+        .with_network_type("IN".to_string())
+        .with_address_type(
+            if target_host.parse::<Ipv6Addr>().is_ok() {
+                "IP6"
+            } else {
+                "IP4"
+            }
+            .to_string(),
+        )
+        .with_address(Address::default().with_address(target_host.to_string()));
 
     let mut session = session;
     session.connection_information = Some(connection_info.clone());
@@ -214,20 +211,14 @@ pub async fn setup_rtp_output(
                 ..
             }) = &media_info.video_transport
         {
-            media.media_name.port = RangedPort {
-                value: *port as isize,
-                range: None,
-            };
+            media.media_name.port = RangedPort::default().with_value(*port);
         } else if media.media_name.media == media_type::AUDIO
             && let Some(rtsp::TransportInfo::Udp {
                 rtp_send_port: Some(port),
                 ..
             }) = &media_info.audio_transport
         {
-            media.media_name.port = RangedPort {
-                value: *port as isize,
-                range: None,
-            };
+            media.media_name.port = RangedPort::default().with_value(*port);
         }
     }
 
@@ -265,7 +256,7 @@ pub async fn setup_rtp_output(
 }
 
 fn extract_codec_from_media(
-    media: &sdp::description::media::MediaDescription,
+    media: &rtc::sdp::description::media::MediaDescription,
 ) -> Option<cli::Codec> {
     media
         .attributes

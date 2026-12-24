@@ -40,7 +40,7 @@ impl DatabaseService {
     }
 }
 
-fn normalize_sqlite_url(database_url: &str) -> Result<String> {
+pub(crate) fn normalize_sqlite_url(database_url: &str) -> Result<String> {
     if !database_url.starts_with("sqlite:") {
         return Ok(database_url.to_string());
     }
@@ -58,9 +58,12 @@ fn normalize_sqlite_url(database_url: &str) -> Result<String> {
         return Ok(database_url.to_string());
     }
 
-    let path_without_prefix = path_section.trim_start_matches("//");
+    let mut path_without_prefix = path_section.trim_start_matches("//");
     if path_without_prefix.is_empty() {
         return Ok(database_url.to_string());
+    }
+    if cfg!(windows) && is_slash_prefixed_windows_drive(path_without_prefix) {
+        path_without_prefix = &path_without_prefix[1..];
     }
 
     let mut db_path = PathBuf::from(path_without_prefix);
@@ -85,15 +88,80 @@ fn normalize_sqlite_url(database_url: &str) -> Result<String> {
         normalized_path = normalized_path.replace('\\', "/");
     }
 
-    let mut normalized_url = if db_path.is_absolute() {
-        format!("sqlite:///{}", normalized_path)
+    let normalized_url = format_sqlite_url(
+        &normalized_path,
+        db_path.is_absolute(),
+        query_section,
+        cfg!(windows),
+    );
+
+    Ok(normalized_url)
+}
+
+fn is_slash_prefixed_windows_drive(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':'
+}
+
+fn format_sqlite_url(
+    raw_path: &str,
+    is_absolute: bool,
+    query_section: Option<&str>,
+    is_windows: bool,
+) -> String {
+    let normalized_path = if is_windows {
+        raw_path.replace('\\', "/")
     } else {
-        format!("sqlite://{}", normalized_path)
+        raw_path.to_string()
+    };
+    let mut normalized_url = if is_absolute {
+        format!("sqlite:///{normalized_path}")
+    } else {
+        format!("sqlite://{normalized_path}")
     };
     if let Some(query) = query_section {
         normalized_url.push('?');
         normalized_url.push_str(query);
     }
+    normalized_url
+}
 
-    Ok(normalized_url)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_url_is_unchanged() {
+        assert_eq!(
+            normalize_sqlite_url("sqlite::memory:").unwrap(),
+            "sqlite::memory:"
+        );
+    }
+
+    #[test]
+    fn normalized_tempdir_url_parses_with_url_crate() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = format!(
+            "sqlite://{}?mode=rwc",
+            dir.path().join("usage.db").display()
+        );
+        let normalized = normalize_sqlite_url(&raw).unwrap();
+        url::Url::parse(&normalized).expect("normalized sqlite URL must parse");
+    }
+
+    #[test]
+    fn windows_drive_path_formats_to_parseable_three_slash_url() {
+        let raw_win_path = r"C:\Users\RUNNER~1\AppData\Local\Temp\.tmpZJMmEK\usage.db";
+        let unnormalized = format!("sqlite://{raw_win_path}?mode=rwc");
+        assert!(
+            url::Url::parse(&unnormalized).is_err(),
+            "unnormalized Windows sqlite URL should reproduce url 2.5.9 rejection"
+        );
+        let formatted = format_sqlite_url(raw_win_path, true, Some("mode=rwc"), true);
+        assert_eq!(
+            formatted,
+            "sqlite:///C:/Users/RUNNER~1/AppData/Local/Temp/.tmpZJMmEK/usage.db?mode=rwc"
+        );
+        url::Url::parse(&formatted).expect("normalized Windows sqlite URL must parse");
+    }
 }

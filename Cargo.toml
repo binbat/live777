@@ -101,14 +101,13 @@ repository = "https://github.com/binbat/live777"
 
 [workspace.dependencies]
 async-trait = "0.1"
-webrtc = { version = "0.22.0-alpha.1", features = ["runtime-tokio"] }
-rtc = "0.22.0-alpha.1"
-rtc-ice = "0.22.0-alpha.1"
-rtc-interceptor = "0.22.0-alpha.1"
-rtc-rtcp = "0.22.0-alpha.1"
-rtc-rtp = "0.22.0-alpha.1"
-rtc-shared = "0.22.0-alpha.1"
-sdp = "0.17.4"
+webrtc = { version = "=0.22.0-alpha.1", features = ["runtime-tokio"] }
+rtc = "=0.22.0-alpha.1"
+rtc-ice = "=0.22.0-alpha.1"
+rtc-interceptor = "=0.22.0-alpha.1"
+rtc-rtcp = "=0.22.0-alpha.1"
+rtc-rtp = "=0.22.0-alpha.1"
+rtc-shared = "=0.22.0-alpha.1"
 
 axum = "0.8"
 axum-extra = "0.12"
