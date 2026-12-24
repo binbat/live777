@@ -680,17 +680,13 @@ impl SourceSpec {
                     );
                 }
                 (Some(w), Some(h)) => {
-                    let requires_even = self
-                        .capture
-                        .as_ref()
-                        .is_some_and(|c| {
-                            c.backend.eq_ignore_ascii_case("isp-mpp")
-                                || c.backend.eq_ignore_ascii_case("axera")
-                        })
-                        || self.encoder.as_ref().is_some_and(|e| {
-                            e.backend.eq_ignore_ascii_case("cedar")
-                                || e.backend.eq_ignore_ascii_case("axera")
-                        });
+                    let requires_even = self.capture.as_ref().is_some_and(|c| {
+                        c.backend.eq_ignore_ascii_case("isp-mpp")
+                            || c.backend.eq_ignore_ascii_case("axera")
+                    }) || self.encoder.as_ref().is_some_and(|e| {
+                        e.backend.eq_ignore_ascii_case("cedar")
+                            || e.backend.eq_ignore_ascii_case("axera")
+                    });
                     if requires_even && ((w & 1) != 0 || (h & 1) != 0) {
                         anyhow::bail!(
                             "tier '{}': capture.width/height must be even for isp-mpp/cedar/axera, got {}x{}",
