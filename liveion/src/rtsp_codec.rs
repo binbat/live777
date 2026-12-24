@@ -9,20 +9,20 @@ use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpCodecParameters};
 pub(crate) fn audio_codec_to_rtc(codec: &rtsp::AudioCodecParams) -> RTCRtpCodecParameters {
     let mime_type = format!("audio/{}", codec.codec.to_uppercase());
 
-    RTCRtpCodecParameters {
-        rtp_codec: RTCRtpCodec {
-            mime_type,
-            clock_rate: codec.clock_rate,
-            channels: codec.channels,
-            sdp_fmtp_line: if codec.codec.to_lowercase() == "opus" {
-                "minptime=10;useinbandfec=1".to_string()
-            } else {
-                String::new()
-            },
-            rtcp_feedback: vec![],
-        },
-        payload_type: codec.payload_type,
-    }
+    RTCRtpCodecParameters::default()
+        .with_rtp_codec(
+            RTCRtpCodec::default()
+                .with_mime_type(mime_type)
+                .with_clock_rate(codec.clock_rate)
+                .with_channels(codec.channels)
+                .with_sdp_fmtp_line(if codec.codec.to_lowercase() == "opus" {
+                    "minptime=10;useinbandfec=1".to_string()
+                } else {
+                    String::new()
+                })
+                .with_rtcp_feedback(vec![]),
+        )
+        .with_payload_type(codec.payload_type)
 }
 
 /// Convert an RTSP video codec announcement into a WebRTC codec description.
@@ -108,14 +108,14 @@ pub(crate) fn video_codec_to_rtc(codec: &rtsp::VideoCodecParams) -> RTCRtpCodecP
         ),
     };
 
-    RTCRtpCodecParameters {
-        rtp_codec: RTCRtpCodec {
-            mime_type: mime.to_string(),
-            clock_rate,
-            channels: 0,
-            sdp_fmtp_line: fmtp,
-            rtcp_feedback: rtsp::video_rtcp_feedback(),
-        },
-        payload_type: pt,
-    }
+    RTCRtpCodecParameters::default()
+        .with_rtp_codec(
+            RTCRtpCodec::default()
+                .with_mime_type(mime.to_string())
+                .with_clock_rate(clock_rate)
+                .with_channels(0)
+                .with_sdp_fmtp_line(fmtp)
+                .with_rtcp_feedback(rtsp::video_rtcp_feedback()),
+        )
+        .with_payload_type(pt)
 }

@@ -265,7 +265,7 @@ async fn forward_rtcp_packet_to_peer(
     let receivers = peer.get_receivers().await;
     let mut target_track = None;
     for receiver in receivers {
-        let track = receiver.track().clone();
+        let track = receiver.track().await;
         let track_ssrcs = track.ssrcs().await;
         if destination_ssrcs
             .iter()
@@ -405,10 +405,9 @@ impl PeerConnectionEventHandler for WhepTrackHandler {
                                             .or(on_track_codec.clone());
                                         if let Some(codec) = first_packet_codec {
                                             let codec_params =
-                                                rtc::rtp_transceiver::rtp_sender::RTCRtpCodecParameters {
-                                                    rtp_codec: codec.clone(),
-                                                    payload_type: rtp_packet.header.payload_type,
-                                                };
+                                                rtc::rtp_transceiver::rtp_sender::RTCRtpCodecParameters::default()
+                                                    .with_rtp_codec(codec.clone())
+                                                    .with_payload_type(rtp_packet.header.payload_type);
                                             let mut info = codec_info.lock().await;
                                             match kind {
                                                 RtpCodecKind::Video => {
@@ -560,7 +559,7 @@ async fn create_peer(
     // reach the track readers for one-way-delay measurement.
     let registry = Registry::new();
     let registry = registry.with(
-        rtc::interceptor::Slot::from(500),
+        rtc::interceptor::Slot::Wire.app_side(1),
         rtcp_forward::RtcpForwarder::new(),
     );
 
@@ -572,7 +571,7 @@ async fn create_peer(
         options.ice_addrs
     };
 
-    let builder = PeerConnectionBuilder::<std::net::SocketAddr>::new()
+    let builder = PeerConnectionBuilder::new()
         .with_media_engine(media_engine)
         .with_interceptor_registry(registry)
         .with_setting_engine(utils::webrtc::setting_engine_for_ice(&ice_addrs))
@@ -599,22 +598,24 @@ async fn create_peer(
 
     peer.add_transceiver_from_kind(
         RtpCodecKind::Video,
-        Some(RTCRtpTransceiverInit {
-            direction: RTCRtpTransceiverDirection::Recvonly,
-            streams: vec![],
-            send_encodings: vec![],
-        }),
+        Some(
+            RTCRtpTransceiverInit::default()
+                .with_direction(RTCRtpTransceiverDirection::Recvonly)
+                .with_streams(vec![])
+                .with_send_encodings(vec![]),
+        ),
     )
     .await
     .map_err(|error| anyhow!(format!("{:?}: {}", error, error)))?;
 
     peer.add_transceiver_from_kind(
         RtpCodecKind::Audio,
-        Some(RTCRtpTransceiverInit {
-            direction: RTCRtpTransceiverDirection::Recvonly,
-            streams: vec![],
-            send_encodings: vec![],
-        }),
+        Some(
+            RTCRtpTransceiverInit::default()
+                .with_direction(RTCRtpTransceiverDirection::Recvonly)
+                .with_streams(vec![])
+                .with_send_encodings(vec![]),
+        ),
     )
     .await
     .map_err(|error| anyhow!(format!("{:?}: {}", error, error)))?;

@@ -145,11 +145,10 @@ fn is_benchmarking_ipv4(ip: Ipv4Addr) -> bool {
 impl From<IceServer> for RTCIceServer {
     fn from(val: IceServer) -> Self {
         let urls = val.rtc_urls();
-        RTCIceServer {
-            urls,
-            username: val.username,
-            credential: val.credential,
-        }
+        RTCIceServer::default()
+            .with_urls(urls)
+            .with_username(val.username)
+            .with_credential(val.credential)
     }
 }
 

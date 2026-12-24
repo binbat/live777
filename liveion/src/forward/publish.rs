@@ -168,7 +168,7 @@ impl PublishRTCPeerConnection {
             }
             let mut found = false;
             for receiver in &receivers {
-                let track = receiver.track();
+                let track = receiver.track().await;
                 let ssrcs = track.ssrcs().await;
                 if ssrcs.contains(&media_ssrc) {
                     found = true;

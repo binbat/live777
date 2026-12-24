@@ -365,7 +365,7 @@ impl RePayloadCodec {
                 payload.len()
             );
 
-            packets.push(Packet { header, payload });
+            packets.push(Packet::new(header, payload));
         }
 
         debug!("Generated {} H.265 RTP packets", packets.len());
@@ -553,7 +553,7 @@ impl RePayload for RePayloadCodec {
                             header.sequence_number = self.base.sequence_number;
                             header.marker = i == length - 1;
                             self.base.sequence_number = self.base.sequence_number.wrapping_add(1);
-                            Packet { header, payload }
+                            Packet::new(header, payload)
                         })
                         .collect::<Vec<Packet>>()
                 }
@@ -602,18 +602,16 @@ mod tests {
     fn av1_packet(marker: bool, aggregation_header: u8) -> Packet {
         // Aggregation header + a minimal Frame OBU (type 6, no size field).
         let payload = Bytes::from(vec![aggregation_header, 0x30, 0x01, 0x02, 0x03]);
-        Packet {
-            header: rtc::rtp::header::Header {
-                version: 2,
-                marker,
-                payload_type: 96,
-                sequence_number: 1,
-                timestamp: 1000,
-                ssrc: 0x1234,
-                ..Default::default()
-            },
+        Packet::new(
+            rtc::rtp::header::Header::default()
+                .with_version(2)
+                .with_marker(marker)
+                .with_payload_type(96)
+                .with_sequence_number(1)
+                .with_timestamp(1000)
+                .with_ssrc(0x1234),
             payload,
-        }
+        )
     }
 
     /// `marker=1` with `Y=0` is a normal end of temporal unit: the frame is
@@ -642,18 +640,16 @@ mod tests {
     }
 
     fn h264_packet(marker: bool, seq: u16, nal: &[u8]) -> Packet {
-        Packet {
-            header: rtc::rtp::header::Header {
-                version: 2,
-                marker,
-                payload_type: 96,
-                sequence_number: seq,
-                timestamp: 1000,
-                ssrc: 0x1234,
-                ..Default::default()
-            },
-            payload: Bytes::from(nal.to_vec()),
-        }
+        Packet::new(
+            rtc::rtp::header::Header::default()
+                .with_version(2)
+                .with_marker(marker)
+                .with_payload_type(96)
+                .with_sequence_number(seq)
+                .with_timestamp(1000)
+                .with_ssrc(0x1234),
+            Bytes::from(nal.to_vec()),
+        )
     }
 
     /// Senders that write SPS/PPS inline only on their own cadence (robot

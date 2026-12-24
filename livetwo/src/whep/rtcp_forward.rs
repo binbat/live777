@@ -11,7 +11,9 @@
 
 use std::collections::VecDeque;
 
-use rtc::interceptor::{Attribute, Interceptor, Packet, StreamInfo, TaggedPacket};
+use rtc::interceptor::{
+    Attribute, Interceptor, Packet, StreamInfo, TaggedInterceptorEvent, TaggedPacket,
+};
 use rtc::sansio::Protocol;
 use rtc::shared::error::Error;
 
@@ -35,10 +37,10 @@ impl Default for RtcpForwarder {
     }
 }
 
-impl Protocol<TaggedPacket, TaggedPacket, ()> for RtcpForwarder {
+impl Protocol<TaggedPacket, TaggedPacket, TaggedInterceptorEvent> for RtcpForwarder {
     type Rout = TaggedPacket;
     type Wout = TaggedPacket;
-    type Eout = ();
+    type Eout = TaggedInterceptorEvent;
     type Time = std::time::Instant;
     type Error = Error;
 
@@ -64,10 +66,10 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RtcpForwarder {
     fn poll_write(&mut self) -> Option<TaggedPacket> {
         self.write_queue.pop_front()
     }
-    fn handle_event(&mut self, _evt: ()) -> Result<(), Error> {
+    fn handle_event(&mut self, _evt: TaggedInterceptorEvent) -> Result<(), Error> {
         Ok(())
     }
-    fn poll_event(&mut self) -> Option<()> {
+    fn poll_event(&mut self) -> Option<TaggedInterceptorEvent> {
         None
     }
     fn handle_timeout(&mut self, _now: std::time::Instant) -> Result<(), Error> {
@@ -76,7 +78,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RtcpForwarder {
     fn poll_timeout(&mut self) -> Option<std::time::Instant> {
         None
     }
-    fn close(&mut self) -> Result<(), Error> {
+    fn close(&mut self, _now: std::time::Instant) -> Result<(), Error> {
         self.read_queue.clear();
         self.write_queue.clear();
         Ok(())

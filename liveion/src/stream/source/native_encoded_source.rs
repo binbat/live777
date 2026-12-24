@@ -286,7 +286,7 @@ impl NativeEncodedSource {
                 let codec_typed =
                     SourceVideoCodec::try_from(codec).unwrap_or(SourceVideoCodec::H264);
                 let payloader: Box<dyn Payloader> = match codec_typed {
-                    SourceVideoCodec::H265 => Box::new(HevcPayloader),
+                    SourceVideoCodec::H265 => Box::new(HevcPayloader::default()),
                     SourceVideoCodec::Av1 => Box::new(Av1Payloader::default()),
                     SourceVideoCodec::Vp8 => Box::new(Vp8Payloader::default()),
                     SourceVideoCodec::Vp9 => Box::new(Vp9Payloader::default()),
@@ -558,29 +558,28 @@ impl NativeEncodedSource {
             _ => String::new(),
         };
 
-        Some(RTCRtpCodecParameters {
-            rtp_codec: RTCRtpCodec {
-                mime_type,
-                clock_rate: params.clock_rate,
-                channels: 0,
-                sdp_fmtp_line,
-                rtcp_feedback: vec![
-                    RTCPFeedback {
-                        typ: "goog-remb".into(),
-                        parameter: "".into(),
-                    },
-                    RTCPFeedback {
-                        typ: "nack".into(),
-                        parameter: "".into(),
-                    },
-                    RTCPFeedback {
-                        typ: "nack".into(),
-                        parameter: "pli".into(),
-                    },
-                ],
-            },
-            payload_type: params.payload_type as u8,
-        })
+        Some(
+            RTCRtpCodecParameters::default()
+                .with_rtp_codec(
+                    RTCRtpCodec::default()
+                        .with_mime_type(mime_type)
+                        .with_clock_rate(params.clock_rate)
+                        .with_channels(0)
+                        .with_sdp_fmtp_line(sdp_fmtp_line)
+                        .with_rtcp_feedback(vec![
+                            RTCPFeedback::default()
+                                .with_typ("goog-remb".into())
+                                .with_parameter("".into()),
+                            RTCPFeedback::default()
+                                .with_typ("nack".into())
+                                .with_parameter("".into()),
+                            RTCPFeedback::default()
+                                .with_typ("nack".into())
+                                .with_parameter("pli".into()),
+                        ]),
+                )
+                .with_payload_type(params.payload_type as u8),
+        )
     }
 
     #[cfg(feature = "source")]
@@ -595,16 +594,18 @@ impl NativeEncodedSource {
             // Fixed wire contract (RFC 7587), mirroring the Opus codec
             // literal in livetwo's whipsynth packetizer: Opus 48 kHz,
             // payload type 111, stereo SDP channel count.
-            return Some(RTCRtpCodecParameters {
-                rtp_codec: RTCRtpCodec {
-                    mime_type: MIME_TYPE_OPUS.to_owned(),
-                    clock_rate: params.clock_rate,
-                    channels: 2,
-                    sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
-                    rtcp_feedback: vec![],
-                },
-                payload_type: params.payload_type as u8,
-            });
+            return Some(
+                RTCRtpCodecParameters::default()
+                    .with_rtp_codec(
+                        RTCRtpCodec::default()
+                            .with_mime_type(MIME_TYPE_OPUS.to_owned())
+                            .with_clock_rate(params.clock_rate)
+                            .with_channels(2)
+                            .with_sdp_fmtp_line("minptime=10;useinbandfec=1".to_owned())
+                            .with_rtcp_feedback(vec![]),
+                    )
+                    .with_payload_type(params.payload_type as u8),
+            );
         }
         None
     }
@@ -873,18 +874,16 @@ mod tests {
                 .subscribe()
         };
 
-        let packet = Packet {
-            header: Header {
-                version: 2,
-                marker: true,
-                payload_type: 111,
-                sequence_number: 1,
-                timestamp: 960,
-                ssrc: 0x1234,
-                ..Default::default()
-            },
-            payload: bytes::Bytes::from_static(&[0xF8, 0x01]),
-        };
+        let packet = Packet::new(
+            Header::default()
+                .with_version(2)
+                .with_marker(true)
+                .with_payload_type(111)
+                .with_sequence_number(1)
+                .with_timestamp(960)
+                .with_ssrc(0x1234),
+            bytes::Bytes::from_static(&[0xF8, 0x01]),
+        );
         forward
             .inject_audio_rtp_packet(std::sync::Arc::new(packet))
             .await
@@ -898,13 +897,8 @@ mod tests {
         assert_eq!(received.payload.to_vec(), vec![0xF8, 0x01]);
 
         // No video track: video injection must report the missing leg.
-        let video_packet = Packet {
-            header: Header {
-                payload_type: 96,
-                ..Default::default()
-            },
-            payload: bytes::Bytes::new(),
-        };
+        let video_packet =
+            Packet::new(Header::default().with_payload_type(96), bytes::Bytes::new());
         forward
             .inject_video_rtp_packet(std::sync::Arc::new(video_packet))
             .await

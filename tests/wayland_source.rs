@@ -152,7 +152,7 @@ async fn start_whep_subscriber(
     let mut media_engine = MediaEngine::default();
     media_engine.register_default_codecs().unwrap();
     let sub_peer: Arc<dyn PeerConnection> = Arc::new(
-        PeerConnectionBuilder::<SocketAddr>::new()
+        PeerConnectionBuilder::new()
             .with_media_engine(media_engine)
             .with_handler(sub_handler)
             .with_udp_addrs(common::loopback_ice_udp_addrs())
@@ -167,11 +167,12 @@ async fn start_whep_subscriber(
     sub_peer
         .add_transceiver_from_kind(
             RtpCodecKind::Video,
-            Some(RTCRtpTransceiverInit {
-                direction: RTCRtpTransceiverDirection::Recvonly,
-                streams: vec![],
-                send_encodings: vec![],
-            }),
+            Some(
+                RTCRtpTransceiverInit::default()
+                    .with_direction(RTCRtpTransceiverDirection::Recvonly)
+                    .with_streams(vec![])
+                    .with_send_encodings(vec![]),
+            ),
         )
         .await
         .unwrap();

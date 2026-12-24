@@ -144,7 +144,7 @@ async fn whep_subscribe_before_publish_with_codec_switch_receives_media() {
     let mut sub_media_engine = MediaEngine::default();
     sub_media_engine.register_default_codecs().unwrap();
     let sub_peer: Arc<dyn PeerConnection> = Arc::new(
-        PeerConnectionBuilder::<SocketAddr>::new()
+        PeerConnectionBuilder::new()
             .with_media_engine(sub_media_engine)
             .with_handler(sub_handler)
             .with_udp_addrs(common::loopback_ice_udp_addrs())
@@ -156,11 +156,12 @@ async fn whep_subscribe_before_publish_with_codec_switch_receives_media() {
     sub_peer
         .add_transceiver_from_kind(
             RtpCodecKind::Video,
-            Some(RTCRtpTransceiverInit {
-                direction: RTCRtpTransceiverDirection::Recvonly,
-                streams: vec![],
-                send_encodings: vec![],
-            }),
+            Some(
+                RTCRtpTransceiverInit::default()
+                    .with_direction(RTCRtpTransceiverDirection::Recvonly)
+                    .with_streams(vec![])
+                    .with_send_encodings(vec![]),
+            ),
         )
         .await
         .unwrap();
@@ -200,21 +201,21 @@ async fn whep_subscribe_before_publish_with_codec_switch_receives_media() {
     let mut pub_media_engine = MediaEngine::default();
     pub_media_engine
         .register_codec(
-            RTCRtpCodecParameters {
-                rtp_codec: RTCRtpCodec {
-                    mime_type: "video/VP9".to_owned(),
-                    clock_rate: 90000,
-                    channels: 0,
-                    sdp_fmtp_line: "profile-id=0".to_owned(),
-                    rtcp_feedback: vec![],
-                },
-                payload_type: 98,
-            },
+            RTCRtpCodecParameters::default()
+                .with_rtp_codec(
+                    RTCRtpCodec::default()
+                        .with_mime_type("video/VP9".to_owned())
+                        .with_clock_rate(90000)
+                        .with_channels(0)
+                        .with_sdp_fmtp_line("profile-id=0".to_owned())
+                        .with_rtcp_feedback(vec![]),
+                )
+                .with_payload_type(98),
             RtpCodecKind::Video,
         )
         .unwrap();
     let pub_peer: Arc<dyn PeerConnection> = Arc::new(
-        PeerConnectionBuilder::<SocketAddr>::new()
+        PeerConnectionBuilder::new()
             .with_media_engine(pub_media_engine)
             .with_handler(pub_handler)
             .with_udp_addrs(common::loopback_ice_udp_addrs())
@@ -230,20 +231,20 @@ async fn whep_subscribe_before_publish_with_codec_switch_receives_media() {
         "early-subscribe-video".to_owned(),
         "early-subscribe".to_owned(),
         RtpCodecKind::Video,
-        vec![RTCRtpEncodingParameters {
-            rtp_coding_parameters: RTCRtpCodingParameters {
-                ssrc: Some(publish_ssrc),
-                ..Default::default()
-            },
-            codec: RTCRtpCodec {
-                mime_type: "video/VP9".to_owned(),
-                clock_rate: 90000,
-                channels: 0,
-                sdp_fmtp_line: "profile-id=0".to_owned(),
-                rtcp_feedback: vec![],
-            },
-            ..Default::default()
-        }],
+        vec![
+            RTCRtpEncodingParameters::default()
+                .with_rtp_coding_parameters(
+                    RTCRtpCodingParameters::default().with_ssrc(publish_ssrc),
+                )
+                .with_codec(
+                    RTCRtpCodec::default()
+                        .with_mime_type("video/VP9".to_owned())
+                        .with_clock_rate(90000)
+                        .with_channels(0)
+                        .with_sdp_fmtp_line("profile-id=0".to_owned())
+                        .with_rtcp_feedback(vec![]),
+                ),
+        ],
     )));
     pub_peer.add_track(track.clone()).await.unwrap();
 
@@ -277,19 +278,17 @@ async fn whep_subscribe_before_publish_with_codec_switch_receives_media() {
         let mut sequence_number: u16 = 0;
         let mut timestamp: u32 = 0;
         for _ in 0..500 {
-            let packet = Packet {
-                header: Header {
-                    version: 2,
-                    payload_type: 98,
-                    sequence_number,
-                    timestamp,
-                    ssrc: publish_ssrc,
-                    ..Default::default()
-                },
+            let packet = Packet::new(
+                Header::default()
+                    .with_version(2)
+                    .with_payload_type(98)
+                    .with_sequence_number(sequence_number)
+                    .with_timestamp(timestamp)
+                    .with_ssrc(publish_ssrc),
                 // Minimal VP9 payload descriptor + dummy picture data; the
                 // SFU forwards RTP without parsing the payload.
-                payload: vec![0x90, 0x80, 0x01, 0x02, 0x03, 0x04].into(),
-            };
+                vec![0x90, 0x80, 0x01, 0x02, 0x03, 0x04].into(),
+            );
             if track.write_rtp(packet).await.is_err() {
                 break;
             }

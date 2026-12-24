@@ -18,8 +18,8 @@ use tokio::sync::RwLock;
 use tracing::{debug, info, trace};
 use webrtc::peer_connection::RTCSessionDescription;
 use webrtc::peer_connection::crypto::RTCCryptoProvider;
-use webrtc::peer_connection::transport::tcp_mux::{TCPMux, TCPMuxDefault};
-use webrtc::peer_connection::transport::udp_mux::{UDPMux, UDPMuxDefault};
+use webrtc::peer_connection::transport::tcp_mux::{TcpMux, TcpMuxDefault};
+use webrtc::peer_connection::transport::udp_mux::{UdpMux, UdpMuxDefault};
 
 #[cfg(feature = "source")]
 use crate::forward::VIRTUAL_SOURCE_SESSION;
@@ -113,11 +113,11 @@ pub struct Manager {
     /// Single shared UDP socket every server-side session multiplexes over
     /// (fixed `udp://` port in `[webrtc] ice_addrs`), created once at startup.
     /// `None` = per-connection binds of `ice_udp_addrs` (or UDP disabled).
-    udp_mux: Option<Arc<dyn UDPMux>>,
+    udp_mux: Option<Arc<dyn UdpMux>>,
     /// Single shared ICE-TCP listener every server-side session accepts on
     /// (fixed `tcp://` port in `[webrtc] ice_addrs`), created once at startup.
     /// `None` = per-connection binds of `ice_tcp_addrs` (or TCP disabled).
-    tcp_mux: Option<Arc<dyn TCPMux>>,
+    tcp_mux: Option<Arc<dyn TcpMux>>,
     /// Shared crypto provider used by `udp_mux` and passed into sessions.
     crypto_provider: Option<Arc<dyn RTCCryptoProvider>>,
     event_sender: broadcast::Sender<Event>,
@@ -277,24 +277,24 @@ impl Manager {
                     .expect("no async runtime found for the WebRTC UDP mux");
                 let crypto = webrtc::peer_connection::crypto::default_provider()
                     .expect("failed to resolve a default crypto provider for the WebRTC UDP mux");
-                let mux = UDPMuxDefault::new(runtime, socket, crypto.clone())
+                let mux = UdpMuxDefault::new(runtime, socket, crypto.clone())
                     .unwrap_or_else(|e| panic!("Failed to create WebRTC UDP mux on {addr}: {e}"));
                 let bound = mux.local_addr().unwrap_or(addr);
                 info!("WebRTC UDP mux: all sessions share {}", bound);
-                (Some(mux as Arc<dyn UDPMux>), Some(crypto))
+                (Some(mux as Arc<dyn UdpMux>), Some(crypto))
             }
             None => (None, None),
         };
-        let tcp_mux: Option<Arc<dyn TCPMux>> = cfg.ice_tcp_mux.map(|addr| {
+        let tcp_mux: Option<Arc<dyn TcpMux>> = cfg.ice_tcp_mux.map(|addr| {
             let listener = std::net::TcpListener::bind(addr)
                 .unwrap_or_else(|e| panic!("Failed to bind webrtc.ice_addrs TCP mux {addr}: {e}"));
             let runtime = webrtc::runtime::default_runtime()
                 .expect("no async runtime found for the WebRTC TCP mux");
-            let mux = TCPMuxDefault::new(runtime, listener)
+            let mux = TcpMuxDefault::new(runtime, listener)
                 .unwrap_or_else(|e| panic!("Failed to create WebRTC TCP mux on {addr}: {e}"));
             let bound = mux.local_addr().unwrap_or(addr);
             info!("WebRTC TCP mux: all sessions share {}", bound);
-            mux as Arc<dyn TCPMux>
+            mux as Arc<dyn TcpMux>
         });
         if udp_mux.is_some() || tcp_mux.is_some() {
             let udp_weak = udp_mux.as_ref().map(Arc::downgrade);

@@ -175,11 +175,12 @@ impl Client {
                     continue;
                 }
 
-                ice_servers.push(RTCIceServer {
-                    urls: vec![link.raw_uri.to_string().replacen("://", ":", 1)],
-                    username: link.params.remove("username").unwrap_or("".to_owned()),
-                    credential: link.params.remove("credential").unwrap_or("".to_owned()),
-                })
+                ice_servers.push(
+                    RTCIceServer::default()
+                        .with_urls(vec![link.raw_uri.to_string().replacen("://", ":", 1)])
+                        .with_username(link.params.remove("username").unwrap_or("".to_owned()))
+                        .with_credential(link.params.remove("credential").unwrap_or("".to_owned())),
+                )
             }
         }
         Ok(ice_servers)

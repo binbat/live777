@@ -586,10 +586,9 @@ impl SourceBridge {
                                 continue;
                             };
 
-                            let pli = rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication {
-                                sender_ssrc: 0,
-                                media_ssrc: ssrc,
-                            };
+                            let pli = rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication::default()
+                                .with_sender_ssrc(0)
+                                .with_media_ssrc(ssrc);
 
                             match pli.marshal() {
                                 Ok(buf) => {
@@ -625,11 +624,10 @@ impl SourceBridge {
                                 continue;
                             };
 
-                            let fir = rtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest {
-                                sender_ssrc: 0,
-                                media_ssrc: ssrc,
-                                fir: vec![],
-                            };
+                            let fir = rtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest::default()
+                                .with_sender_ssrc(0)
+                                .with_media_ssrc(ssrc)
+                                .with_fir(vec![]);
 
                             match fir.marshal() {
                                 Ok(buf) => {
@@ -691,7 +689,7 @@ impl SourceBridge {
                             if let Some(peer) = forward.get_subscribe_peer(&subscribe_info.id).await {
                                 for transceiver in peer.get_transceivers().await {
                                     if let Ok(Some(sender)) = transceiver.sender().await {
-                                        let track_local = sender.track();
+                                        let track_local = sender.track().await;
                                         // A peer has one sender per media kind;
                                         // send each track's SR only on the
                                         // sender carrying the same kind.
@@ -799,18 +797,16 @@ mod integration_tests {
         payload.extend_from_slice(&[0x10]); // aggregation header: W=1
         payload.extend_from_slice(obu);
 
-        Packet {
-            header: Header {
-                version: 2,
-                marker,
-                payload_type: 96,
-                sequence_number: seq,
-                timestamp,
-                ssrc: 0xDEADBEEF,
-                ..Default::default()
-            },
-            payload: payload.freeze(),
-        }
+        Packet::new(
+            Header::default()
+                .with_version(2)
+                .with_marker(marker)
+                .with_payload_type(96)
+                .with_sequence_number(seq)
+                .with_timestamp(timestamp)
+                .with_ssrc(0xDEADBEEF),
+            payload.freeze(),
+        )
     }
 
     #[tokio::test]
@@ -823,25 +819,23 @@ mod integration_tests {
             tokio::sync::broadcast::channel(4).0,
         );
 
-        let codec = RTCRtpCodecParameters {
-            rtp_codec: RTCRtpCodec {
-                mime_type: "video/AV1".to_owned(),
-                clock_rate: 90000,
-                channels: 0,
-                sdp_fmtp_line: "".to_owned(),
-                rtcp_feedback: vec![
-                    RTCPFeedback {
-                        typ: "nack".to_owned(),
-                        parameter: "".to_owned(),
-                    },
-                    RTCPFeedback {
-                        typ: "nack".to_owned(),
-                        parameter: "pli".to_owned(),
-                    },
-                ],
-            },
-            payload_type: 96,
-        };
+        let codec = RTCRtpCodecParameters::default()
+            .with_rtp_codec(
+                RTCRtpCodec::default()
+                    .with_mime_type("video/AV1".to_owned())
+                    .with_clock_rate(90000)
+                    .with_channels(0)
+                    .with_sdp_fmtp_line("".to_owned())
+                    .with_rtcp_feedback(vec![
+                        RTCPFeedback::default()
+                            .with_typ("nack".to_owned())
+                            .with_parameter("".to_owned()),
+                        RTCPFeedback::default()
+                            .with_typ("nack".to_owned())
+                            .with_parameter("pli".to_owned()),
+                    ]),
+            )
+            .with_payload_type(96);
 
         forward
             .add_virtual_track(RtpCodecKind::Video, codec)

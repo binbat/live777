@@ -190,10 +190,11 @@ impl ManualTwccFeedback {
                     SymbolTypeTcc::PacketReceivedLargeDelta
                 };
                 symbols.push(symbol);
-                recv_deltas.push(RecvDelta {
-                    type_tcc_packet: symbol,
-                    delta: delta_us_rounded,
-                });
+                recv_deltas.push(
+                    RecvDelta::default()
+                        .with_type_tcc_packet(symbol)
+                        .with_delta(delta_us_rounded),
+                );
                 last_timestamp_us += delta_us_rounded;
             } else {
                 symbols.push(SymbolTypeTcc::PacketNotReceived);
@@ -201,16 +202,15 @@ impl ManualTwccFeedback {
         }
 
         let packet_chunks = encode_twcc_status_chunks(&symbols);
-        let packet = TransportLayerCc {
-            sender_ssrc: self.sender_ssrc,
-            media_ssrc: self.media_ssrc,
-            base_sequence_number,
-            packet_status_count,
-            reference_time: reference_time as u32,
-            fb_pkt_count: self.fb_pkt_count,
-            packet_chunks,
-            recv_deltas,
-        };
+        let packet = TransportLayerCc::default()
+            .with_sender_ssrc(self.sender_ssrc)
+            .with_media_ssrc(self.media_ssrc)
+            .with_base_sequence_number(base_sequence_number)
+            .with_packet_status_count(packet_status_count)
+            .with_reference_time(reference_time as u32)
+            .with_fb_pkt_count(self.fb_pkt_count)
+            .with_packet_chunks(packet_chunks)
+            .with_recv_deltas(recv_deltas);
 
         self.fb_pkt_count = self.fb_pkt_count.wrapping_add(1);
         self.arrivals_us.clear();
@@ -268,21 +268,23 @@ fn encode_twcc_status_chunks(symbols: &[SymbolTypeTcc]) -> Vec<PacketStatusChunk
             .count();
         if same_run_len >= 7 {
             let run_length = same_run_len.min(0x1fff);
-            chunks.push(PacketStatusChunk::RunLengthChunk(RunLengthChunk {
-                type_tcc: StatusChunkTypeTcc::RunLengthChunk,
-                packet_status_symbol: remaining[0],
-                run_length: run_length as u16,
-            }));
+            chunks.push(PacketStatusChunk::RunLengthChunk(
+                RunLengthChunk::default()
+                    .with_type_tcc(StatusChunkTypeTcc::RunLengthChunk)
+                    .with_packet_status_symbol(remaining[0])
+                    .with_run_length(run_length as u16),
+            ));
             i += run_length;
             continue;
         }
 
         let count = remaining.len().min(7);
-        chunks.push(PacketStatusChunk::StatusVectorChunk(StatusVectorChunk {
-            type_tcc: StatusChunkTypeTcc::StatusVectorChunk,
-            symbol_size: SymbolSizeTypeTcc::TwoBit,
-            symbol_list: remaining[..count].to_vec(),
-        }));
+        chunks.push(PacketStatusChunk::StatusVectorChunk(
+            StatusVectorChunk::default()
+                .with_type_tcc(StatusChunkTypeTcc::StatusVectorChunk)
+                .with_symbol_size(SymbolSizeTypeTcc::TwoBit)
+                .with_symbol_list(remaining[..count].to_vec()),
+        ));
         i += count;
     }
     chunks
@@ -952,14 +954,14 @@ impl VirtualPublishTrack {
             (elapsed.as_secs_f64() * self.clock_rate as f64) as u32
         };
 
-        Some(Box::new(rtc_rtcp::sender_report::SenderReport {
-            ssrc,
-            ntp_time: system_time_to_ntp(ntp_time),
-            rtp_time,
-            packet_count: self.packets_sent.load(Ordering::Relaxed) as u32,
-            octet_count: self.bytes_sent.load(Ordering::Relaxed) as u32,
-            ..Default::default()
-        }))
+        Some(Box::new(
+            rtc_rtcp::sender_report::SenderReport::default()
+                .with_ssrc(ssrc)
+                .with_ntp_time(system_time_to_ntp(ntp_time))
+                .with_rtp_time(rtp_time)
+                .with_packet_count(self.packets_sent.load(Ordering::Relaxed) as u32)
+                .with_octet_count(self.bytes_sent.load(Ordering::Relaxed) as u32),
+        ))
     }
 }
 

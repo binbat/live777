@@ -2,7 +2,6 @@ use anyhow::{Result, anyhow};
 use libwish::Client;
 use rtc::ice::mdns::MulticastDnsMode;
 use rtc::ice::network_type::NetworkType;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -64,9 +63,9 @@ fn setting_engine_with_options(
 }
 
 pub fn apply_ice_addrs(
-    builder: PeerConnectionBuilder<SocketAddr>,
+    builder: PeerConnectionBuilder,
     addrs: &api::webrtc::IceClientAddrs,
-) -> PeerConnectionBuilder<SocketAddr> {
+) -> PeerConnectionBuilder {
     let builder = if !addrs.udp.is_empty() {
         builder.with_udp_addrs(addrs.udp.clone())
     } else {

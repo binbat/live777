@@ -204,18 +204,16 @@ mod tests {
         payload.extend_from_slice(&[0x10]); // W=1 aggregation header
         payload.extend_from_slice(obu);
 
-        Packet {
-            header: rtc_rtp::header::Header {
-                version: 2,
-                marker,
-                payload_type: 96,
-                sequence_number: seq,
-                timestamp,
-                ssrc: 0x12345678,
-                ..Default::default()
-            },
-            payload: payload.freeze(),
-        }
+        Packet::new(
+            rtc_rtp::header::Header::default()
+                .with_version(2)
+                .with_marker(marker)
+                .with_payload_type(96)
+                .with_sequence_number(seq)
+                .with_timestamp(timestamp)
+                .with_ssrc(0x12345678),
+            payload.freeze(),
+        )
     }
 
     #[test]
@@ -238,35 +236,31 @@ mod tests {
         let mut p1 = BytesMut::with_capacity(1 + split);
         p1.extend_from_slice(&[0x50]); // W=1, Y=1
         p1.extend_from_slice(&obu[..split]);
-        let pkt1 = Packet {
-            header: rtc_rtp::header::Header {
-                version: 2,
-                marker: false,
-                payload_type: 96,
-                sequence_number: 10,
-                timestamp: 2000,
-                ssrc: 0x12345678,
-                ..Default::default()
-            },
-            payload: p1.freeze(),
-        };
+        let pkt1 = Packet::new(
+            rtc_rtp::header::Header::default()
+                .with_version(2)
+                .with_marker(false)
+                .with_payload_type(96)
+                .with_sequence_number(10)
+                .with_timestamp(2000)
+                .with_ssrc(0x12345678),
+            p1.freeze(),
+        );
 
         // Fragment 2: Z=1, W=1, marker=true
         let mut p2 = BytesMut::with_capacity(1 + obu.len() - split);
         p2.extend_from_slice(&[0x90]); // Z=1, W=1
         p2.extend_from_slice(&obu[split..]);
-        let pkt2 = Packet {
-            header: rtc_rtp::header::Header {
-                version: 2,
-                marker: true,
-                payload_type: 96,
-                sequence_number: 11,
-                timestamp: 2000,
-                ssrc: 0x12345678,
-                ..Default::default()
-            },
-            payload: p2.freeze(),
-        };
+        let pkt2 = Packet::new(
+            rtc_rtp::header::Header::default()
+                .with_version(2)
+                .with_marker(true)
+                .with_payload_type(96)
+                .with_sequence_number(11)
+                .with_timestamp(2000)
+                .with_ssrc(0x12345678),
+            p2.freeze(),
+        );
 
         let mut a = Av1Assembler::new();
         assert!(a.feed(&pkt1).unwrap().is_none(), "fragment 1 incomplete");
@@ -314,18 +308,16 @@ mod tests {
         payload.extend_from_slice(&[0x50]); // W=1, Y=1
         payload.extend_from_slice(&[0xFF; 10]); // not valid AV1 OBU
 
-        let pkt = Packet {
-            header: rtc_rtp::header::Header {
-                version: 2,
-                marker: true,
-                payload_type: 96,
-                sequence_number: 1,
-                timestamp: 1000,
-                ssrc: 0x12345678,
-                ..Default::default()
-            },
-            payload: payload.freeze(),
-        };
+        let pkt = Packet::new(
+            rtc_rtp::header::Header::default()
+                .with_version(2)
+                .with_marker(true)
+                .with_payload_type(96)
+                .with_sequence_number(1)
+                .with_timestamp(1000)
+                .with_ssrc(0x12345678),
+            payload.freeze(),
+        );
 
         let mut a = Av1Assembler::new();
         // Bad payload should error, and assembler should be reset after.
