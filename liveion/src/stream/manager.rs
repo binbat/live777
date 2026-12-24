@@ -1710,7 +1710,10 @@ impl Manager {
         &self,
         streams: Vec<String>,
     ) -> Result<tokio::sync::mpsc::Receiver<Vec<api::response::Stream>>> {
-        let (send, recv) = tokio::sync::mpsc::channel(64);
+        // A newer full snapshot supersedes older ones. Keep a single item of
+        // backpressure so a slow dashboard or Liveman replica cannot accumulate
+        // a queue of obsolete full snapshots.
+        let (send, recv) = tokio::sync::mpsc::channel(1);
         let mut event_recv = self.event_sender.subscribe();
         let stream_map = self.stream_map.clone();
         let stream_cfg = self.config.stream.clone();
@@ -1725,6 +1728,7 @@ impl Manager {
             // idle server sends nothing.
             let mut last_payload: Option<String> = None;
 
+            #[allow(clippy::too_many_arguments)]
             async fn send_snapshot(
                 stream_map: &Arc<RwLock<HashMap<String, PeerForward>>>,
                 stream_cfg: &crate::config::StreamConfig,
@@ -1732,21 +1736,47 @@ impl Manager {
                 streams: &[String],
                 last_payload: &mut Option<String>,
                 send: &tokio::sync::mpsc::Sender<Vec<api::response::Stream>>,
+                event_recv: &mut broadcast::Receiver<Event>,
+                stats_version: &mut watch::Receiver<u64>,
+                cancel: &CancellationToken,
             ) -> bool {
+                let permit = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return false,
+                    permit = send.reserve() => match permit {
+                        Ok(permit) => permit,
+                        Err(_) => return false,
+                    },
+                };
+                // Drain events and stats ticks queued while waiting for a slow
+                // consumer so they fold into this single snapshot.
+                let mut events_closed = false;
+                loop {
+                    match event_recv.try_recv() {
+                        Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+                        Err(broadcast::error::TryRecvError::Empty) => break,
+                        Err(broadcast::error::TryRecvError::Closed) => {
+                            events_closed = true;
+                            break;
+                        }
+                    }
+                }
+                let _ = stats_version.borrow_and_update();
                 let infos =
                     Manager::do_snapshot(stream_map, stream_cfg, virtual_subscribers, streams)
                         .await;
                 let Ok(payload) = serde_json::to_string(&infos) else {
                     // Plain-data structs cannot realistically fail to
                     // serialize; keep the stream alive if they ever do.
-                    return true;
+                    return !events_closed;
                 };
                 if last_payload.as_deref() == Some(payload.as_str()) {
-                    return true;
+                    return !events_closed;
                 }
                 trace!("sse send snapshot with {} streams", infos.len());
                 *last_payload = Some(payload);
-                send.send(infos).await.is_ok()
+                permit.send(infos);
+                !events_closed
             }
 
             // Send an initial snapshot so the consumer has current state immediately.
@@ -1757,6 +1787,9 @@ impl Manager {
                 &streams,
                 &mut last_payload,
                 &send,
+                &mut event_recv,
+                &mut stats_version,
+                &cancel,
             )
             .await
             {
@@ -1765,18 +1798,53 @@ impl Manager {
 
             loop {
                 tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        break;
+                    }
                     event = event_recv.recv() => {
-                        match event {
+                        let mut relevant = match event {
                             Ok(event) => {
-                                if !(streams.is_empty() || streams.iter().any(|s| s == event.stream())) {
-                                    continue;
-                                }
+                                streams.is_empty() || streams.iter().any(|s| s == event.stream())
                             }
                             // Re-sync unconditionally after dropping events.
-                            Err(broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(broadcast::error::RecvError::Lagged(_)) => true,
                             Err(broadcast::error::RecvError::Closed) => break,
+                        };
+                        let mut events_closed = false;
+                        loop {
+                            match event_recv.try_recv() {
+                                Ok(event) => {
+                                    relevant |= streams.is_empty()
+                                        || streams.iter().any(|s| s == event.stream());
+                                }
+                                Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                                    relevant = true;
+                                }
+                                Err(broadcast::error::TryRecvError::Empty) => break,
+                                Err(broadcast::error::TryRecvError::Closed) => {
+                                    events_closed = true;
+                                    break;
+                                }
+                            }
                         }
-                        if !send_snapshot(&stream_map, &stream_cfg, &virtual_subscribers, &streams, &mut last_payload, &send).await {
+                        if relevant
+                            && !send_snapshot(
+                                &stream_map,
+                                &stream_cfg,
+                                &virtual_subscribers,
+                                &streams,
+                                &mut last_payload,
+                                &send,
+                                &mut event_recv,
+                                &mut stats_version,
+                                &cancel,
+                            )
+                            .await
+                        {
+                            break;
+                        }
+                        if events_closed {
                             break;
                         }
                     }
@@ -1789,12 +1857,21 @@ impl Manager {
                         if result.is_err() {
                             break;
                         }
-                        if !send_snapshot(&stream_map, &stream_cfg, &virtual_subscribers, &streams, &mut last_payload, &send).await {
+                        if !send_snapshot(
+                            &stream_map,
+                            &stream_cfg,
+                            &virtual_subscribers,
+                            &streams,
+                            &mut last_payload,
+                            &send,
+                            &mut event_recv,
+                            &mut stats_version,
+                            &cancel,
+                        )
+                        .await
+                        {
                             break;
                         }
-                    }
-                    _ = cancel.cancelled() => {
-                        break;
                     }
                 }
             }
@@ -3275,5 +3352,65 @@ mod tests {
             Manager::cable_send_error("s", "l", &Error::ErrClosedPipe),
             AppError::InternalServerError(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn slow_sse_consumer_coalesces_event_burst_to_latest_snapshot() {
+        let cancel = CancellationToken::new();
+        let manager = Manager::new(Config::default(), cancel.clone()).await;
+        let mut snapshots = manager.sse_handler(vec![]).await.unwrap();
+
+        let initial = timeout(Duration::from_secs(5), snapshots.recv())
+            .await
+            .expect("initial snapshot timed out")
+            .expect("sse channel closed early");
+        assert!(initial.is_empty());
+
+        for index in 0..80 {
+            manager
+                .stream_create(format!("burst-{index:03}"))
+                .await
+                .unwrap();
+        }
+
+        let mut latest_seen = false;
+        for _ in 0..3 {
+            let snapshot = timeout(Duration::from_secs(5), snapshots.recv())
+                .await
+                .expect("coalesced snapshot timed out")
+                .expect("sse channel closed early");
+            if snapshot.len() == 80 {
+                latest_seen = true;
+                break;
+            }
+        }
+        assert!(
+            latest_seen,
+            "slow SSE consumer did not coalesce burst to latest 80-stream snapshot"
+        );
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn sse_handler_exits_promptly_on_cancel_when_consumer_stalled() {
+        let cancel = CancellationToken::new();
+        let manager = Manager::new(Config::default(), cancel.clone()).await;
+        let mut snapshots = manager.sse_handler(vec![]).await.unwrap();
+
+        // Leave the initial snapshot unread in the channel(1) buffer and
+        // trigger a lifecycle event so the producer waits on send.reserve().
+        manager.stream_create("stalled".to_string()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        cancel.cancel();
+
+        let first = timeout(Duration::from_secs(1), snapshots.recv())
+            .await
+            .expect("initial snapshot timed out");
+        assert!(first.is_some());
+        let closed = timeout(Duration::from_secs(1), snapshots.recv())
+            .await
+            .expect("sse_handler stalled on cancel");
+        assert!(closed.is_none());
     }
 }
