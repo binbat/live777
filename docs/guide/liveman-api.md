@@ -116,6 +116,14 @@ For Example:
 ]
 ```
 
+### Cluster state lifecycle snapshot
+
+`GET` `/api/cluster-state`
+
+Response: [200] `application/json`
+
+Returns aggregate counts and cleanup telemetry for replicated Liveman state (`sessionRouteCount`, `cascadeIntentCount`, `oldestSessionRouteUpdatedAtMs`, `oldestSessionRouteAgeMs`, `lastCleanupStartedAtMs`, `lastSuccessAtMs`, `lastRoutesDeleted`, `cleanupSkippedTotal`, `cleanupFailuresTotal`). No session IDs or stream names are exposed.
+
 ## Source
 
 Source management is proxied to a named node (`{alias}`): liveman rewrites each request to the same path on that node and forwards it with the node's bearer token injected, so cluster clients manage per-node sources through liveman only. Request/response bodies are the node's liveion source API — see [live777 API / Source](/guide/live777-api#source). An unknown alias fails with [503].

@@ -115,6 +115,14 @@ Response: [200]
 ]
 ```
 
+### 集群状态生命周期快照
+
+`GET` `/api/cluster-state`
+
+Response: [200] `application/json`
+
+返回 Liveman 共享状态的聚合计数与清理遥测信息（`sessionRouteCount`、`cascadeIntentCount`、`oldestSessionRouteUpdatedAtMs`、`oldestSessionRouteAgeMs`、`lastCleanupStartedAtMs`、`lastSuccessAtMs`、`lastRoutesDeleted`、`cleanupSkippedTotal`、`cleanupFailuresTotal`），不暴露任何会话 ID 或流名称。
+
 ## Source
 
 源管理接口按节点代理（`{alias}`）：liveman 将请求改写为对应节点上的相同路径，并注入该节点的 bearer token 转发，因此集群客户端只需通过 liveman 管理各节点的源。请求/响应体即为节点的 liveion 源 API —— 参见 [live777 API / 媒体源](/zh/guide/live777-api)。别名不存在时返回 [503]。

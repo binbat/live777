@@ -50,6 +50,7 @@ pub fn route() -> Router<AppState> {
             post(api_whep),
         )
         .route("/api/nodes/", get(node::index))
+        .route("/api/cluster-state", get(node::cluster_state))
         .route("/api/streams/", get(stream::index))
         .route("/api/streams/{stream}", get(stream::show))
         .route("/api/streams/{stream}", post(stream::create))

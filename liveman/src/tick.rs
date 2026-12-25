@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -8,6 +9,7 @@ use http::header;
 use tracing::{error, info, warn};
 use url::Url;
 
+use crate::service::cluster_state::LeaderState;
 use crate::service::recordings_index::RecordingsIndexService;
 use crate::store::{CascadeIntent, Node, Server};
 use crate::{AppState, result::Result, route::utils::session_delete};
@@ -19,11 +21,13 @@ use api::response::Stream;
 
 pub async fn cascade_check(state: AppState) {
     loop {
-        let timeout = tokio::time::sleep(Duration::from_millis(
-            state.config.cascade.check_tick_time.0,
-        ));
-        tokio::pin!(timeout);
-        let _ = timeout.as_mut().await;
+        tokio::select! {
+            biased;
+            _ = state.cancel.cancelled() => return,
+            _ = tokio::time::sleep(Duration::from_millis(
+                state.config.cascade.check_tick_time.0,
+            )) => {}
+        }
         let _ = do_cascade_check(state.clone()).await;
     }
 }
@@ -393,8 +397,13 @@ const NODE_INFO_TTL: Duration = Duration::from_secs(300);
 pub async fn node_info_check(state: AppState) {
     let notify = state.storage.info_notify_waiter();
     loop {
+        if state.cancel.is_cancelled() {
+            return;
+        }
         do_node_info_check(&state).await;
         tokio::select! {
+            biased;
+            _ = state.cancel.cancelled() => return,
             _ = tokio::time::sleep(NODE_INFO_TICK) => {}
             _ = notify.notified() => {}
         }
@@ -453,20 +462,25 @@ async fn do_node_info_check(state: &AppState) {
 }
 
 /// Liveman Auto Record Check
-pub async fn auto_record_check(state: AppState) {
+pub async fn auto_record_check(state: AppState, leader: Arc<LeaderState>) {
     if !state.config.auto_record.enabled {
         info!("auto_record is disabled, skip auto_record_check loop");
         return;
     }
     loop {
-        let timeout = tokio::time::sleep(Duration::from_millis(state.config.auto_record.tick_ms));
-        tokio::pin!(timeout);
-        let _ = timeout.as_mut().await;
-        let _ = do_auto_record_check(state.clone()).await;
+        tokio::select! {
+            biased;
+            _ = state.cancel.cancelled() => return,
+            _ = tokio::time::sleep(Duration::from_millis(state.config.auto_record.tick_ms)) => {}
+        }
+        if !leader.is_valid() {
+            continue;
+        }
+        let _ = do_auto_record_check(state.clone(), &leader).await;
     }
 }
 
-async fn do_auto_record_check(mut state: AppState) -> Result<()> {
+async fn do_auto_record_check(mut state: AppState, leader: &LeaderState) -> Result<()> {
     let patterns = state.config.auto_record.auto_streams.clone();
     if patterns.is_empty() {
         return Ok(());
@@ -476,6 +490,9 @@ async fn do_auto_record_check(mut state: AppState) -> Result<()> {
     let base_prefix = state.config.auto_record.base_prefix.clone();
 
     for (stream_id, nodes) in streams.into_iter() {
+        if state.cancel.is_cancelled() || !leader.is_valid() {
+            return Ok(());
+        }
         if !should_record(&patterns, &stream_id) {
             continue;
         }
@@ -486,7 +503,11 @@ async fn do_auto_record_check(mut state: AppState) -> Result<()> {
                 .get(first_node_alias)
                 .cloned();
             if let Some(server) = node {
-                let record_url = format!("{}{}", server.url, api::path::record(&stream_id));
+                let record_url = format!(
+                    "{}{}",
+                    server.url.trim_end_matches('/'),
+                    api::path::record(&stream_id)
+                );
                 let is_recording = match state
                     .client
                     .get(record_url.as_str())
@@ -526,7 +547,11 @@ async fn do_auto_record_check(mut state: AppState) -> Result<()> {
                         base_dir,
                         ..Default::default()
                     };
-                    let start_url = format!("{}{}", server.url, api::path::record(&stream_id));
+                    let start_url = format!(
+                        "{}{}",
+                        server.url.trim_end_matches('/'),
+                        api::path::record(&stream_id)
+                    );
                     let resp = state
                         .client
                         .post(start_url)
@@ -601,47 +626,63 @@ fn should_record(patterns: &[String], stream: &str) -> bool {
 }
 
 /// Rotate recordings when they exceed the configured max duration
-pub async fn auto_record_rotate(state: AppState) {
+pub async fn auto_record_rotate(state: AppState, leader: Arc<LeaderState>) {
     if !state.config.auto_record.enabled || state.config.auto_record.max_recording_seconds == 0 {
         return;
     }
 
     loop {
-        let timeout = tokio::time::sleep(Duration::from_secs(
-            state.config.auto_record.max_recording_seconds,
-        ));
-        tokio::pin!(timeout);
-        let _ = timeout.as_mut().await;
+        tokio::select! {
+            biased;
+            _ = state.cancel.cancelled() => return,
+            _ = tokio::time::sleep(Duration::from_secs(
+                state.config.auto_record.max_recording_seconds,
+            )) => {}
+        }
+        if !leader.is_valid() {
+            continue;
+        }
 
-        let _ = do_auto_record_rotate(state.clone()).await;
+        let _ = do_auto_record_rotate(state.clone(), &leader).await;
     }
 }
 
 /// Pull recording index from liveion nodes and ack after syncing to DB
-pub async fn record_sync(state: AppState) {
+pub async fn record_sync(state: AppState, leader: Arc<LeaderState>) {
     if !state.config.record_sync.enabled {
         info!("record_sync is disabled, skip record_sync loop");
         return;
     }
 
     loop {
-        let timeout = tokio::time::sleep(Duration::from_millis(state.config.record_sync.tick_ms));
-        tokio::pin!(timeout);
-        let _ = timeout.as_mut().await;
-        let _ = do_record_sync(state.clone()).await;
+        tokio::select! {
+            biased;
+            _ = state.cancel.cancelled() => return,
+            _ = tokio::time::sleep(Duration::from_millis(state.config.record_sync.tick_ms)) => {}
+        }
+        if !leader.is_valid() {
+            continue;
+        }
+        let _ = do_record_sync(state.clone(), &leader).await;
     }
 }
 
-async fn do_record_sync(mut state: AppState) -> Result<()> {
+async fn do_record_sync(mut state: AppState, leader: &LeaderState) -> Result<()> {
     let servers = state.storage.nodes().await;
     if servers.is_empty() {
         return Ok(());
     }
 
     for server in servers {
-        let since_ts = {
-            let guard = state.record_sync_cursor.read().await;
-            guard.get(&server.alias).copied()
+        if state.cancel.is_cancelled() || !leader.is_valid() {
+            return Ok(());
+        }
+        let since_ts = match state.cluster.record_sync_cursor(&server.alias).await {
+            Ok(cursor) => cursor,
+            Err(error) => {
+                warn!(node = %server.alias, ?error, "failed to load record_sync cursor");
+                continue;
+            }
         };
 
         let req = PullRecordingsRequest {
@@ -650,7 +691,11 @@ async fn do_record_sync(mut state: AppState) -> Result<()> {
             limit: state.config.record_sync.limit,
         };
 
-        let url = format!("{}{}", server.url, api::path::recordings());
+        let url = format!(
+            "{}{}",
+            server.url.trim_end_matches('/'),
+            api::path::recordings()
+        );
         let resp = match state
             .client
             .get(url)
@@ -684,9 +729,13 @@ async fn do_record_sync(mut state: AppState) -> Result<()> {
         };
 
         if pull.sessions.is_empty() {
-            if let Some(last_ts) = pull.last_ts {
-                let mut guard = state.record_sync_cursor.write().await;
-                guard.insert(server.alias.clone(), last_ts);
+            if let Some(last_ts) = pull.last_ts
+                && let Err(error) = state
+                    .cluster
+                    .set_record_sync_cursor(&server.alias, last_ts)
+                    .await
+            {
+                warn!(node = %server.alias, ?error, "failed to persist record_sync cursor");
             }
             continue;
         }
@@ -731,7 +780,11 @@ async fn do_record_sync(mut state: AppState) -> Result<()> {
         if ack_records.is_empty() {
             should_advance = pull.last_ts.is_some();
         } else {
-            let ack_url = format!("{}{}", server.url, api::path::recordings_ack());
+            let ack_url = format!(
+                "{}{}",
+                server.url.trim_end_matches('/'),
+                api::path::recordings_ack()
+            );
             let ack_req = AckRecordingsRequest {
                 records: ack_records,
             };
@@ -759,7 +812,11 @@ async fn do_record_sync(mut state: AppState) -> Result<()> {
             }
 
             if should_advance {
-                let delete_url = format!("{}{}", server.url, api::path::recordings_delete());
+                let delete_url = format!(
+                    "{}{}",
+                    server.url.trim_end_matches('/'),
+                    api::path::recordings_delete()
+                );
                 let delete_req = DeleteRecordingsRequest {
                     records: ack_req.records,
                     // Index-sync only: file retention stays with the node's
@@ -789,16 +846,21 @@ async fn do_record_sync(mut state: AppState) -> Result<()> {
             }
         }
 
-        if should_advance && let Some(last_ts) = pull.last_ts {
-            let mut guard = state.record_sync_cursor.write().await;
-            guard.insert(server.alias.clone(), last_ts);
+        if should_advance
+            && let Some(last_ts) = pull.last_ts
+            && let Err(error) = state
+                .cluster
+                .set_record_sync_cursor(&server.alias, last_ts)
+                .await
+        {
+            warn!(node = %server.alias, ?error, "failed to persist record_sync cursor");
         }
     }
 
     Ok(())
 }
 
-async fn do_auto_record_rotate(mut state: AppState) -> Result<()> {
+async fn do_auto_record_rotate(mut state: AppState, leader: &LeaderState) -> Result<()> {
     let patterns = state.config.auto_record.auto_streams.clone();
     if patterns.is_empty() {
         return Ok(());
@@ -817,6 +879,9 @@ async fn do_auto_record_rotate(mut state: AppState) -> Result<()> {
     };
 
     for (stream_id, aliases) in streams.iter() {
+        if state.cancel.is_cancelled() || !leader.is_valid() {
+            return Ok(());
+        }
         if !should_record(&patterns, stream_id) {
             continue;
         }
@@ -825,7 +890,11 @@ async fn do_auto_record_rotate(mut state: AppState) -> Result<()> {
         let mut active_tracks: Option<(bool, bool)> = None;
         for alias in aliases {
             if let Some(server) = map_server.get(alias) {
-                let record_url = format!("{}{}", server.url, api::path::record(stream_id));
+                let record_url = format!(
+                    "{}{}",
+                    server.url.trim_end_matches('/'),
+                    api::path::record(stream_id)
+                );
                 let status = match state
                     .client
                     .get(record_url.as_str())
