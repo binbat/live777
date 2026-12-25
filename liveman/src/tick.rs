@@ -346,11 +346,16 @@ fn resolve_cascade_target(
     let url = Url::parse(target_url).ok()?;
     let segments: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
     match segments.as_slice() {
-        ["api", "whip", alias, stream] => map_server
-            .get(*alias)
-            .cloned()
-            .map(|node| (node, stream.to_string(), CascadeUrlForm::Pinned)),
+        ["api", "whip", alias, stream] => {
+            let alias = api::path::decode_segment(alias)?;
+            let stream = api::path::decode_segment(stream)?.into_owned();
+            map_server
+                .get(alias.as_ref())
+                .cloned()
+                .map(|node| (node, stream, CascadeUrlForm::Pinned))
+        }
         ["whip", stream] | ["whep", stream] => {
+            let stream = api::path::decode_segment(stream)?.into_owned();
             let addr = format!(
                 "{}://{}:{}",
                 url.scheme(),
@@ -360,7 +365,7 @@ fn resolve_cascade_target(
             map_url_server
                 .get(&addr)
                 .cloned()
-                .map(|node| (node, stream.to_string(), CascadeUrlForm::Direct))
+                .map(|node| (node, stream, CascadeUrlForm::Direct))
         }
         _ => None,
     }
@@ -958,6 +963,42 @@ mod tests {
         .unwrap();
         assert_eq!(node.alias, "cloud");
         assert_eq!(stream, "cam0");
+        assert_eq!(form, CascadeUrlForm::Pinned);
+    }
+
+    #[test]
+    fn resolve_pinned_push_target_decodes_alias_and_stream() {
+        let (map_server, map_url_server) = maps();
+        let target = format!(
+            "http://127.0.0.1:8890{}",
+            api::path::whip_with_node("%63am1", "cloud")
+        );
+        let (node, stream, form) =
+            resolve_cascade_target(&target, &map_server, &map_url_server).unwrap();
+        assert_eq!(node.alias, "cloud");
+        assert_eq!(stream, "%63am1");
+        assert_eq!(form, CascadeUrlForm::Pinned);
+
+        let direct = format!("http://127.0.0.1:7782{}", api::path::whip("%63am1"));
+        let (_, stream, form) =
+            resolve_cascade_target(&direct, &map_server, &map_url_server).unwrap();
+        assert_eq!(stream, "%63am1");
+        assert_eq!(form, CascadeUrlForm::Direct);
+    }
+
+    #[test]
+    fn resolve_pinned_push_target_decodes_utf8_alias_and_stream() {
+        let node = server("edge 0", "http://127.0.0.1:7782");
+        let map_server = HashMap::from([("edge 0".to_string(), node.clone())]);
+        let map_url_server = HashMap::from([(node.url.clone(), node)]);
+        let target = format!(
+            "http://127.0.0.1:8890{}",
+            api::path::whip_with_node("摄像头", "edge 0")
+        );
+        let (node, stream, form) =
+            resolve_cascade_target(&target, &map_server, &map_url_server).unwrap();
+        assert_eq!(node.alias, "edge 0");
+        assert_eq!(stream, "摄像头");
         assert_eq!(form, CascadeUrlForm::Pinned);
     }
 

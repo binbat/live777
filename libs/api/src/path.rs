@@ -1,6 +1,7 @@
+use std::borrow::Cow;
 use std::fmt::Display;
 
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 
 /// RFC 3986 unreserved characters (`ALPHA / DIGIT / "-" / "." / "_" / "~"`).
 /// Every other byte (including `%`, `/`, `?`, `#`, spaces, and UTF-8 bytes) is
@@ -13,6 +14,10 @@ const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
 
 pub fn encode_segment(segment: &str) -> impl Display + '_ {
     utf8_percent_encode(segment, PATH_SEGMENT_ENCODE_SET)
+}
+
+pub fn decode_segment(segment: &str) -> Option<Cow<'_, str>> {
+    percent_decode_str(segment).decode_utf8().ok()
 }
 
 /// Axum router path templates (unencoded literal `{param}` placeholders).
@@ -136,5 +141,17 @@ mod tests {
         );
         assert_eq!(session_layer("%63am1", "s1"), "/session/%2563am1/s1/layer");
         assert_eq!(streams("cam 1"), "/api/streams/cam%201");
+    }
+
+    #[test]
+    fn decodes_path_segments_as_utf8() {
+        assert_eq!(decode_segment("%63am1").unwrap(), "cam1");
+        assert_eq!(decode_segment("%2563am1").unwrap(), "%63am1");
+        assert_eq!(decode_segment("a%2Fb").unwrap(), "a/b");
+        assert_eq!(
+            decode_segment("%E6%91%84%E5%83%8F%E5%A4%B4").unwrap(),
+            "摄像头"
+        );
+        assert!(decode_segment("%FF").is_none());
     }
 }
