@@ -198,6 +198,17 @@ impl Journal {
                 sea_orm::Values(values),
             )
         };
+        // Accepted writes already serialize on this sequence row. Lock it
+        // before reading records so concurrent first imports of the same id
+        // cannot both calculate a delta from an absent row.
+        if backend == DbBackend::Postgres {
+            txn.query_one(stmt(
+                "SELECT id FROM usage_meta WHERE id=1 FOR UPDATE",
+                vec![],
+            ))
+            .await?
+            .context("usage_meta row missing")?;
+        }
         for (key, value) in state {
             txn.execute(stmt(
                 "INSERT INTO usage_state VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -540,14 +551,24 @@ mod postgres_tests {
             };
             r1.measurements
                 .insert("sfu.transport.ingress.bytes".into(), 100);
-            ja.import_with_state(vec![r1.clone()], vec![])
-                .await
-                .unwrap();
+            tokio::try_join!(
+                ja.import_with_state(vec![r1.clone()], vec![]),
+                jb.import_with_state(vec![r1.clone()], vec![])
+            )
+            .unwrap();
+
+            let totals = ja.totals().await.unwrap();
+            assert_eq!(totals.len(), 1);
+            assert_eq!(totals[0].total, 100);
 
             r1.revision = 2;
             r1.measurements
                 .insert("sfu.transport.ingress.bytes".into(), 160);
-            jb.import_with_state(vec![r1], vec![]).await.unwrap();
+            tokio::try_join!(
+                ja.import_with_state(vec![r1.clone()], vec![]),
+                jb.import_with_state(vec![r1], vec![])
+            )
+            .unwrap();
 
             let totals = ja.totals().await.unwrap();
             assert_eq!(totals.len(), 1);
