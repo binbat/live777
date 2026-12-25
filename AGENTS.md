@@ -258,9 +258,10 @@ ICE-TCP (works with `ice_lite = true`), while `"srflx"` keeps local `typ host`
 and appends UDP `typ srflx` candidates (requires `ice_lite = false` and UDP in
 `ice_addrs`).
 
-The mapping applies to both `IceDirection::Server` (WHIP/WHEP listener
-sessions) and `IceDirection::Outgoing` (`prepare_outgoing_publish` WHIP push /
-`prepare_outgoing_subscribe` WHEP pull cascade legs). In `"host"` mode the
+The mapping applies to `IceDirection::Server` (WHIP/WHEP listener sessions),
+`IceDirection::Outgoing` (`prepare_outgoing_publish` WHIP push /
+`prepare_outgoing_subscribe` WHEP pull cascade legs), and configured `whep://`
+sources through `WhepPeerOptions`. In `"host"` mode the
 replacement applies to every matching local IP (including `127.0.0.1` and
 other interfaces under wildcard `<external-ip>`), so internal cascade peers or
 loopback clients must hairpin via NAT unless `<external-ip>/<local-ip>` narrows

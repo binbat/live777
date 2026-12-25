@@ -136,8 +136,9 @@ pub struct WebRtc {
     pub ice_lite: bool,
     /// External 1:1 NAT IP mappings (e.g. cloud EIPs) passed to
     /// `SettingEngineBuilder::with_nat_1to1_ips`, formatted as
-    /// `<external-ip>` or `<external-ip>/<local-ip>`. Applies to both
-    /// server-side WHIP/WHEP sessions and outgoing cascade legs. In `"host"`
+    /// `<external-ip>` or `<external-ip>/<local-ip>`. Applies to server-side
+    /// WHIP/WHEP sessions, outgoing cascade legs, and configured `whep://`
+    /// sources. In `"host"`
     /// mode matching local addresses (including loopback and other interfaces
     /// under wildcard `<external-ip>`) are replaced everywhere, so peers on an
     /// internal network must hairpin via NAT; prefer `<external-ip>/<local-ip>`

@@ -941,3 +941,96 @@ async fn test_liveion_nat_1to1_udp_and_tcp_mux() {
         .expect("liveion server shutdown timed out")
         .unwrap();
 }
+
+#[cfg(feature = "source-whep")]
+#[derive(Clone)]
+struct WhepOfferCapture(tokio::sync::mpsc::Sender<String>);
+
+#[cfg(feature = "source-whep")]
+async fn capture_whep_source_offer(
+    axum::extract::State(state): axum::extract::State<WhepOfferCapture>,
+    body: String,
+) -> http::StatusCode {
+    let _ = state.0.try_send(body);
+    http::StatusCode::INTERNAL_SERVER_ERROR
+}
+
+#[cfg(feature = "source-whep")]
+#[tokio::test]
+async fn test_liveion_nat_1to1_whep_source_offer() {
+    let (offer_tx, mut offer_rx) = tokio::sync::mpsc::channel(1);
+    let upstream_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let upstream_cancel = CancellationToken::new();
+    let upstream_shutdown = upstream_cancel.clone();
+    let upstream = tokio::spawn(async move {
+        axum::serve(
+            upstream_listener,
+            axum::Router::new()
+                .route(
+                    &api::path::whep("-"),
+                    axum::routing::post(capture_whep_source_offer),
+                )
+                .with_state(WhepOfferCapture(offer_tx)),
+        )
+        .with_graceful_shutdown(async move {
+            upstream_shutdown.cancelled().await;
+        })
+        .await
+        .unwrap();
+    });
+
+    let mut cfg = liveion::config::Config::default();
+    cfg.webrtc.ice_addrs = vec!["udp://127.0.0.1:0".to_string()];
+    cfg.webrtc.ice_external_ips = vec!["203.0.113.10/127.0.0.1".to_string()];
+    cfg.stream.streams.insert(
+        "relay".to_string(),
+        liveion::config::StreamEntry {
+            sources: vec![liveion::config::SourceConfig {
+                url: Some(format!("whep://{upstream_addr}{}", api::path::whep("-"))),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+    cfg.validate().unwrap();
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let server_cancel = CancellationToken::new();
+    let server_shutdown = server_cancel.clone();
+    let server = tokio::spawn(liveion::serve(cfg, listener, async move {
+        server_shutdown.cancelled().await;
+    }));
+
+    let offer = tokio::time::timeout(Duration::from_secs(10), offer_rx.recv())
+        .await
+        .expect("WHEP source did not POST an offer")
+        .expect("WHEP offer capture closed");
+
+    server_cancel.cancel();
+    upstream_cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .expect("liveion server shutdown timed out")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), upstream)
+        .await
+        .expect("upstream shutdown timed out")
+        .unwrap();
+
+    let candidates = candidate_lines(&offer);
+    assert!(
+        candidates.iter().any(|parts| {
+            parts.get(2) == Some(&"udp")
+                && parts.get(4) == Some(&"203.0.113.10")
+                && parts.get(7) == Some(&"host")
+        }),
+        "source-whep offer must contain the mapped host candidate:\n{offer}"
+    );
+    assert!(
+        candidates
+            .iter()
+            .all(|parts| parts.get(4) != Some(&"127.0.0.1")),
+        "source-whep offer must replace the local host candidate:\n{offer}"
+    );
+}

@@ -370,6 +370,10 @@ pub struct SourceNetConfig {
     /// Local UDP/TCP bind addresses ICE binds to.
     #[cfg(feature = "source-whep")]
     pub ice_addrs: api::webrtc::IceClientAddrs,
+    #[cfg(feature = "source-whep")]
+    pub ice_external_ips: Vec<String>,
+    #[cfg(feature = "source-whep")]
+    pub ice_external_ip_type: api::webrtc::IceExternalIpType,
 }
 
 pub async fn create_source_from_url(
