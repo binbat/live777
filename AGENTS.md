@@ -299,8 +299,9 @@ ones.
   headers, and snapshot reconciliation), and thin `route/` handlers.
   Node-pinned routes (`/api/whip|whep/{alias}/{stream}`, `?nodes={alias}`) fail
   strictly with plain-text `422`/`502`/`503`/`404`/`403` without cross-node
-  fallback, `PUT /api/nodes/{alias}/state` persists node drain policies across
-  replicas, and `PUT /api/cascades/{stream}/{destination}` /
+  fallback, `GET`/`PUT`/`DELETE /api/nodes/{alias}/policy` persist
+  `(pub_max, sub_max)` capacity overrides across replicas (`pubMax = 0,
+  subMax = 0` drains a node), and `PUT /api/cascades/{stream}/{destination}` /
   `DELETE /api/cascades/{stream}/{destination}/recording` manage explicit
   multi-destination cascade intents.
   The dashboard's streams

@@ -214,13 +214,12 @@ Static nodes take an optional `sub_max` (absent = unlimited):
 alias = "edge-0"
 token = "live777"
 url = "http://127.0.0.1:7777"
+# Per-node active published/provisioned stream capacity for WHIP routing and
+# POST /api/streams/{stream} placement (0 = no new unpinned publishes; absent = unlimited)
+# pub_max = 100
 # Per-stream subscriber capacity for WHEP routing and cascade target
-# selection (absent = unlimited)
+# selection (0 = no new viewers; absent = unlimited)
 sub_max = 1
-# Optional admission policy for unpinned new streams and cascades:
-# omit to preserve the persisted database policy across restarts (default: true);
-# set explicitly to override the persisted value on startup
-# accepting = true
 ```
 
 Nodes without an explicit `[[nodes]]` entry — primarily dynamically discovered (net4mqtt) nodes — take their policy from the first matching `[[node_rules]]` glob (no match = unlimited). An explicit `[[nodes]] sub_max` always wins over the rules:

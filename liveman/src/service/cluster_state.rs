@@ -221,69 +221,41 @@ impl ClusterState {
         db_now_ms.saturating_sub(age_ms).saturating_sub(grace_ms)
     }
 
-    pub async fn ensure_node(&self, alias: &str, accepting: Option<bool>) -> Result<bool> {
-        if let Some(explicit) = accepting {
-            self.set_node_accepting(alias, explicit).await?;
-            return Ok(explicit);
-        }
-
+    pub async fn set_node_policy(
+        &self,
+        alias: &str,
+        pub_max: Option<u16>,
+        sub_max: Option<u16>,
+    ) -> Result<()> {
+        let pub_max = pub_max.map(i32::from);
+        let sub_max = sub_max.map(i32::from);
         if self.db.get_database_backend() == DbBackend::Postgres {
             self.db
                 .execute(Statement::from_sql_and_values(
                     DbBackend::Postgres,
                     format!(
-                        "INSERT INTO liveman_node_policies (alias, accepting, updated_at) \
-                         VALUES ($1, $2, {PG_NOW_MS_EXPR}) \
-                         ON CONFLICT (alias) DO NOTHING"
-                    ),
-                    [alias.into(), true.into()],
-                ))
-                .await?;
-        } else {
-            cluster_node_policy::Entity::insert(cluster_node_policy::ActiveModel {
-                alias: Set(alias.to_string()),
-                accepting: Set(true),
-                updated_at: Set(now_millis()),
-            })
-            .on_conflict(
-                OnConflict::column(cluster_node_policy::Column::Alias)
-                    .do_nothing()
-                    .to_owned(),
-            )
-            .exec_without_returning(&self.db)
-            .await?;
-        }
-        Ok(cluster_node_policy::Entity::find_by_id(alias)
-            .one(&self.db)
-            .await?
-            .is_none_or(|policy| policy.accepting))
-    }
-
-    pub async fn set_node_accepting(&self, alias: &str, accepting: bool) -> Result<()> {
-        if self.db.get_database_backend() == DbBackend::Postgres {
-            self.db
-                .execute(Statement::from_sql_and_values(
-                    DbBackend::Postgres,
-                    format!(
-                        "INSERT INTO liveman_node_policies (alias, accepting, updated_at) \
-                         VALUES ($1, $2, {PG_NOW_MS_EXPR}) \
+                        "INSERT INTO liveman_node_policies (alias, pub_max, sub_max, updated_at) \
+                         VALUES ($1, $2, $3, {PG_NOW_MS_EXPR}) \
                          ON CONFLICT (alias) DO UPDATE SET \
-                             accepting = EXCLUDED.accepting, \
+                             pub_max = EXCLUDED.pub_max, \
+                             sub_max = EXCLUDED.sub_max, \
                              updated_at = EXCLUDED.updated_at"
                     ),
-                    [alias.into(), accepting.into()],
+                    [alias.into(), pub_max.into(), sub_max.into()],
                 ))
                 .await?;
         } else {
             cluster_node_policy::Entity::insert(cluster_node_policy::ActiveModel {
                 alias: Set(alias.to_string()),
-                accepting: Set(accepting),
+                pub_max: Set(pub_max),
+                sub_max: Set(sub_max),
                 updated_at: Set(now_millis()),
             })
             .on_conflict(
                 OnConflict::column(cluster_node_policy::Column::Alias)
                     .update_columns([
-                        cluster_node_policy::Column::Accepting,
+                        cluster_node_policy::Column::PubMax,
+                        cluster_node_policy::Column::SubMax,
                         cluster_node_policy::Column::UpdatedAt,
                     ])
                     .to_owned(),
@@ -294,12 +266,28 @@ impl ClusterState {
         Ok(())
     }
 
-    pub async fn node_policies(&self) -> Result<HashMap<String, bool>> {
+    pub async fn clear_node_policy(&self, alias: &str) -> Result<bool> {
+        Ok(cluster_node_policy::Entity::delete_by_id(alias)
+            .exec(&self.db)
+            .await?
+            .rows_affected
+            > 0)
+    }
+
+    pub async fn node_policies(&self) -> Result<HashMap<String, (Option<u16>, Option<u16>)>> {
         Ok(cluster_node_policy::Entity::find()
             .all(&self.db)
             .await?
             .into_iter()
-            .map(|policy| (policy.alias, policy.accepting))
+            .map(|policy| {
+                (
+                    policy.alias,
+                    (
+                        policy.pub_max.and_then(|v| u16::try_from(v).ok()),
+                        policy.sub_max.and_then(|v| u16::try_from(v).ok()),
+                    ),
+                )
+            })
             .collect())
     }
 
@@ -1663,18 +1651,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ensure_node_respects_omitted_and_explicit_accepting_policies() {
+    async fn node_policy_overrides_set_update_and_clear() {
         let state = state().await;
-        assert!(state.ensure_node("node-a", None).await.unwrap());
-        state.set_node_accepting("node-a", false).await.unwrap();
-        assert!(!state.ensure_node("node-a", None).await.unwrap());
-        assert!(state.ensure_node("node-a", Some(true)).await.unwrap());
-        assert!(!state.ensure_node("node-a", Some(false)).await.unwrap());
-        assert!(!state.ensure_node("node-a", None).await.unwrap());
+        assert!(state.node_policies().await.unwrap().is_empty());
+        state
+            .set_node_policy("node-a", Some(0), Some(0))
+            .await
+            .unwrap();
         assert_eq!(
             state.node_policies().await.unwrap().get("node-a"),
-            Some(&false)
+            Some(&(Some(0), Some(0)))
         );
+        state
+            .set_node_policy("node-a", Some(10), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            state.node_policies().await.unwrap().get("node-a"),
+            Some(&(Some(10), None))
+        );
+        assert!(state.clear_node_policy("node-a").await.unwrap());
+        assert!(!state.clear_node_policy("node-a").await.unwrap());
+        assert!(state.node_policies().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1981,15 +1979,25 @@ mod postgres_tests {
             let db_now = state.db_now_millis().await.unwrap();
             assert!(db_now > 0);
 
-            assert!(state.ensure_node("node-a", None).await.unwrap());
-            state.set_node_accepting("node-a", false).await.unwrap();
-            assert!(!state.ensure_node("node-a", None).await.unwrap());
-            assert!(state.ensure_node("node-a", Some(true)).await.unwrap());
-            assert!(!state.ensure_node("node-a", Some(false)).await.unwrap());
+            assert!(state.node_policies().await.unwrap().is_empty());
+            state
+                .set_node_policy("node-a", Some(0), Some(0))
+                .await
+                .unwrap();
             assert_eq!(
                 state.node_policies().await.unwrap().get("node-a"),
-                Some(&false)
+                Some(&(Some(0), Some(0)))
             );
+            state
+                .set_node_policy("node-a", Some(8), None)
+                .await
+                .unwrap();
+            assert_eq!(
+                state.node_policies().await.unwrap().get("node-a"),
+                Some(&(Some(8), None))
+            );
+            assert!(state.clear_node_policy("node-a").await.unwrap());
+            assert!(state.node_policies().await.unwrap().is_empty());
 
             assert!(
                 state

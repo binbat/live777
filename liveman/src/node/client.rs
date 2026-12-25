@@ -457,9 +457,9 @@ mod tests {
             url,
             kind: NodeKind::Static,
             mode: UpdateMode::Sse,
+            pub_max: u16::MAX,
             sub_max: u16::MAX,
             online: true,
-            accepting: true,
         }
     }
 

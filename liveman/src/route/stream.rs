@@ -102,20 +102,25 @@ pub async fn create(
     Query(query): Query<QueryExtract>,
 ) -> Result<Response<String>> {
     state.nodes.ensure_poll_fresh(&state.node_client).await;
-    let nodes = state.nodes.nodes();
-    let target = if !query.nodes.is_empty() {
-        nodes
-            .iter()
-            .find(|n| query.nodes.contains(&n.alias))
-            .cloned()
-            .ok_or(AppError::NoAvailableNode)?
-    } else {
-        nodes.first().cloned().ok_or(AppError::NoAvailableNode)?
-    };
     if !state.nodes.stream_by_node(&stream_id, &[]).is_empty() {
         return Err(AppError::ResourceAlreadyExists);
     }
+    let target = if !query.nodes.is_empty() {
+        state
+            .nodes
+            .nodes()
+            .into_iter()
+            .find(|n| query.nodes.contains(&n.alias))
+            .ok_or(AppError::NoAvailableNode)?
+    } else {
+        crate::sync_node_policies(&state.cluster, &state.nodes).await;
+        state
+            .router
+            .select_publish_node(&stream_id)
+            .ok_or(AppError::NoAvailableNode)?
+    };
     state.node_client.create_stream(&target, &stream_id).await?;
+    state.nodes.register_eager_stream(&target.alias, &stream_id);
     Ok(Response::builder()
         .status(StatusCode::NO_CONTENT)
         .body(String::new())?)
@@ -245,8 +250,8 @@ mod tests {
             kind: NodeKind::Static,
             url,
             mode: crate::config::UpdateMode::Sse,
+            pub_max: None,
             sub_max: None,
-            accepting: true,
         }
     }
 

@@ -272,23 +272,20 @@ impl SessionRouter {
             .map(AuthPrincipal::to_storage_key);
         self.nodes.ensure_poll_fresh(&self.client).await;
         self.validate_query_nodes(requested_nodes).await?;
+        crate::sync_node_policies(&self.cluster, &self.nodes).await;
         let mut hosts = self.nodes.active_or_provisioned_stream_hosts(stream);
         if !requested_nodes.is_empty() {
             hosts.retain(|node| requested_nodes.contains(&node.alias));
-        } else {
-            crate::sync_node_policies(&self.cluster, &self.nodes).await;
-            hosts.retain(|node| node.accepting);
         }
+        hosts.retain(|node| self.pub_capacity(node, stream) > 0);
         let target = match hosts.into_iter().next() {
             Some(node) => Some(node),
             None => {
                 let mut candidates = self.nodes.nodes();
                 if !requested_nodes.is_empty() {
                     candidates.retain(|node| requested_nodes.contains(&node.alias));
-                } else {
-                    candidates.retain(|node| node.accepting);
                 }
-                self.maximum_idle_node(candidates, stream, true)
+                self.select_publish_node_from(candidates, stream)
             }
         };
         let node = target.ok_or(AppError::NoAvailableNode)?;
@@ -309,6 +306,7 @@ impl SessionRouter {
             .map(AuthPrincipal::to_storage_key);
         self.nodes.ensure_poll_fresh(&self.client).await;
         self.validate_query_nodes(requested_nodes).await?;
+        crate::sync_node_policies(&self.cluster, &self.nodes).await;
         if requested_nodes.len() == 1 {
             self.cascade
                 .wait_for_destination_stream(stream, &requested_nodes[0])
@@ -328,7 +326,7 @@ impl SessionRouter {
             return Err(AppError::ResourceNotFound);
         }
 
-        let target = match self.maximum_idle_node(servers.clone(), stream, false) {
+        let target = match self.maximum_idle_node(servers.clone(), stream) {
             Some(node) => node,
             None if !requested_nodes.is_empty() => return Err(AppError::NoAvailableNode),
             None => self.cascade.allocate_destination(&servers, stream).await?,
@@ -419,19 +417,53 @@ impl SessionRouter {
         }
     }
 
-    fn maximum_idle_node(
+    pub(crate) fn pub_capacity(&self, node: &NodeHandle, stream: &str) -> i32 {
+        (node.pub_max as i32) - (self.nodes.active_pub_count_excluding(&node.alias, stream) as i32)
+    }
+
+    pub(crate) fn select_publish_node(&self, stream: &str) -> Option<NodeHandle> {
+        self.select_publish_node_from(self.nodes.nodes(), stream)
+    }
+
+    fn select_publish_node_from(
         &self,
         candidates: Vec<NodeHandle>,
         stream: &str,
-        publisher_admission: bool,
     ) -> Option<NodeHandle> {
+        let online_streams = self.nodes.online_streams_by_node();
+        let mut best_score = (0i32, i32::MIN);
+        let mut best = None;
+        for node in candidates.into_iter().filter(|node| node.online) {
+            let pub_remain = self.pub_capacity(&node, stream);
+            if pub_remain <= 0 {
+                continue;
+            }
+            let existing = online_streams
+                .get(&node.alias)
+                .and_then(|streams| streams.iter().find(|s| s.id == stream));
+            let sub_remain = route_capacity(
+                existing,
+                node.sub_max as i32,
+                self.nodes.pending_sub_count(&node.alias, stream),
+                true,
+            );
+            let score = (pub_remain, sub_remain);
+            if score > best_score {
+                best_score = score;
+                best = Some(node);
+            }
+        }
+        best
+    }
+
+    fn maximum_idle_node(&self, candidates: Vec<NodeHandle>, stream: &str) -> Option<NodeHandle> {
         let online_candidates: Vec<NodeHandle> =
             candidates.into_iter().filter(|node| node.online).collect();
         if online_candidates.is_empty() {
             return None;
         }
         let online_streams = self.nodes.online_streams_by_node();
-        let mut max = if publisher_admission { i32::MIN } else { 0 };
+        let mut max = 0;
         let mut best = None;
         for node in online_candidates {
             let existing = online_streams
@@ -441,7 +473,7 @@ impl SessionRouter {
                 existing,
                 node.sub_max as i32,
                 self.nodes.pending_sub_count(&node.alias, stream),
-                publisher_admission,
+                false,
             );
             if remain > max {
                 max = remain;
@@ -890,8 +922,8 @@ mod tests {
                 kind: NodeKind::Static,
                 url: format!("http://{address}"),
                 mode: UpdateMode::Sse,
+                pub_max: None,
                 sub_max: None,
-                accepting: true,
             },
         );
         nodes.set_online("node-a", true, None);

@@ -179,13 +179,15 @@ enabled = false
 # url = "http://127.0.0.1:7777"
 # Update mechanism: "poll" (default) or "sse"
 # mode = "sse"
+# Per-node active published/provisioned stream capacity for WHIP routing and
+# POST /api/streams/{stream} placement (0 = relay-only / drained for new
+# publishes; absent = unlimited).
+# pub_max = 100
 # Per-stream subscriber capacity for WHEP routing and cascade target
-# selection (absent = unlimited). This is a liveman-side scheduling policy;
-# liveion does not enforce it.
+# selection (0 = no new viewers / drained for new subscribes; absent =
+# unlimited). This is a liveman-side scheduling policy; liveion does not
+# enforce it.
 # sub_max = 1
-# Optional initial/explicit admission policy for new streams and cascades.
-# Omit to preserve the persisted database policy across restarts (default true).
-# accepting = true
 
 # [[node_rules]]
 # Policy for nodes without an explicit [[nodes]] entry — primarily

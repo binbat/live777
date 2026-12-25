@@ -319,33 +319,35 @@ async fn postgres_replicas_share_drain_policy_across_restart() {
     wait_for_nodes(&client, replica_b).await;
 
     let drained = client
-        .put(format!("http://{replica_a}/api/nodes/a/state"))
-        .json(&serde_json::json!({"accepting": false}))
+        .put(format!("http://{replica_a}/api/nodes/a/policy"))
+        .json(&serde_json::json!({"pubMax": 0, "subMax": 0}))
         .send()
         .await
         .unwrap();
     assert_eq!(drained.status(), StatusCode::OK);
     let observed = client
-        .get(format!("http://{replica_b}/api/nodes/"))
+        .get(format!("http://{replica_b}/api/nodes/a/policy"))
         .send()
         .await
         .unwrap()
         .json::<Value>()
         .await
         .unwrap();
-    assert_eq!(observed[0]["accepting"], false);
+    assert_eq!(observed["pubMax"], 0);
+    assert_eq!(observed["subMax"], 0);
 
     let (replica_c, shutdown_c) = boot_liveman_with_database(configured, &database_url).await;
     wait_for_nodes(&client, replica_c).await;
     let restarted = client
-        .get(format!("http://{replica_c}/api/nodes/"))
+        .get(format!("http://{replica_c}/api/nodes/a/policy"))
         .send()
         .await
         .unwrap()
         .json::<Value>()
         .await
         .unwrap();
-    assert_eq!(restarted[0]["accepting"], false);
+    assert_eq!(restarted["pubMax"], 0);
+    assert_eq!(restarted["subMax"], 0);
 
     let pinned = client
         .post(format!("http://{replica_b}/api/whip/a/existing-meeting"))
@@ -421,21 +423,22 @@ async fn two_replicas_keep_two_hundred_sessions_pinned_through_failure_and_clean
 
     // Drain is shared before one replica is lost.
     let drained = client
-        .put(format!("http://{replica_a}/api/nodes/a/state"))
-        .json(&serde_json::json!({"accepting": false}))
+        .put(format!("http://{replica_a}/api/nodes/a/policy"))
+        .json(&serde_json::json!({"pubMax": 0, "subMax": 0}))
         .send()
         .await
         .unwrap();
     assert_eq!(drained.status(), StatusCode::OK);
     let observed = client
-        .get(format!("http://{replica_b}/api/nodes/"))
+        .get(format!("http://{replica_b}/api/nodes/a/policy"))
         .send()
         .await
         .unwrap()
         .json::<Value>()
         .await
         .unwrap();
-    assert_eq!(observed[0]["accepting"], false);
+    assert_eq!(observed["pubMax"], 0);
+    assert_eq!(observed["subMax"], 0);
 
     shutdown_a.send(()).unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -451,14 +454,15 @@ async fn two_replicas_keep_two_hundred_sessions_pinned_through_failure_and_clean
     let (replica_c, _shutdown_c) = boot_liveman_with_lifecycle(configured, &database_url, 5).await;
     wait_for_nodes(&client, replica_c).await;
     let restarted = client
-        .get(format!("http://{replica_c}/api/nodes/"))
+        .get(format!("http://{replica_c}/api/nodes/a/policy"))
         .send()
         .await
         .unwrap()
         .json::<Value>()
         .await
         .unwrap();
-    assert_eq!(restarted[0]["accepting"], false);
+    assert_eq!(restarted["pubMax"], 0);
+    assert_eq!(restarted["subMax"], 0);
 
     // Odd sessions emulate abrupt browser closure. They eventually expire,
     // while the surviving replicas remain available.
@@ -493,8 +497,8 @@ async fn sse_keepalive_keeps_node_running_without_data_events() {
         .await
         .unwrap();
     assert_eq!(second[0]["status"], "running");
-    assert_eq!(second[0]["accepting"], true);
     for removed in [
+        "accepting",
         "draining",
         "peerConnectionCount",
         "peerConnectionLimit",
@@ -606,8 +610,8 @@ async fn drain_stops_new_placement_but_keeps_pinned_signaling_available() {
         .json()
         .await
         .unwrap();
-    assert_eq!(before[0]["accepting"], true);
     for removed in [
+        "accepting",
         "draining",
         "peerConnectionCount",
         "peerConnectionLimit",
@@ -620,19 +624,20 @@ async fn drain_stops_new_placement_but_keeps_pinned_signaling_available() {
     }
 
     let drained = client
-        .put(format!("http://{liveman}/api/nodes/a/state"))
-        .json(&serde_json::json!({"accepting": false}))
+        .put(format!("http://{liveman}/api/nodes/a/policy"))
+        .json(&serde_json::json!({"pubMax": 0, "subMax": 0}))
         .send()
         .await
         .unwrap();
     assert_eq!(drained.status(), StatusCode::OK);
-    let state: Value = drained.json().await.unwrap();
-    assert_eq!(state["accepting"], false);
+    let policy: Value = drained.json().await.unwrap();
+    assert_eq!(policy["pubMax"], 0);
+    assert_eq!(policy["subMax"], 0);
 
     // Unknown node aliases must fail with 422 without leaving policy rows.
     let unknown_drain = client
-        .put(format!("http://{liveman}/api/nodes/missing/state"))
-        .json(&serde_json::json!({"accepting": false}))
+        .put(format!("http://{liveman}/api/nodes/missing/policy"))
+        .json(&serde_json::json!({"pubMax": 0, "subMax": 0}))
         .send()
         .await
         .unwrap();
@@ -807,8 +812,8 @@ async fn unpinned_placement_on_second_replica_observes_drain_without_nodes_poll(
     wait_for_nodes(&client, replica_b).await;
 
     let drained = client
-        .put(format!("http://{replica_a}/api/nodes/a/state"))
-        .json(&serde_json::json!({"accepting": false}))
+        .put(format!("http://{replica_a}/api/nodes/a/policy"))
+        .json(&serde_json::json!({"pubMax": 0, "subMax": 0}))
         .send()
         .await
         .unwrap();
@@ -964,74 +969,137 @@ async fn query_nodes_returns_typed_unknown_and_unhealthy_errors() {
 
 #[cfg(feature = "sqlite")]
 #[tokio::test]
-async fn explicit_config_accepting_overrides_db_while_omitted_preserves_drain() {
+async fn node_policy_pub_max_drain_whep_cascade_and_clear_work() {
     let directory = tempfile::tempdir().unwrap();
     let database_url = sqlite_file_url(&directory, "liveman.db");
-    let (a, _calls_a) = boot_upstream("a", "token-a").await;
+    let active_room = vec![api::response::Stream {
+        id: "room".to_string(),
+        created_at: 1,
+        provisioned: false,
+        on_demand: false,
+        codecs: Vec::new(),
+        cables: Vec::new(),
+        publish: api::response::PubSub {
+            leave_at: 0,
+            sessions: vec![api::response::Session {
+                id: "pub-1".to_string(),
+                created_at: 1,
+                leave_at: 0,
+                state: api::response::RTCPeerConnectionState::Connected,
+                cascade: None,
+                has_data_channel: false,
+                stats: Default::default(),
+            }],
+        },
+        subscribe: api::response::PubSub {
+            leave_at: 0,
+            sessions: Vec::new(),
+        },
+        stats: Default::default(),
+        stats_scope: Default::default(),
+    }];
+    let (a, _calls_a) = boot_upstream_with_streams("a", "token-a", active_room).await;
+    let (b, _calls_b) = boot_upstream("b", "token-b").await;
     let client = reqwest::Client::new();
 
-    let (first, shutdown_first) =
-        boot_liveman_with_database(vec![node("a", a, "token-a")], &database_url).await;
-    wait_for_nodes(&client, first).await;
+    // Base `pub_max = 1` blocks a second distinct unpinned stream while
+    // allowing republishing the active stream and pinned publishes.
+    let mut single_a = node("a", a, "token-a");
+    single_a.pub_max = Some(1);
+    single_a.sub_max = Some(10);
+    let (single, shutdown_single) = boot_liveman(vec![single_a]).await;
+    wait_for_nodes(&client, single).await;
+
+    let same_stream = client
+        .post(format!("http://{single}/whip/room"))
+        .body("offer")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(same_stream.status(), StatusCode::CREATED);
+
+    let second_stream = client
+        .post(format!("http://{single}/whip/room-2"))
+        .body("offer")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second_stream.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(second_stream.text().await.unwrap(), "no available node");
+
+    let pinned_second = client
+        .post(format!("http://{single}/api/whip/a/room-2"))
+        .body("offer")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pinned_second.status(), StatusCode::CREATED);
+    let _ = shutdown_single.send(());
+
+    // Two replicas sharing SQLite: draining node `a` via policy forces new
+    // unpinned WHEP viewers of `a`'s active stream to cascade onto `b`.
+    let mut node_a = node("a", a, "token-a");
+    node_a.pub_max = Some(1);
+    node_a.sub_max = Some(10);
+    let mut node_b = node("b", b, "token-b");
+    node_b.pub_max = Some(10);
+    node_b.sub_max = Some(10);
+    let configured = vec![node_a, node_b];
+
+    let (replica_a, shutdown_a) =
+        boot_liveman_with_database(configured.clone(), &database_url).await;
+    wait_for_nodes(&client, replica_a).await;
+    let (replica_b, shutdown_b) =
+        boot_liveman_with_database(configured.clone(), &database_url).await;
+    wait_for_nodes(&client, replica_b).await;
+
     let drained = client
-        .put(format!("http://{first}/api/nodes/a/state"))
-        .json(&serde_json::json!({"accepting": false}))
+        .put(format!("http://{replica_a}/api/nodes/a/policy"))
+        .json(&serde_json::json!({"pubMax": 0, "subMax": 0}))
         .send()
         .await
         .unwrap();
     assert_eq!(drained.status(), StatusCode::OK);
-    let _ = shutdown_first.send(());
+    let drained_body: Value = drained.json().await.unwrap();
+    assert_eq!(drained_body["pubMax"], 0);
+    assert_eq!(drained_body["subMax"], 0);
+
+    let viewer = client
+        .post(format!("http://{replica_b}/whep/room"))
+        .body("offer")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(viewer.status(), StatusCode::CREATED);
+    assert_eq!(viewer.headers()["x-upstream-node"], "b");
+
+    let _ = shutdown_a.send(());
+    let _ = shutdown_b.send(());
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    // Omitting `accepting` preserves the persisted drain state.
-    let (second, shutdown_second) =
-        boot_liveman_with_database(vec![node("a", a, "token-a")], &database_url).await;
-    wait_for_nodes(&client, second).await;
-    let nodes_second: Value = client
-        .get(format!("http://{second}/api/nodes/"))
+    // Restart preserves the runtime override; DELETE restores configured policy.
+    let (replica_c, _shutdown_c) = boot_liveman_with_database(configured, &database_url).await;
+    wait_for_nodes(&client, replica_c).await;
+    let persisted: Value = client
+        .get(format!("http://{replica_c}/api/nodes/a/policy"))
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    assert_eq!(nodes_second[0]["accepting"], false);
-    let _ = shutdown_second.send(());
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(persisted["pubMax"], 0);
+    assert_eq!(persisted["subMax"], 0);
 
-    // Explicitly setting `accepting = true` overrides the persisted drain state.
-    let mut enable_node = node("a", a, "token-a");
-    enable_node.accepting = Some(true);
-    let (third, shutdown_third) =
-        boot_liveman_with_database(vec![enable_node], &database_url).await;
-    wait_for_nodes(&client, third).await;
-    let nodes_third: Value = client
-        .get(format!("http://{third}/api/nodes/"))
+    let cleared = client
+        .delete(format!("http://{replica_c}/api/nodes/a/policy"))
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
-    assert_eq!(nodes_third[0]["accepting"], true);
-    let _ = shutdown_third.send(());
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
-    // Explicitly setting `accepting = false` overrides back to draining.
-    let mut disable_node = node("a", a, "token-a");
-    disable_node.accepting = Some(false);
-    let (fourth, _shutdown_fourth) =
-        boot_liveman_with_database(vec![disable_node], &database_url).await;
-    wait_for_nodes(&client, fourth).await;
-    let nodes_fourth: Value = client
-        .get(format!("http://{fourth}/api/nodes/"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(nodes_fourth[0]["accepting"], false);
+    assert_eq!(cleared.status(), StatusCode::OK);
+    let restored: Value = cleared.json().await.unwrap();
+    assert_eq!(restored["pubMax"], 1);
+    assert_eq!(restored["subMax"], 10);
 }
 
 #[cfg(feature = "sqlite")]
@@ -1147,8 +1215,8 @@ async fn unpinned_whip_republish_escapes_empty_cascade_shell_and_draining_nodes(
 
     // Draining node `b` routes subsequent unpinned WHIP publishes back to `a`.
     let drained = client
-        .put(format!("http://{liveman}/api/nodes/b/state"))
-        .json(&serde_json::json!({"accepting": false}))
+        .put(format!("http://{liveman}/api/nodes/b/policy"))
+        .json(&serde_json::json!({"pubMax": 0, "subMax": 0}))
         .send()
         .await
         .unwrap();

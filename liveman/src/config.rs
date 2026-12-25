@@ -159,26 +159,28 @@ pub struct Node {
     pub url: String,
     #[serde(default)]
     pub mode: UpdateMode,
+    /// Per-node active published/provisioned stream capacity used by WHIP
+    /// routing and `POST /api/streams/{stream}` placement. `None` means
+    /// unlimited; `0` prevents new unpinned publishes (relay-only / drained).
+    #[serde(default)]
+    pub pub_max: Option<u16>,
     /// Per-stream subscriber capacity used by WHEP routing and cascade
     /// target selection. `None` (or an absent entry) means unlimited.
     /// This is a liveman-side scheduling policy: liveion does not enforce
     /// it and no longer carries `each_stream_max_sub` for liveman's sake.
     #[serde(default)]
     pub sub_max: Option<u16>,
-    /// Initial or explicit admission policy for new streams/cascades.
-    /// - `None` (omitted): preserves persisted DB policy across restarts (default `true`).
-    /// - `Some(bool)`: explicitly overrides the DB policy on startup.
-    #[serde(default)]
-    pub accepting: Option<bool>,
 }
 
 /// Policy rule applied to nodes whose alias matches `pattern` (glob) and
-/// that carry no explicit `[[nodes]] sub_max` — primarily dynamically
+/// that carry no explicit `[[nodes]]` limit — primarily dynamically
 /// discovered (net4mqtt) nodes. First match wins.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NodeRule {
     /// Glob matched against the node alias, e.g. `edge-*`.
     pub pattern: String,
+    #[serde(default)]
+    pub pub_max: Option<u16>,
     #[serde(default)]
     pub sub_max: Option<u16>,
 }
@@ -506,6 +508,13 @@ impl Config {
         Ok(())
     }
 
+    /// Resolve a node's publisher/stream capacity: an explicit `[[nodes]]`
+    /// entry's `pub_max` wins; otherwise the first matching `[[node_rules]]`
+    /// glob. `None` means unlimited.
+    pub fn node_pub_max(&self, alias: &str) -> Option<u16> {
+        resolve_pub_max(&self.nodes, &self.node_rules, alias)
+    }
+
     /// Resolve a node's per-stream subscriber capacity: an explicit
     /// `[[nodes]]` entry's `sub_max` wins; otherwise the first matching
     /// `[[node_rules]]` glob. `None` means unlimited.
@@ -519,31 +528,53 @@ impl Config {
 /// here; `Config::validate` rejects them earlier, so this is defense in
 /// depth.
 #[cfg(feature = "net4mqtt")]
-pub(crate) fn compile_node_rules(rules: &[NodeRule]) -> Vec<(glob::Pattern, Option<u16>)> {
+pub(crate) fn compile_node_rules(
+    rules: &[NodeRule],
+) -> Vec<(glob::Pattern, Option<u16>, Option<u16>)> {
     rules
         .iter()
-        .filter_map(|r| glob::Pattern::new(&r.pattern).ok().map(|p| (p, r.sub_max)))
+        .filter_map(|r| {
+            glob::Pattern::new(&r.pattern)
+                .ok()
+                .map(|p| (p, r.pub_max, r.sub_max))
+        })
         .collect()
 }
 
-/// `resolve_sub_max` with pre-compiled rules (first match wins).
+/// Resolve `(pub_max, sub_max)` with pre-compiled rules (first match wins).
 #[cfg(feature = "net4mqtt")]
-pub(crate) fn resolve_sub_max_compiled(
+pub(crate) fn resolve_node_capacity_compiled(
     nodes: &[Node],
-    rules: &[(glob::Pattern, Option<u16>)],
+    rules: &[(glob::Pattern, Option<u16>, Option<u16>)],
     alias: &str,
-) -> Option<u16> {
-    if let Some(sub_max) = nodes
+) -> (Option<u16>, Option<u16>) {
+    let explicit = nodes.iter().find(|n| n.alias == alias);
+    let matched = rules.iter().find(|(p, _, _)| p.matches(alias));
+    let pub_max = explicit
+        .and_then(|n| n.pub_max)
+        .or_else(|| matched.and_then(|(_, p, _)| *p));
+    let sub_max = explicit
+        .and_then(|n| n.sub_max)
+        .or_else(|| matched.and_then(|(_, _, s)| *s));
+    (pub_max, sub_max)
+}
+
+pub(crate) fn resolve_pub_max(nodes: &[Node], rules: &[NodeRule], alias: &str) -> Option<u16> {
+    if let Some(pub_max) = nodes
         .iter()
         .find(|n| n.alias == alias)
-        .and_then(|n| n.sub_max)
+        .and_then(|n| n.pub_max)
     {
-        return Some(sub_max);
+        return Some(pub_max);
     }
     rules
         .iter()
-        .find(|(p, _)| p.matches(alias))
-        .and_then(|(_, s)| *s)
+        .find(|rule| {
+            glob::Pattern::new(&rule.pattern)
+                .map(|p| p.matches(alias))
+                .unwrap_or(false)
+        })
+        .and_then(|rule| rule.pub_max)
 }
 
 pub(crate) fn resolve_sub_max(nodes: &[Node], rules: &[NodeRule], alias: &str) -> Option<u16> {
@@ -884,35 +915,40 @@ mod tests {
     }
 
     #[test]
-    fn node_accepting_parses() {
-        let node: Node = toml::from_str(
+    fn node_pub_max_and_rules_resolve_symmetrically_with_sub_max() {
+        let cfg: Config = toml::from_str(
             r#"
-            alias = "node-0"
+            [[nodes]]
+            alias = "relay-0"
             url = "http://127.0.0.1:7777"
-        "#,
-        )
-        .unwrap();
-        assert_eq!(node.accepting, None);
+            pub_max = 0
+            sub_max = 10
 
-        let disabled: Node = toml::from_str(
-            r#"
-            alias = "node-0"
-            url = "http://127.0.0.1:7777"
-            accepting = false
-        "#,
-        )
-        .unwrap();
-        assert_eq!(disabled.accepting, Some(false));
+            [[nodes]]
+            alias = "edge-explicit"
+            url = "http://127.0.0.1:7778"
+            pub_max = 4
 
-        let enabled: Node = toml::from_str(
-            r#"
-            alias = "node-0"
-            url = "http://127.0.0.1:7777"
-            accepting = true
+            [[node_rules]]
+            pattern = "edge-*"
+            pub_max = 2
+            sub_max = 1
+
+            [[node_rules]]
+            pattern = "*"
+            pub_max = 0
+            sub_max = 0
         "#,
         )
         .unwrap();
-        assert_eq!(enabled.accepting, Some(true));
+        assert_eq!(cfg.node_pub_max("relay-0"), Some(0));
+        assert_eq!(cfg.node_sub_max("relay-0"), Some(10));
+        assert_eq!(cfg.node_pub_max("edge-explicit"), Some(4));
+        assert_eq!(cfg.node_sub_max("edge-explicit"), Some(1));
+        assert_eq!(cfg.node_pub_max("edge-1"), Some(2));
+        assert_eq!(cfg.node_sub_max("edge-1"), Some(1));
+        assert_eq!(cfg.node_pub_max("other"), Some(0));
+        assert_eq!(cfg.node_sub_max("other"), Some(0));
     }
 
     #[test]

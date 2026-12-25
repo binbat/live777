@@ -81,7 +81,6 @@ Response: [200]
 - `alias`: String, 别名必须唯一
 - `url`: String, 节点 API 的 URL 地址
 - `status`: StringEnum("running" | "stopped"), 节点连通状态：`poll` 节点反映最近一次轮询结果（任何 HTTP 响应都视为可达），`sse` 节点反映 SSE 连接状态，net4mqtt 节点反映发现（presence）状态
-- `accepting`: Boolean, 是否允许未绑定的新流与自动级联调度到该节点（`false` 表示排空节点，绝不会阻断已有显式绑定节点的流或会话）
 - `duration`: String, 最近一次节点接触的往返耗时（如 `"12ms"`）：`poll` 节点为轮询 RTT，`sse` 节点为连接握手 RTT，或者 liveman 刷新节点构建信息时 `/api/info` 请求的 RTT；首次成功接触前为 `"-"`
 - `info`: Object, 可选 — 节点自身 `GET /api/info` 的构建信息（`version`、`gitHash`、`buildTime`、`features`），由 liveman 缓存并在节点重连时刷新；首次拉取成功前不出现该字段
 
@@ -93,7 +92,6 @@ Response: [200]
     "alias": "buildin-0",
     "url": "http://127.0.0.1:55581",
     "status": "running",
-    "accepting": true,
     "duration": "3ms",
     "info": {
       "version": "v0.10.2",
@@ -106,30 +104,32 @@ Response: [200]
     "alias": "buildin-1",
     "url": "http://127.0.0.1:55582",
     "status": "running",
-    "accepting": true,
     "duration": "5ms"
   },
   {
     "alias": "buildin-2",
     "url": "http://127.0.0.1:55583",
     "status": "stopped",
-    "accepting": true,
     "duration": "-"
   }
 ]
 ```
 
-### 节点排空与恢复
+### 节点容量策略（含排空与恢复）
 
-`PUT` `/api/nodes/{alias}/state`
+`GET` `/api/nodes/{alias}/policy` — 返回节点当前生效的策略 `{ "pubMax": number | null, "subMax": number | null }`（`null` 表示不限制）。
+
+`PUT` `/api/nodes/{alias}/policy`
 
 请求体:
 
 ```json
-{ "accepting": false }
+{ "pubMax": 0, "subMax": 0 }
 ```
 
-响应: [200] `application/json` — 更新后的节点视图。未知节点别名返回 `422` 纯文本（`requested media node does not exist`）。使用 PostgreSQL（`--features postgres`）时，排空策略在所有 Liveman 副本间共享并在重启后保留；使用文件型 SQLite 时，在单实例重启后保留。`[[nodes]]` 中省略 `accepting` 会保留数据库中的持久化策略（首次注册默认为 `true`），显式配置时会在启动时覆盖数据库值。
+响应: [200] `application/json` — 更新后的生效策略。未知节点别名返回 `422` 纯文本（`requested media node does not exist`）。设为 `pubMax = 0, subMax = 0` 即对节点执行排空：拦截未绑定的新推流、`POST /api/streams/{stream}`、新观众订阅（若其他在线节点 `subMax > 0` 则自动级联过去）和自动级联目标选择，同时绝不中断已有会话或显式绑定请求。使用 PostgreSQL（`--features postgres`）时，覆盖策略在所有 Liveman 副本间共享并在重启后保留；使用文件型 SQLite 时，在单实例重启后保留。
+
+`DELETE` `/api/nodes/{alias}/policy` — 清除数据库中的运行时覆盖策略，恢复 `[[nodes]]` / `[[node_rules]]` 配置的 `(pub_max, sub_max)`。
 
 ## 显式节点绑定
 
@@ -137,7 +137,7 @@ Response: [200]
 
 - `422 Unprocessable Entity`（`requested media node does not exist`）：未知节点别名（或 `?nodes=` 中没有任何节点存在）
 - `502 Bad Gateway`（`requested media node is unhealthy` / `upstream node request failed`）：绑定节点离线、上游请求失败或上游 2xx 响应缺少有效 `Location`
-- `503 Service Unavailable`（`no available node`）：匹配的在线节点无剩余容量（或未绑定请求时所有在线节点均处于排空状态）
+- `503 Service Unavailable`（`no available node`）：匹配的在线节点无剩余 `pub_max` / `sub_max` 容量（含所有节点被设为 `pubMax = 0, subMax = 0` 排空）
 - `404 Not Found`（`resource not exists`）：流或会话路由不存在
 
 ### 集群状态生命周期快照

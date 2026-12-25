@@ -4,7 +4,12 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{AppState, error::AppError, node::NodeDashboardView, result::Result};
+use crate::{
+    AppState,
+    error::AppError,
+    node::{NodeDashboardView, NodePolicy},
+    result::Result,
+};
 
 #[derive(Default, Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NodeState {
@@ -20,15 +25,9 @@ pub struct Node {
     alias: String,
     url: String,
     status: NodeState,
-    accepting: bool,
     duration: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     info: Option<api::response::ServerInfo>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct StateUpdate {
-    accepting: bool,
 }
 
 fn view(snapshot: NodeDashboardView) -> Node {
@@ -40,7 +39,6 @@ fn view(snapshot: NodeDashboardView) -> Node {
         } else {
             NodeState::Stopped
         },
-        accepting: snapshot.handle.accepting,
         duration: snapshot
             .duration
             .map(|value| format!("{}ms", value.as_millis()))
@@ -50,7 +48,6 @@ fn view(snapshot: NodeDashboardView) -> Node {
 }
 
 pub async fn index(State(state): State<AppState>) -> Result<Json<Vec<Node>>> {
-    crate::sync_node_policies(&state.cluster, &state.nodes).await;
     state.nodes.ensure_poll_fresh(&state.node_client).await;
     let nodes = state
         .nodes
@@ -67,19 +64,44 @@ pub async fn cluster_state(
     Ok(Json(state.cluster.snapshot().await?))
 }
 
-pub async fn update_state(
+pub async fn get_policy(
     State(state): State<AppState>,
     Path(alias): Path<String>,
-    Json(update): Json<StateUpdate>,
-) -> Result<Json<Node>> {
+) -> Result<Json<NodePolicy>> {
+    crate::sync_node_policies(&state.cluster, &state.nodes).await;
+    let policy = state
+        .nodes
+        .effective_policy(&alias)
+        .ok_or(AppError::UnknownNode)?;
+    Ok(Json(policy))
+}
+
+pub async fn put_policy(
+    State(state): State<AppState>,
+    Path(alias): Path<String>,
+    Json(policy): Json<NodePolicy>,
+) -> Result<Json<NodePolicy>> {
     state.nodes.node(&alias).ok_or(AppError::UnknownNode)?;
     state
         .cluster
-        .set_node_accepting(&alias, update.accepting)
+        .set_node_policy(&alias, policy.pub_max, policy.sub_max)
         .await?;
-    let snapshot = state
+    let effective = state
         .nodes
-        .set_accepting(&alias, update.accepting)
+        .set_policy_override(&alias, Some(policy))
         .map_err(|_| AppError::UnknownNode)?;
-    Ok(Json(view(snapshot)))
+    Ok(Json(effective))
+}
+
+pub async fn delete_policy(
+    State(state): State<AppState>,
+    Path(alias): Path<String>,
+) -> Result<Json<NodePolicy>> {
+    state.nodes.node(&alias).ok_or(AppError::UnknownNode)?;
+    state.cluster.clear_node_policy(&alias).await?;
+    let effective = state
+        .nodes
+        .set_policy_override(&alias, None)
+        .map_err(|_| AppError::UnknownNode)?;
+    Ok(Json(effective))
 }

@@ -91,13 +91,6 @@ where
     let cancel = CancellationToken::new();
 
     for v in cfg.nodes.clone() {
-        let accepting = match cluster.ensure_node(&v.alias, v.accepting).await {
-            Ok(accepting) => accepting,
-            Err(error) => {
-                tracing::warn!(alias = %v.alias, ?error, "failed to load node accepting policy");
-                v.accepting.unwrap_or(true)
-            }
-        };
         nodes.upsert_node(
             v.alias.clone(),
             NodeSpec {
@@ -105,8 +98,8 @@ where
                 kind: NodeKind::Static,
                 url: v.url.clone(),
                 mode: v.mode,
+                pub_max: v.pub_max.or_else(|| cfg.node_pub_max(&v.alias)),
                 sub_max: v.sub_max.or_else(|| cfg.node_sub_max(&v.alias)),
-                accepting,
             },
         );
         if v.mode == UpdateMode::Sse {
@@ -119,6 +112,7 @@ where
             );
         }
     }
+    sync_node_policies(&cluster, &nodes).await;
 
     node::collector::spawn_poll_loop(nodes.clone(), node_client.clone(), cancel.clone());
     node::collector::spawn_info_loop(nodes.clone(), node_client.clone(), cancel.clone());
@@ -290,8 +284,13 @@ async fn static_handler(_: Uri) -> impl IntoResponse {
 
 pub(crate) async fn sync_node_policies(cluster: &ClusterState, nodes: &NodeRegistry) {
     match cluster.node_policies().await {
-        Ok(policies) => nodes.apply_policies(policies.into_iter().collect::<HashMap<_, _>>()),
-        Err(error) => tracing::warn!(?error, "failed to sync node accepting policies"),
+        Ok(policies) => nodes.apply_policies(
+            policies
+                .into_iter()
+                .map(|(alias, (pub_max, sub_max))| (alias, node::NodePolicy { pub_max, sub_max }))
+                .collect::<HashMap<_, _>>(),
+        ),
+        Err(error) => tracing::warn!(?error, "failed to sync node policies"),
     }
 }
 

@@ -298,24 +298,13 @@ pub(crate) fn spawn_net4mqtt_collectors(
                             match msg {
                                 Some((agent_id, _local_id, data)) => {
                                     if data.len() > 5 {
-                                        let sub_max = crate::config::resolve_sub_max_compiled(
-                                            &discovery_nodes,
-                                            &discovery_rules,
-                                            &agent_id,
-                                        );
-                                        let accepting = runtime_handle
-                                            .spawn({
-                                                let cluster = cluster.clone();
-                                                let alias = agent_id.clone();
-                                                async move {
-                                                    cluster
-                                                        .ensure_node(&alias, None)
-                                                        .await
-                                                        .unwrap_or(true)
-                                                }
-                                            })
-                                            .await
-                                            .unwrap_or(true);
+                                        let (pub_max, sub_max) =
+                                            crate::config::resolve_node_capacity_compiled(
+                                                &discovery_nodes,
+                                                &discovery_rules,
+                                                &agent_id,
+                                            );
+                                        let is_new = registry_discovery.node(&agent_id).is_none();
                                         registry_discovery.upsert_node(
                                             agent_id.clone(),
                                             crate::node::NodeSpec {
@@ -323,10 +312,20 @@ pub(crate) fn spawn_net4mqtt_collectors(
                                                 kind: crate::node::NodeKind::Net4mqtt,
                                                 url: format!("http://{}", dns.registry(&agent_id)),
                                                 mode: crate::config::UpdateMode::default(),
+                                                pub_max,
                                                 sub_max,
-                                                accepting,
                                             },
                                         );
+                                        if is_new {
+                                            let cluster = cluster.clone();
+                                            let registry = registry_discovery.clone();
+                                            let _ = runtime_handle
+                                                .spawn(async move {
+                                                    crate::sync_node_policies(&cluster, &registry)
+                                                        .await;
+                                                })
+                                                .await;
+                                        }
                                         registry_discovery.set_online(&agent_id, true, None);
                                     } else {
                                         registry_discovery.remove_node(&agent_id);

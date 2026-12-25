@@ -5,7 +5,8 @@ use sea_orm::entity::prelude::*;
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub alias: String,
-    pub accepting: bool,
+    pub pub_max: Option<i32>,
+    pub sub_max: Option<i32>,
     pub updated_at: i64,
 }
 

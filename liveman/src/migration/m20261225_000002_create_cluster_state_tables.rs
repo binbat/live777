@@ -17,7 +17,8 @@ impl MigrationTrait for Migration {
                             .not_null()
                             .primary_key(),
                     )
-                    .col(ColumnDef::new(NodePolicies::Accepting).boolean().not_null())
+                    .col(ColumnDef::new(NodePolicies::PubMax).integer().null())
+                    .col(ColumnDef::new(NodePolicies::SubMax).integer().null())
                     .col(
                         ColumnDef::new(NodePolicies::UpdatedAt)
                             .big_integer()
@@ -222,7 +223,8 @@ enum NodePolicies {
     #[iden = "liveman_node_policies"]
     Table,
     Alias,
-    Accepting,
+    PubMax,
+    SubMax,
     UpdatedAt,
 }
 

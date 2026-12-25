@@ -26,7 +26,6 @@ export interface Node {
     url: string;
     duration: string;
     status: 'running' | 'stopped';
-    accepting?: boolean;
     /**
      * The node's own build info (GET /api/info), cached by liveman;
      * absent until the first successful fetch

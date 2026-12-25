@@ -31,14 +31,24 @@ pub(crate) enum NodeKind {
     Net4mqtt,
 }
 
+/// Effective or overridden per-node capacity scheduling policy.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodePolicy {
+    #[serde(default, alias = "pub_max")]
+    pub pub_max: Option<u16>,
+    #[serde(default, alias = "sub_max")]
+    pub sub_max: Option<u16>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct NodeSpec {
     pub token: String,
     pub kind: NodeKind,
     pub url: String,
     pub mode: UpdateMode,
+    pub pub_max: Option<u16>,
     pub sub_max: Option<u16>,
-    pub accepting: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,9 +58,9 @@ pub(crate) struct NodeHandle {
     pub url: String,
     pub kind: NodeKind,
     pub mode: UpdateMode,
+    pub pub_max: u16,
     pub sub_max: u16,
     pub online: bool,
-    pub accepting: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -72,9 +82,9 @@ struct NodeEntry {
     kind: NodeKind,
     url: String,
     mode: UpdateMode,
-    sub_max: Option<u16>,
+    base_policy: NodePolicy,
+    override_policy: Option<NodePolicy>,
     online: bool,
-    accepting: bool,
     streams: Vec<Stream>,
     duration: Option<Duration>,
     info: Option<ServerInfo>,
@@ -91,9 +101,12 @@ impl NodeEntry {
             kind: spec.kind,
             url: spec.url.trim_end_matches('/').to_string(),
             mode: spec.mode,
-            sub_max: spec.sub_max,
+            base_policy: NodePolicy {
+                pub_max: spec.pub_max,
+                sub_max: spec.sub_max,
+            },
+            override_policy: None,
             online: false,
-            accepting: spec.accepting,
             streams: Vec::new(),
             duration: None,
             info: None,
@@ -102,16 +115,21 @@ impl NodeEntry {
         }
     }
 
+    fn effective_policy(&self) -> NodePolicy {
+        self.override_policy.unwrap_or(self.base_policy)
+    }
+
     fn handle(&self, alias: &str) -> NodeHandle {
+        let policy = self.effective_policy();
         NodeHandle {
             alias: alias.to_string(),
             token: self.token.clone(),
             url: self.url.clone(),
             kind: self.kind,
             mode: self.mode,
-            sub_max: self.sub_max.unwrap_or(u16::MAX),
+            pub_max: policy.pub_max.unwrap_or(u16::MAX),
+            sub_max: policy.sub_max.unwrap_or(u16::MAX),
             online: self.online,
-            accepting: self.accepting,
         }
     }
 
@@ -176,8 +194,18 @@ impl NodeRegistry {
     pub(crate) fn upsert_node(&self, alias: String, spec: NodeSpec) {
         {
             let mut state = self.inner.state.write().unwrap();
-            let entry = NodeEntry::from_spec(spec);
-            state.nodes.insert(alias, entry);
+            if let Some(entry) = state.nodes.get_mut(&alias) {
+                entry.token = spec.token;
+                entry.kind = spec.kind;
+                entry.url = spec.url.trim_end_matches('/').to_string();
+                entry.mode = spec.mode;
+                entry.base_policy = NodePolicy {
+                    pub_max: spec.pub_max,
+                    sub_max: spec.sub_max,
+                };
+            } else {
+                state.nodes.insert(alias, NodeEntry::from_spec(spec));
+            }
         }
         self.notify_change();
     }
@@ -256,32 +284,45 @@ impl NodeRegistry {
         }
     }
 
-    pub(crate) fn set_accepting(&self, alias: &str, accepting: bool) -> Result<NodeDashboardView> {
-        let (view, changed) = {
+    pub(crate) fn effective_policy(&self, alias: &str) -> Option<NodePolicy> {
+        self.inner
+            .state
+            .read()
+            .unwrap()
+            .nodes
+            .get(alias)
+            .map(NodeEntry::effective_policy)
+    }
+
+    pub(crate) fn set_policy_override(
+        &self,
+        alias: &str,
+        policy: Option<NodePolicy>,
+    ) -> Result<NodePolicy> {
+        let (effective, changed) = {
             let mut state = self.inner.state.write().unwrap();
             let node = state
                 .nodes
                 .get_mut(alias)
                 .ok_or_else(|| anyhow!("node not found"))?;
-            let changed = node.accepting != accepting;
-            node.accepting = accepting;
-            (node.dashboard_view(alias), changed)
+            let changed = node.override_policy != policy;
+            node.override_policy = policy;
+            (node.effective_policy(), changed)
         };
         if changed {
             self.notify_change();
         }
-        Ok(view)
+        Ok(effective)
     }
 
-    pub(crate) fn apply_policies(&self, policies: HashMap<String, bool>) {
+    pub(crate) fn apply_policies(&self, policies: HashMap<String, NodePolicy>) {
         let changed = {
             let mut state = self.inner.state.write().unwrap();
             let mut changed = false;
-            for (alias, accepting) in policies {
-                if let Some(node) = state.nodes.get_mut(&alias)
-                    && node.accepting != accepting
-                {
-                    node.accepting = accepting;
+            for (alias, node) in &mut state.nodes {
+                let next = policies.get(alias).copied();
+                if node.override_policy != next {
+                    node.override_policy = next;
                     changed = true;
                 }
             }
@@ -451,7 +492,7 @@ impl NodeRegistry {
         nodes
     }
 
-    pub(crate) fn accepting_online_nodes(&self) -> Vec<NodeHandle> {
+    pub(crate) fn online_nodes(&self) -> Vec<NodeHandle> {
         let mut nodes: Vec<NodeHandle> = self
             .inner
             .state
@@ -459,11 +500,56 @@ impl NodeRegistry {
             .unwrap()
             .nodes
             .iter()
-            .filter(|(_, entry)| entry.online && entry.accepting)
+            .filter(|(_, entry)| entry.online)
             .map(|(alias, entry)| entry.handle(alias))
             .collect();
         nodes.sort_by(|a, b| a.alias.cmp(&b.alias));
         nodes
+    }
+
+    pub(crate) fn active_pub_count_excluding(&self, alias: &str, exclude_stream: &str) -> usize {
+        let state = self.inner.state.read().unwrap();
+        let Some(entry) = state.nodes.get(alias) else {
+            return 0;
+        };
+        let mut active: HashSet<&str> = HashSet::new();
+        if entry.online {
+            for info in &entry.streams {
+                if info.id == exclude_stream {
+                    continue;
+                }
+                let has_publisher = info
+                    .publish
+                    .sessions
+                    .iter()
+                    .any(|session| session.state != RTCPeerConnectionState::Closed);
+                if info.provisioned || has_publisher {
+                    active.insert(info.id.as_str());
+                }
+            }
+        }
+        for ((s, a), at) in &state.pending_streams {
+            if a != alias || s == exclude_stream || at.elapsed() >= PENDING_OVERLAY_TTL {
+                continue;
+            }
+            let is_empty_shell =
+                entry
+                    .streams
+                    .iter()
+                    .find(|info| info.id == *s)
+                    .is_some_and(|info| {
+                        !info.provisioned
+                            && !info
+                                .publish
+                                .sessions
+                                .iter()
+                                .any(|session| session.state != RTCPeerConnectionState::Closed)
+                    });
+            if !is_empty_shell {
+                active.insert(s.as_str());
+            }
+        }
+        active.len()
     }
 
     pub(crate) fn dashboard_nodes(&self) -> Vec<NodeDashboardView> {
@@ -928,8 +1014,8 @@ mod tests {
             kind: NodeKind::Static,
             url: url.into(),
             mode,
+            pub_max: None,
             sub_max: None,
-            accepting: true,
         }
     }
 

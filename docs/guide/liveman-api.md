@@ -82,7 +82,6 @@ Response: [200]
 - `alias`: String, Alias must be unique
 - `url`: String, Node API URL
 - `status`: StringEnum("running" | "stopped"), Node contact health: the latest poll result for `poll` nodes (any HTTP response counts as reachable), the SSE connection state for `sse` nodes, and the discovery presence for net4mqtt nodes
-- `accepting`: Boolean, whether unpinned new streams and automatic cascades may be placed on this node (`false` drains the node without blocking existing explicitly pinned streams or sessions)
 - `duration`: String, Round-trip of the latest node contact (e.g. `"12ms"`): the poll RTT for `poll` nodes, the SSE connect handshake RTT for `sse` nodes, or the `/api/info` fetch RTT whenever liveman refreshes the node's build info; `"-"` until the first successful contact
 - `info`: Object, optional — the node's own `GET /api/info` build information (`version`, `gitHash`, `buildTime`, `features`), cached by liveman and refetched on reconnect; absent until the first successful fetch
 
@@ -94,7 +93,6 @@ For Example:
     "alias": "buildin-0",
     "url": "http://127.0.0.1:55581",
     "status": "running",
-    "accepting": true,
     "duration": "3ms",
     "info": {
       "version": "v0.10.2",
@@ -107,30 +105,32 @@ For Example:
     "alias": "buildin-1",
     "url": "http://127.0.0.1:55582",
     "status": "running",
-    "accepting": true,
     "duration": "5ms"
   },
   {
     "alias": "buildin-2",
     "url": "http://127.0.0.1:55583",
     "status": "stopped",
-    "accepting": true,
     "duration": "-"
   }
 ]
 ```
 
-### Drain or re-enable a node
+### Node capacity policy (and draining)
 
-`PUT` `/api/nodes/{alias}/state`
+`GET` `/api/nodes/{alias}/policy` — returns the effective policy `{ "pubMax": number | null, "subMax": number | null }` (`null` means unlimited).
+
+`PUT` `/api/nodes/{alias}/policy`
 
 Request:
 
 ```json
-{ "accepting": false }
+{ "pubMax": 0, "subMax": 0 }
 ```
 
-Response: [200] `application/json` — the updated node view. Unknown aliases return `422` plain text (`requested media node does not exist`). With PostgreSQL (`--features postgres`), the policy is shared across all Liveman replicas and survives restarts; with file-backed SQLite, it survives single-instance restarts. Omitting `accepting` in `[[nodes]]` preserves the persisted policy (defaulting to `true` on first registration), while setting it explicitly overrides the database value on startup.
+Response: [200] `application/json` — the updated effective policy. Unknown aliases return `422` plain text (`requested media node does not exist`). Setting `pubMax = 0, subMax = 0` drains the node across replicas for unpinned new publishes, `POST /api/streams/{stream}`, new unpinned viewers (which automatically cascade out when another online node has `subMax > 0`), and automatic cascade targets without interrupting existing sessions or explicitly pinned requests. With PostgreSQL (`--features postgres`), overrides are shared across all Liveman replicas and survive restarts; with file-backed SQLite, they survive single-instance restarts.
+
+`DELETE` `/api/nodes/{alias}/policy` — clears the persisted runtime override and restores the node's configured `[[nodes]]` / `[[node_rules]]` `(pub_max, sub_max)` policy across replicas.
 
 ## Explicit Node Pinning
 
@@ -138,7 +138,7 @@ Callers can pin requests via `POST /whip/{stream}?nodes={alias}` and `POST /whep
 
 - `422 Unprocessable Entity` (`requested media node does not exist`): unknown alias (or none of `?nodes=` match a configured node)
 - `502 Bad Gateway` (`requested media node is unhealthy` / `upstream node request failed`): pinned node is offline, upstream call failed, or upstream 2xx response lacked a valid `Location`
-- `503 Service Unavailable` (`no available node`): matching online nodes have no capacity (or all unpinned nodes are draining)
+- `503 Service Unavailable` (`no available node`): matching online nodes have no remaining `pub_max` / `sub_max` capacity (including when all nodes are drained via `pubMax = 0, subMax = 0`)
 - `404 Not Found` (`resource not exists`): stream or session route does not exist
 
 ### Cluster state lifecycle snapshot

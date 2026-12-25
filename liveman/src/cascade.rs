@@ -272,7 +272,7 @@ impl CascadeCoordinator {
                         .inner
                         .registry
                         .node(&track.dst)
-                        .is_some_and(|n| n.online && n.accepting && n.sub_max > 0)
+                        .is_some_and(|n| n.online && n.sub_max > 0)
             })
             .cloned()
             .collect();
@@ -292,8 +292,8 @@ impl CascadeCoordinator {
         }
 
         let src = current_hosts.first().ok_or(AppError::NoAvailableNode)?;
-        let accepting = self.inner.registry.accepting_online_nodes();
-        let dst = pick_cascade_target(&accepting, &hosting).ok_or(AppError::NoAvailableNode)?;
+        let online = self.inner.registry.online_nodes();
+        let dst = pick_cascade_target(&online, &hosting).ok_or(AppError::NoAvailableNode)?;
 
         info!(
             stream,
@@ -1421,9 +1421,9 @@ mod tests {
             url: url.into(),
             kind: NodeKind::Static,
             mode: UpdateMode::Sse,
+            pub_max: u16::MAX,
             sub_max,
             online: true,
-            accepting: true,
         }
     }
 
@@ -1674,10 +1674,10 @@ mod tests {
             .await
             .unwrap();
         let registry = NodeRegistry::new();
-        for (alias, url, accepting) in [
-            ("src", format!("http://{src_addr}"), true),
-            ("old", format!("http://{old_addr}"), false),
-            ("new", format!("http://{new_addr}"), true),
+        for (alias, url, sub_max) in [
+            ("src", format!("http://{src_addr}"), Some(10)),
+            ("old", format!("http://{old_addr}"), Some(0)),
+            ("new", format!("http://{new_addr}"), Some(10)),
         ] {
             registry.upsert_node(
                 alias.into(),
@@ -1686,8 +1686,8 @@ mod tests {
                     kind: NodeKind::Static,
                     url,
                     mode: UpdateMode::Sse,
-                    sub_max: Some(10),
-                    accepting,
+                    pub_max: None,
+                    sub_max,
                 },
             );
             registry.set_online(alias, true, None);

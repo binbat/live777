@@ -32,7 +32,12 @@ pub fn route() -> Router<AppState> {
         .route(api::path::route::WHEP_WITH_NODE, post(api_whep))
         .route("/api/nodes/", get(node::index))
         .route("/api/cluster-state", get(node::cluster_state))
-        .route("/api/nodes/{alias}/state", put(node::update_state))
+        .route(
+            "/api/nodes/{alias}/policy",
+            get(node::get_policy)
+                .put(node::put_policy)
+                .delete(node::delete_policy),
+        )
         .route(api::path::route::CASCADE_INTENT, put(cascade::put_intent))
         .route(
             api::path::route::CASCADE_INTENT_RECORDING,
