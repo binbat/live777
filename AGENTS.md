@@ -249,6 +249,15 @@ clients via Link headers).
   sources and cascade peers derive ephemeral `:0` binds per protocol so they
   never collide with a server mux or with other hops between the same nodes.
 
+`[webrtc] ice_external_ips` (`<external-ip>` or `<external-ip>/<local-ip>`,
+without mixing wildcard and explicit mappings within the same IP family) and
+`[webrtc] ice_external_ip_type` configure 1:1 NAT candidate mapping via `rtc`'s
+native `SettingEngineBuilder::with_nat_1to1_ips` (no SDP rewriting): `"host"`
+(default) replaces matching `typ host` candidates across UDP and passive
+ICE-TCP (works with `ice_lite = true`), while `"srflx"` keeps local `typ host`
+and appends UDP `typ srflx` candidates (requires `ice_lite = false` and UDP in
+`ice_addrs`).
+
 ## Code Organization
 
 - Rust crate source lives in `src/` or `<crate>/src/`.

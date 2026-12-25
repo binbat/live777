@@ -53,6 +53,23 @@ ice_addrs = ["udp://auto"]
 # session setup. Only set false if a peer requires a full-ICE server.
 # ice_lite = true
 
+# External 1:1 NAT IP mappings (e.g. cloud EIPs) applied via rtc-ice's native
+# `with_nat_1to1_ips`:
+# - `<external-ip>` maps all local candidates of the same IP family
+# - `<external-ip>/<local-ip>` maps only the specified local interface IP
+# Wildcard and explicit `<external-ip>/<local-ip>` entries cannot be mixed
+# within the same IP family.
+# ice_external_ips = ["139.155.152.145"]
+# ice_external_ips = ["139.155.152.145", "2001:db8::145"]
+# ice_external_ips = ["1.1.1.1/10.6.0.4", "2.2.2.2/10.6.0.5"]
+#
+# Candidate type emitted for `ice_external_ips`:
+# - "host" (default): replace matching local `typ host` addresses with external
+#   `typ host` addresses (covers UDP and passive ICE-TCP; works with `ice_lite = true`).
+# - "srflx": keep local `typ host` candidates and append UDP `typ srflx`
+#   candidates (requires `ice_lite = false` and at least one `udp://` entry in `ice_addrs`).
+# ice_external_ip_type = "host"
+
 [stream]
 
 # [[stream.<name>]]

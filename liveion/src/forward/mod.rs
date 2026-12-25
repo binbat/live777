@@ -252,6 +252,8 @@ pub(crate) struct IceConfig {
     /// initiate them, so trickled client candidates the server cannot use
     /// (browser mDNS `*.local`) no longer break session setup.
     pub ice_lite: bool,
+    pub ice_external_ips: Vec<String>,
+    pub ice_external_ip_type: api::webrtc::IceExternalIpType,
 }
 
 impl IceConfig {
@@ -273,6 +275,8 @@ impl IceConfig {
             tcp_mux: None,
             crypto_provider: None,
             ice_lite,
+            ice_external_ips: Vec::new(),
+            ice_external_ip_type: api::webrtc::IceExternalIpType::default(),
         }
     }
 }
@@ -2632,5 +2636,161 @@ a=end-of-candidates";
             .expect("should return partial tracks after grace");
         assert_eq!(tracks.len(), 1);
         assert!(started.elapsed() < std::time::Duration::from_millis(300));
+    }
+
+    #[tokio::test]
+    async fn nat_1to1_host_mode_replaces_host_candidate_with_ice_lite() -> crate::result::Result<()>
+    {
+        let mut media_engine = MediaEngine::default();
+        media_engine.register_default_codecs()?;
+        let offer_peer: std::sync::Arc<dyn PeerConnection> = std::sync::Arc::new(
+            PeerConnectionBuilder::new()
+                .with_media_engine(media_engine)
+                .with_handler(std::sync::Arc::new(TestPeerHandler))
+                .with_configuration(RTCConfigurationBuilder::new().build())
+                .with_udp_addrs(vec!["127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()])
+                .build()
+                .await?,
+        );
+        let media_track = MediaStreamTrack::new(
+            "nat-1to1-host".to_owned(),
+            "video".to_owned(),
+            "video".to_owned(),
+            RtpCodecKind::Video,
+            vec![
+                RTCRtpEncodingParameters::default()
+                    .with_rtp_coding_parameters(RTCRtpCodingParameters::default().with_ssrc(1))
+                    .with_codec(
+                        RTCRtpCodec::default()
+                            .with_mime_type(MIME_TYPE_VP8.to_owned())
+                            .with_clock_rate(90000)
+                            .with_channels(0)
+                            .with_sdp_fmtp_line("".to_owned())
+                            .with_rtcp_feedback(vec![]),
+                    ),
+            ],
+        );
+        offer_peer
+            .add_track(std::sync::Arc::new(TrackLocalStaticRTP::new(media_track)))
+            .await?;
+        let offer = offer_peer.create_offer(None).await?;
+
+        let mut ice = super::IceConfig::unmuxed(
+            vec![],
+            vec!["127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()],
+            true,
+        );
+        ice.ice_external_ips = vec!["203.0.113.10/127.0.0.1".to_string()];
+        ice.ice_external_ip_type = api::webrtc::IceExternalIpType::Host;
+        let forward = PeerForward::new(
+            "nat-1to1-host",
+            ice,
+            std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
+            api::strategy::Strategy::default(),
+            tokio::sync::broadcast::channel(4).0,
+        );
+        let (answer, _session) = forward.set_publish(offer).await?;
+
+        assert!(answer.sdp.contains("a=ice-lite"), "sdp:\n{}", answer.sdp);
+        let candidates: Vec<&str> = answer
+            .sdp
+            .lines()
+            .filter(|line| line.starts_with("a=candidate:"))
+            .collect();
+        assert!(
+            candidates
+                .iter()
+                .any(|line| line.contains(" 203.0.113.10 ") && line.contains(" typ host")),
+            "expected mapped host candidate in:\n{}",
+            answer.sdp
+        );
+        assert!(
+            candidates.iter().all(|line| !line.contains(" 127.0.0.1 ")),
+            "expected private loopback host candidate to be replaced in:\n{}",
+            answer.sdp
+        );
+
+        offer_peer.close().await?;
+        forward.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn nat_1to1_srflx_mode_appends_srflx_candidate_when_full_ice() -> crate::result::Result<()>
+    {
+        let mut media_engine = MediaEngine::default();
+        media_engine.register_default_codecs()?;
+        let offer_peer: std::sync::Arc<dyn PeerConnection> = std::sync::Arc::new(
+            PeerConnectionBuilder::new()
+                .with_media_engine(media_engine)
+                .with_handler(std::sync::Arc::new(TestPeerHandler))
+                .with_configuration(RTCConfigurationBuilder::new().build())
+                .with_udp_addrs(vec!["127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()])
+                .build()
+                .await?,
+        );
+        let media_track = MediaStreamTrack::new(
+            "nat-1to1-srflx".to_owned(),
+            "video".to_owned(),
+            "video".to_owned(),
+            RtpCodecKind::Video,
+            vec![
+                RTCRtpEncodingParameters::default()
+                    .with_rtp_coding_parameters(RTCRtpCodingParameters::default().with_ssrc(1))
+                    .with_codec(
+                        RTCRtpCodec::default()
+                            .with_mime_type(MIME_TYPE_VP8.to_owned())
+                            .with_clock_rate(90000)
+                            .with_channels(0)
+                            .with_sdp_fmtp_line("".to_owned())
+                            .with_rtcp_feedback(vec![]),
+                    ),
+            ],
+        );
+        offer_peer
+            .add_track(std::sync::Arc::new(TrackLocalStaticRTP::new(media_track)))
+            .await?;
+        let offer = offer_peer.create_offer(None).await?;
+
+        let mut ice = super::IceConfig::unmuxed(
+            vec![],
+            vec!["127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()],
+            false,
+        );
+        ice.ice_external_ips = vec!["203.0.113.10/127.0.0.1".to_string()];
+        ice.ice_external_ip_type = api::webrtc::IceExternalIpType::Srflx;
+        let forward = PeerForward::new(
+            "nat-1to1-srflx",
+            ice,
+            std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
+            api::strategy::Strategy::default(),
+            tokio::sync::broadcast::channel(4).0,
+        );
+        let (answer, _session) = forward.set_publish(offer).await?;
+
+        assert!(!answer.sdp.contains("a=ice-lite"), "sdp:\n{}", answer.sdp);
+        let candidates: Vec<&str> = answer
+            .sdp
+            .lines()
+            .filter(|line| line.starts_with("a=candidate:"))
+            .collect();
+        assert!(
+            candidates
+                .iter()
+                .any(|line| line.contains(" 127.0.0.1 ") && line.contains(" typ host")),
+            "expected local host candidate to remain in:\n{}",
+            answer.sdp
+        );
+        assert!(
+            candidates.iter().any(|line| line.contains(" 203.0.113.10 ")
+                && line.contains(" typ srflx")
+                && line.contains(" raddr 127.0.0.1 ")),
+            "expected mapped srflx candidate in:\n{}",
+            answer.sdp
+        );
+
+        offer_peer.close().await?;
+        forward.close().await?;
+        Ok(())
     }
 }
