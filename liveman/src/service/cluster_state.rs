@@ -533,30 +533,63 @@ impl ClusterState {
         stream: &str,
         destination_node: &str,
         persistent: bool,
+        expected_generation: Option<&str>,
     ) -> Result<Option<String>> {
         let backend = self.db.get_database_backend();
-        let sql = if backend == DbBackend::Postgres {
-            "UPDATE liveman_cascade_intents \
-             SET persistent = $1, generation = $2 \
-             WHERE stream = $3 AND destination_node = $4 \
-             RETURNING generation"
-        } else {
-            "UPDATE liveman_cascade_intents \
-             SET persistent = ?, generation = ? \
-             WHERE stream = ? AND destination_node = ? \
-             RETURNING generation"
-        };
-        self.db
-            .query_one(Statement::from_sql_and_values(
-                backend,
-                sql,
-                [
+        let (sql, values) = match (backend, expected_generation) {
+            (DbBackend::Postgres, Some(expected)) => (
+                "UPDATE liveman_cascade_intents \
+                 SET persistent = $1, generation = $2 \
+                 WHERE stream = $3 AND destination_node = $4 AND generation = $5 \
+                 RETURNING generation",
+                vec![
+                    persistent.into(),
+                    uuid::Uuid::new_v4().to_string().into(),
+                    stream.into(),
+                    destination_node.into(),
+                    expected.into(),
+                ],
+            ),
+            (DbBackend::Postgres, None) => (
+                "UPDATE liveman_cascade_intents \
+                 SET persistent = $1, generation = $2 \
+                 WHERE stream = $3 AND destination_node = $4 \
+                 RETURNING generation",
+                vec![
                     persistent.into(),
                     uuid::Uuid::new_v4().to_string().into(),
                     stream.into(),
                     destination_node.into(),
                 ],
-            ))
+            ),
+            (_, Some(expected)) => (
+                "UPDATE liveman_cascade_intents \
+                 SET persistent = ?, generation = ? \
+                 WHERE stream = ? AND destination_node = ? AND generation = ? \
+                 RETURNING generation",
+                vec![
+                    persistent.into(),
+                    uuid::Uuid::new_v4().to_string().into(),
+                    stream.into(),
+                    destination_node.into(),
+                    expected.into(),
+                ],
+            ),
+            (_, None) => (
+                "UPDATE liveman_cascade_intents \
+                 SET persistent = ?, generation = ? \
+                 WHERE stream = ? AND destination_node = ? \
+                 RETURNING generation",
+                vec![
+                    persistent.into(),
+                    uuid::Uuid::new_v4().to_string().into(),
+                    stream.into(),
+                    destination_node.into(),
+                ],
+            ),
+        };
+        self.db
+            .query_one(Statement::from_sql_and_values(backend, sql, values))
             .await?
             .map(|row| row.try_get("", "generation").map_err(Into::into))
             .transpose()
@@ -961,7 +994,7 @@ mod tests {
                 .any(|intent| intent.destination_node == "viewer-b" && intent.persistent)
         );
         replica
-            .set_cascade_persistent("camera", "viewer-b", false)
+            .set_cascade_persistent("camera", "viewer-b", false, None)
             .await
             .unwrap()
             .unwrap();
@@ -1291,7 +1324,7 @@ mod tests {
         );
 
         state
-            .set_cascade_persistent("camera", "viewer-a", true)
+            .set_cascade_persistent("camera", "viewer-a", true, None)
             .await
             .unwrap()
             .unwrap();
@@ -1311,8 +1344,32 @@ mod tests {
                 .await
                 .unwrap()
         );
-        state
-            .set_cascade_persistent("camera", "viewer-a", false)
+        assert!(
+            state
+                .set_cascade_persistent(
+                    "camera",
+                    "viewer-a",
+                    false,
+                    Some(first_generation.as_str()),
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let still_locked = state
+            .cascade_intent("camera", "viewer-a")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(still_locked.persistent);
+        assert_eq!(still_locked.generation, locked.generation);
+        let released_generation = state
+            .set_cascade_persistent(
+                "camera",
+                "viewer-a",
+                false,
+                Some(locked.generation.as_str()),
+            )
             .await
             .unwrap()
             .unwrap();
@@ -1321,6 +1378,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        assert_eq!(released.generation, released_generation);
         assert_ne!(released.generation, locked.generation);
         assert!(!released.persistent);
         assert!(
@@ -2095,7 +2153,7 @@ mod postgres_tests {
             assert!(preserved.persistent);
 
             state
-                .set_cascade_persistent("cam-a", "viewer-a", false)
+                .set_cascade_persistent("cam-a", "viewer-a", false, None)
                 .await
                 .unwrap()
                 .unwrap();
@@ -2108,7 +2166,7 @@ mod postgres_tests {
             assert!(!released.persistent);
 
             state
-                .set_cascade_persistent("cam-a", "viewer-a", true)
+                .set_cascade_persistent("cam-a", "viewer-a", true, None)
                 .await
                 .unwrap()
                 .unwrap();
@@ -2120,8 +2178,33 @@ mod postgres_tests {
             assert_ne!(reacquired.generation, second_generation);
             assert!(reacquired.persistent);
 
+            assert!(
+                state
+                    .set_cascade_persistent(
+                        "cam-a",
+                        "viewer-a",
+                        false,
+                        Some(first_generation.as_str()),
+                    )
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let still_reacquired = state
+                .cascade_intent("cam-a", "viewer-a")
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(still_reacquired.persistent);
+            assert_eq!(still_reacquired.generation, reacquired.generation);
+
             let final_generation = state
-                .set_cascade_persistent("cam-a", "viewer-a", false)
+                .set_cascade_persistent(
+                    "cam-a",
+                    "viewer-a",
+                    false,
+                    Some(reacquired.generation.as_str()),
+                )
                 .await
                 .unwrap()
                 .unwrap();

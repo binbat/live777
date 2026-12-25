@@ -14,7 +14,7 @@ use crate::error::AppError;
 use crate::node::client::{CascadeIssueError, NodeClient};
 use crate::node::{NodeHandle, NodeRegistry};
 use crate::result::Result;
-use crate::service::cluster_state::ClusterState;
+use crate::service::cluster_state::{CascadeIntentRecord, ClusterState};
 
 const CASCADE_RETRY_INITIAL: Duration = Duration::from_secs(5);
 const CASCADE_RETRY_MAX: Duration = Duration::from_secs(60);
@@ -179,18 +179,25 @@ impl CascadeCoordinator {
             .ensure_poll_fresh(&self.inner.client)
             .await;
 
-        let track = if let Some(track) = self.get_intent(stream, destination_node) {
-            track
-        } else if let Some(record) = self
+        let previous_local = self.get_intent(stream, destination_node);
+        let record = self
             .inner
             .cluster
             .cascade_intent(stream, destination_node)
-            .await?
-        {
-            CascadeTrack::new(record.stream, record.source_node, record.destination_node)
-                .with_shared(record.persistent, record.generation)
-        } else {
-            return Ok(());
+            .await?;
+        let track = match (record, previous_local.clone()) {
+            (Some(record), _) => {
+                CascadeTrack::new(record.stream, record.source_node, record.destination_node)
+                    .with_shared(record.persistent, record.generation)
+            }
+            (None, Some(local)) => {
+                if local.synced_generation.is_some() {
+                    self.remove_local_if_current(&local);
+                    return Ok(());
+                }
+                local
+            }
+            (None, None) => return Ok(()),
         };
 
         let online_streams = self.inner.registry.online_streams_by_node();
@@ -201,29 +208,92 @@ impl CascadeCoordinator {
                 .pending_sub_count(destination_node, stream)
                 > 0;
         if has_viewers {
-            let generation = self
+            if let Some(expected) = track.synced_generation.as_deref() {
+                match self
+                    .inner
+                    .cluster
+                    .set_cascade_persistent(stream, destination_node, false, Some(expected))
+                    .await?
+                {
+                    Some(new_generation) => {
+                        let mut intents = self.inner.intents.write().unwrap();
+                        match intents.get_mut(&track.key()) {
+                            Some(local)
+                                if local.same_revision(&track)
+                                    || previous_local
+                                        .as_ref()
+                                        .is_some_and(|prev| local.same_revision(prev)) =>
+                            {
+                                if local.src != track.src {
+                                    local.src = track.src.clone();
+                                    local.subs_closed = false;
+                                    local.was_healthy = false;
+                                    local.attempts = 0;
+                                    local.next_attempt = Instant::now();
+                                }
+                                local.persistent = false;
+                                local.idle_since = None;
+                                local.synced_generation = Some(new_generation);
+                            }
+                            None => {
+                                intents.insert(
+                                    track.key(),
+                                    CascadeTrack::new(
+                                        track.stream.clone(),
+                                        track.src.clone(),
+                                        track.dst.clone(),
+                                    )
+                                    .with_shared(false, new_generation),
+                                );
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                    None => {
+                        self.resync_local_on_cas_miss(
+                            stream,
+                            destination_node,
+                            &track,
+                            previous_local.as_ref(),
+                        )
+                        .await;
+                    }
+                }
+            } else if let Some(local) = self
                 .inner
-                .cluster
-                .set_cascade_persistent(stream, destination_node, false)
-                .await?;
-            let mut intents = self.inner.intents.write().unwrap();
-            if let Some(local) = intents
+                .intents
+                .write()
+                .unwrap()
                 .get_mut(&track.key())
                 .filter(|local| local.same_revision(&track))
             {
                 local.persistent = false;
-                if let Some(generation) = generation {
-                    local.synced_generation = Some(generation);
-                }
             }
             return Ok(());
         }
 
-        self.inner
-            .cluster
-            .remove_cascade_intent_if_unmodified(stream, destination_node, None, false)
-            .await?;
-        self.remove_local_if_current(&track);
+        if track.synced_generation.is_some()
+            && !self
+                .inner
+                .cluster
+                .remove_cascade_intent_if_unmodified(
+                    stream,
+                    destination_node,
+                    track.synced_generation.as_deref(),
+                    false,
+                )
+                .await?
+        {
+            self.resync_local_on_cas_miss(
+                stream,
+                destination_node,
+                &track,
+                previous_local.as_ref(),
+            )
+            .await;
+            return Ok(());
+        }
+        self.remove_local_if_current_or_previous(&track, previous_local.as_ref());
         let map_server: HashMap<String, NodeHandle> = self
             .inner
             .registry
@@ -240,50 +310,65 @@ impl CascadeCoordinator {
     /// Give the supervisor a bounded window to materialize an explicit or
     /// auto-allocated destination stream before returning a transient 404.
     pub(crate) async fn wait_for_destination_stream(&self, stream: &str, destination: &str) {
-        let key = (stream.to_string(), destination.to_string());
-        if !self.inner.intents.read().unwrap().contains_key(&key) {
-            let Ok(Some(record)) = self.inner.cluster.cascade_intent(stream, destination).await
-            else {
+        let local = self.get_intent(stream, destination);
+        match self.inner.cluster.cascade_intent(stream, destination).await {
+            Ok(Some(record)) => {
+                let needs_sync = local.as_ref().is_none_or(|intent| {
+                    intent.src != record.source_node
+                        || intent.persistent != record.persistent
+                        || intent.synced_generation.as_deref() != Some(record.generation.as_str())
+                });
+                if needs_sync {
+                    self.sync_local_intent(
+                        record.stream,
+                        record.source_node,
+                        record.destination_node,
+                        record.persistent,
+                        record.generation,
+                    );
+                    self.inner.notify.notify_one();
+                }
+            }
+            Ok(None) => {
+                if let Some(local) = local
+                    && local.synced_generation.is_some()
+                {
+                    self.remove_local_if_current(&local);
+                }
                 return;
-            };
-            self.sync_local_intent(
-                record.stream,
-                record.source_node,
-                record.destination_node,
-                record.persistent,
-                record.generation,
-            );
-            self.inner.notify.notify_one();
+            }
+            Err(error) => {
+                error!(
+                    ?error,
+                    stream, destination, "failed to load shared cascade intent before wait"
+                );
+                if local.is_none() {
+                    return;
+                }
+            }
         }
 
         let mut changes = self.inner.registry.change_subscribe();
         let deadline = tokio::time::Instant::now() + DESTINATION_WAIT_TIMEOUT;
         loop {
-            if self
-                .inner
-                .registry
-                .node(destination)
-                .is_some_and(|node| node.mode == UpdateMode::Poll)
-            {
+            let Some(intent) = self.get_intent(stream, destination) else {
+                return;
+            };
+            let (Some(src), Some(dst)) = (
+                self.inner.registry.node(&intent.src),
+                self.inner.registry.node(destination),
+            ) else {
+                return;
+            };
+            if src.mode == UpdateMode::Poll || dst.mode == UpdateMode::Poll {
                 self.inner
                     .registry
                     .ensure_poll_fresh(&self.inner.client)
                     .await;
             }
             let ready = self
-                .inner
-                .registry
-                .online_node_streams(destination)
-                .is_some_and(|streams| {
-                    streams.iter().any(|info| {
-                        info.id == stream
-                            && info
-                                .publish
-                                .sessions
-                                .iter()
-                                .any(|s| s.state == RTCPeerConnectionState::Connected)
-                    })
-                });
+                .hop_health(&self.inner.config.cascade.mode, &src, &dst, stream)
+                .0;
             if ready || tokio::time::Instant::now() >= deadline {
                 return;
             }
@@ -361,13 +446,13 @@ impl CascadeCoordinator {
             .cluster
             .put_cascade_intent(stream, &src.alias, &dst.alias, None)
             .await?;
-        let track = CascadeTrack::new(stream.to_string(), src.alias.clone(), dst.alias.clone())
-            .with_shared(false, generation);
-        self.inner
-            .intents
-            .write()
-            .unwrap()
-            .insert(track.key(), track);
+        self.upsert_local_intent(
+            stream.to_string(),
+            src.alias.clone(),
+            dst.alias.clone(),
+            None,
+            generation,
+        );
         self.inner.notify.notify_one();
         Ok(dst)
     }
@@ -681,13 +766,76 @@ impl CascadeCoordinator {
         }
     }
 
-    fn remove_local_if_current(&self, expected: &CascadeTrack) {
+    fn advance_local_intent_if_current(
+        &self,
+        expected: &CascadeTrack,
+        fresh: &CascadeIntentRecord,
+    ) -> bool {
         let mut intents = self.inner.intents.write().unwrap();
-        if intents
-            .get(&expected.key())
-            .is_some_and(|track| track.same_revision(expected))
-        {
+        let Some(local) = intents.get_mut(&expected.key()) else {
+            return false;
+        };
+        let matches_fresh = local.src == fresh.source_node
+            && local.synced_generation.as_deref() == Some(fresh.generation.as_str());
+        if !local.same_revision(expected) && !matches_fresh {
+            return false;
+        }
+        let generation_changed =
+            local.synced_generation.as_deref() != Some(fresh.generation.as_str());
+        if local.src != fresh.source_node {
+            local.src = fresh.source_node.clone();
+            local.subs_closed = false;
+            local.was_healthy = false;
+            local.attempts = 0;
+            local.next_attempt = Instant::now();
+        }
+        if generation_changed || fresh.persistent {
+            local.idle_since = None;
+        }
+        local.persistent = fresh.persistent;
+        local.synced_generation = Some(fresh.generation.clone());
+        true
+    }
+
+    fn remove_local_if_current(&self, expected: &CascadeTrack) {
+        self.remove_local_if_current_or_previous(expected, None);
+    }
+
+    fn remove_local_if_current_or_previous(
+        &self,
+        expected: &CascadeTrack,
+        previous: Option<&CascadeTrack>,
+    ) {
+        let mut intents = self.inner.intents.write().unwrap();
+        if intents.get(&expected.key()).is_some_and(|track| {
+            track.same_revision(expected) || previous.is_some_and(|prev| track.same_revision(prev))
+        }) {
             intents.remove(&expected.key());
+        }
+    }
+
+    async fn resync_local_on_cas_miss(
+        &self,
+        stream: &str,
+        destination_node: &str,
+        track: &CascadeTrack,
+        previous_local: Option<&CascadeTrack>,
+    ) {
+        match self
+            .inner
+            .cluster
+            .cascade_intent(stream, destination_node)
+            .await
+        {
+            Ok(Some(fresh)) => self.sync_local_intent(
+                fresh.stream,
+                fresh.source_node,
+                fresh.destination_node,
+                fresh.persistent,
+                fresh.generation,
+            ),
+            Ok(None) => self.remove_local_if_current_or_previous(track, previous_local),
+            Err(error) => error!(?error, "failed to re-sync concurrent cascade intent"),
         }
     }
 
@@ -712,22 +860,8 @@ impl CascadeCoordinator {
                 true
             }
             Ok(false) => {
-                match self
-                    .inner
-                    .cluster
-                    .cascade_intent(&track.stream, &track.dst)
-                    .await
-                {
-                    Ok(Some(fresh)) => self.sync_local_intent(
-                        fresh.stream,
-                        fresh.source_node,
-                        fresh.destination_node,
-                        fresh.persistent,
-                        fresh.generation,
-                    ),
-                    Ok(None) => self.remove_local_if_current(track),
-                    Err(error) => error!(?error, "failed to re-sync concurrent cascade intent"),
-                }
+                self.resync_local_on_cas_miss(&track.stream, &track.dst, track, None)
+                    .await;
                 false
             }
             Err(error) => {
@@ -862,6 +996,30 @@ impl CascadeCoordinator {
         (healthy, has_viewers)
     }
 
+    async fn on_hop_healthy(&self, track: &mut CascadeTrack, src: &NodeHandle, dst: &NodeHandle) {
+        track.attempts = 0;
+        track.next_attempt = Instant::now();
+        track.was_healthy = true;
+        if !track.subs_closed && self.inner.config.cascade.close_other_sub {
+            match self.inner.config.cascade.mode {
+                CascadeMode::Pull => {
+                    if let Some(hops) = self
+                        .collect_pull_hop_sessions_on_source(src, dst, &track.stream)
+                        .await
+                    {
+                        self.close_other_sub(src, &track.stream, &hops).await;
+                        track.subs_closed = true;
+                    }
+                }
+                CascadeMode::Push => {
+                    self.close_other_sub(src, &track.stream, &HashSet::new())
+                        .await;
+                    track.subs_closed = true;
+                }
+            }
+        }
+    }
+
     async fn supervise_intent(&self, track: &mut CascadeTrack) -> IntentOutcome {
         let (Some(src), Some(dst)) = (
             self.inner.registry.node(&track.src),
@@ -876,31 +1034,11 @@ impl CascadeCoordinator {
             return IntentOutcome::Dropped;
         };
 
-        let (healthy, has_viewers) =
+        let (healthy, mut has_viewers) =
             self.hop_health(&self.inner.config.cascade.mode, &src, &dst, &track.stream);
 
         if healthy {
-            track.attempts = 0;
-            track.next_attempt = Instant::now();
-            track.was_healthy = true;
-            if !track.subs_closed && self.inner.config.cascade.close_other_sub {
-                match self.inner.config.cascade.mode {
-                    CascadeMode::Pull => {
-                        if let Some(hops) = self
-                            .collect_pull_hop_sessions_on_source(&src, &dst, &track.stream)
-                            .await
-                        {
-                            self.close_other_sub(&src, &track.stream, &hops).await;
-                            track.subs_closed = true;
-                        }
-                    }
-                    CascadeMode::Push => {
-                        self.close_other_sub(&src, &track.stream, &HashSet::new())
-                            .await;
-                        track.subs_closed = true;
-                    }
-                }
-            }
+            self.on_hop_healthy(track, &src, &dst).await;
             return IntentOutcome::Keep;
         }
 
@@ -915,6 +1053,7 @@ impl CascadeCoordinator {
         // cannot re-create a cascade deleted within the last sync interval.
         let mut src = src;
         if track.synced_generation.is_some() {
+            let previous_revision = track.clone();
             match self
                 .inner
                 .cluster
@@ -923,18 +1062,37 @@ impl CascadeCoordinator {
             {
                 Ok(None) => return IntentOutcome::Dropped,
                 Ok(Some(fresh)) => {
-                    if track.src != fresh.source_node {
-                        let Some(next_src) = self.inner.registry.node(&fresh.source_node) else {
-                            return IntentOutcome::Dropped;
-                        };
+                    let src_changed = track.src != fresh.source_node;
+                    let generation_changed =
+                        track.synced_generation.as_deref() != Some(fresh.generation.as_str());
+                    if (src_changed || generation_changed || track.persistent != fresh.persistent)
+                        && !self.advance_local_intent_if_current(&previous_revision, &fresh)
+                    {
+                        return IntentOutcome::Keep;
+                    }
+                    track.persistent = fresh.persistent;
+                    track.synced_generation = Some(fresh.generation);
+                    if src_changed {
                         track.src = fresh.source_node;
                         track.subs_closed = false;
                         track.was_healthy = false;
                         track.attempts = 0;
+                        let Some(next_src) = self.inner.registry.node(&track.src) else {
+                            return IntentOutcome::Dropped;
+                        };
                         src = next_src;
+                        let (rechecked_healthy, rechecked_viewers) = self.hop_health(
+                            &self.inner.config.cascade.mode,
+                            &src,
+                            &dst,
+                            &track.stream,
+                        );
+                        has_viewers = rechecked_viewers;
+                        if rechecked_healthy {
+                            self.on_hop_healthy(track, &src, &dst).await;
+                            return IntentOutcome::Keep;
+                        }
                     }
-                    track.persistent = fresh.persistent;
-                    track.synced_generation = Some(fresh.generation);
                     if track.was_healthy && !has_viewers && !track.persistent {
                         return IntentOutcome::Keep;
                     }
@@ -2142,5 +2300,388 @@ mod tests {
         src_server.abort();
         old_server.abort();
         new_server.abort();
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn supervise_intent_syncs_peer_generation_and_preserves_retry_backoff() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let issue_calls = Arc::new(AtomicUsize::new(0));
+        let issue_calls_handler = issue_calls.clone();
+        let src_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let src_addr = src_listener.local_addr().unwrap();
+        let src_server = tokio::spawn(async move {
+            axum::serve(
+                src_listener,
+                axum::Router::new().route(
+                    "/api/cascade/room",
+                    axum::routing::post(move || {
+                        let calls = issue_calls_handler.clone();
+                        async move {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            http::StatusCode::NO_CONTENT
+                        }
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+
+        let mut config = Config::default();
+        config.database.url = "sqlite::memory:".into();
+        config.database.max_connections = 1;
+        config.cascade.mode = CascadeMode::Pull;
+        let db = crate::service::database::DatabaseService::new(&config.database)
+            .await
+            .unwrap();
+        let registry = NodeRegistry::new();
+        for (alias, url) in [
+            ("old-src", format!("http://{src_addr}")),
+            ("new-src", "http://127.0.0.1:7781".into()),
+            ("dst", format!("http://{src_addr}")),
+        ] {
+            registry.upsert_node(
+                alias.into(),
+                crate::node::NodeSpec {
+                    token: String::new(),
+                    kind: NodeKind::Static,
+                    url,
+                    mode: UpdateMode::Sse,
+                    pub_max: None,
+                    sub_max: Some(10),
+                },
+            );
+            registry.set_online(alias, true, None);
+        }
+
+        let cluster = ClusterState::new(db.connection.clone());
+        let coordinator = CascadeCoordinator::new(
+            config,
+            registry.clone(),
+            NodeClient::new(reqwest::Client::new(), reqwest::Client::new()),
+            cluster.clone(),
+        );
+        let gen_1 = cluster
+            .put_cascade_intent("room", "old-src", "dst", Some(false))
+            .await
+            .unwrap();
+        coordinator.sync_local_intent("room".into(), "old-src".into(), "dst".into(), false, gen_1);
+        let gen_2 = cluster
+            .put_cascade_intent("room", "old-src", "dst", Some(true))
+            .await
+            .unwrap();
+
+        let mut track = coordinator.get_intent("room", "dst").unwrap();
+        let outcome = coordinator.supervise_intent(&mut track).await;
+        assert!(matches!(outcome, IntentOutcome::Keep));
+        coordinator.update_supervisor_progress(&track);
+        assert_eq!(issue_calls.load(Ordering::SeqCst), 1);
+
+        let synced = coordinator.get_intent("room", "dst").unwrap();
+        assert_eq!(synced.synced_generation.as_deref(), Some(gen_2.as_str()));
+        assert!(synced.persistent);
+        assert_eq!(synced.attempts, 1);
+        assert!(synced.next_attempt > Instant::now());
+
+        let mut retry_track = synced;
+        let second_outcome = coordinator.supervise_intent(&mut retry_track).await;
+        assert!(matches!(second_outcome, IntentOutcome::Keep));
+        coordinator.update_supervisor_progress(&retry_track);
+        assert_eq!(issue_calls.load(Ordering::SeqCst), 1);
+
+        registry
+            .apply_snapshot(
+                "dst",
+                vec![Stream {
+                    id: "room".into(),
+                    created_at: 1,
+                    publish: api::response::PubSub {
+                        leave_at: 0,
+                        sessions: vec![api::response::Session {
+                            id: "pub-new".into(),
+                            created_at: 1,
+                            leave_at: 0,
+                            state: RTCPeerConnectionState::Connected,
+                            cascade: Some(api::response::CascadeInfo {
+                                source_url: Some("http://127.0.0.1:7781/whep/room".into()),
+                                target_url: None,
+                                session_url: None,
+                            }),
+                            has_data_channel: false,
+                            stats: Default::default(),
+                        }],
+                    },
+                    subscribe: api::response::PubSub {
+                        leave_at: 0,
+                        sessions: vec![],
+                    },
+                    codecs: vec![],
+                    provisioned: false,
+                    on_demand: false,
+                    stats: Default::default(),
+                    stats_scope: Default::default(),
+                    cables: vec![],
+                }],
+            )
+            .unwrap();
+        let gen_3 = cluster
+            .put_cascade_intent("room", "new-src", "dst", Some(true))
+            .await
+            .unwrap();
+        let mut stale_src = coordinator.get_intent("room", "dst").unwrap();
+        stale_src.next_attempt = Instant::now();
+        let switch_outcome = coordinator.supervise_intent(&mut stale_src).await;
+        assert!(matches!(switch_outcome, IntentOutcome::Keep));
+        coordinator.update_supervisor_progress(&stale_src);
+        assert_eq!(issue_calls.load(Ordering::SeqCst), 1);
+
+        let switched = coordinator.get_intent("room", "dst").unwrap();
+        assert_eq!(switched.src, "new-src");
+        assert_eq!(switched.synced_generation.as_deref(), Some(gen_3.as_str()));
+        assert!(switched.was_healthy);
+        assert_eq!(switched.attempts, 0);
+
+        src_server.abort();
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn delete_explicit_intent_uses_authoritative_generation_and_tears_down_current_source() {
+        use std::sync::{Arc, Mutex};
+
+        let deleted_sessions = Arc::new(Mutex::new(Vec::<String>::new()));
+        let deleted_handler = deleted_sessions.clone();
+        let dst_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dst_addr = dst_listener.local_addr().unwrap();
+        let dst_server = tokio::spawn(async move {
+            axum::serve(
+                dst_listener,
+                axum::Router::new().route(
+                    "/session/room/{session}",
+                    axum::routing::delete(
+                        move |axum::extract::Path(session): axum::extract::Path<String>| {
+                            let deleted = deleted_handler.clone();
+                            async move {
+                                deleted.lock().unwrap().push(session);
+                                http::StatusCode::NO_CONTENT
+                            }
+                        },
+                    ),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+
+        let mut config = Config::default();
+        config.database.url = "sqlite::memory:".into();
+        config.database.max_connections = 1;
+        config.cascade.mode = CascadeMode::Pull;
+        let db = crate::service::database::DatabaseService::new(&config.database)
+            .await
+            .unwrap();
+        let registry = NodeRegistry::new();
+        for (alias, url) in [
+            ("old-src", "http://127.0.0.1:7780".into()),
+            ("new-src", "http://127.0.0.1:7781".into()),
+            ("dst", format!("http://{dst_addr}")),
+        ] {
+            registry.upsert_node(
+                alias.into(),
+                crate::node::NodeSpec {
+                    token: String::new(),
+                    kind: NodeKind::Static,
+                    url,
+                    mode: UpdateMode::Sse,
+                    pub_max: None,
+                    sub_max: Some(10),
+                },
+            );
+            registry.set_online(alias, true, None);
+        }
+        registry
+            .apply_snapshot(
+                "dst",
+                vec![Stream {
+                    id: "room".into(),
+                    created_at: 1,
+                    publish: api::response::PubSub {
+                        leave_at: 0,
+                        sessions: vec![api::response::Session {
+                            id: "hop-new".into(),
+                            created_at: 1,
+                            leave_at: 0,
+                            state: RTCPeerConnectionState::Connected,
+                            cascade: Some(api::response::CascadeInfo {
+                                source_url: Some("http://127.0.0.1:7781/whep/room".into()),
+                                target_url: None,
+                                session_url: None,
+                            }),
+                            has_data_channel: false,
+                            stats: Default::default(),
+                        }],
+                    },
+                    subscribe: api::response::PubSub {
+                        leave_at: 0,
+                        sessions: vec![],
+                    },
+                    codecs: vec![],
+                    provisioned: false,
+                    on_demand: false,
+                    stats: Default::default(),
+                    stats_scope: Default::default(),
+                    cables: vec![],
+                }],
+            )
+            .unwrap();
+
+        let cluster = ClusterState::new(db.connection.clone());
+        let coordinator = CascadeCoordinator::new(
+            config,
+            registry,
+            NodeClient::new(reqwest::Client::new(), reqwest::Client::new()),
+            cluster.clone(),
+        );
+        let gen_1 = cluster
+            .put_cascade_intent("room", "old-src", "dst", Some(true))
+            .await
+            .unwrap();
+        coordinator.sync_local_intent("room".into(), "old-src".into(), "dst".into(), true, gen_1);
+        cluster
+            .put_cascade_intent("room", "new-src", "dst", Some(true))
+            .await
+            .unwrap();
+
+        coordinator
+            .delete_explicit_intent("room", "dst")
+            .await
+            .unwrap();
+
+        assert!(
+            cluster
+                .cascade_intent("room", "dst")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(coordinator.get_intent("room", "dst").is_none());
+        assert_eq!(
+            *deleted_sessions.lock().unwrap(),
+            vec!["hop-new".to_string()]
+        );
+
+        dst_server.abort();
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn wait_for_destination_stream_waits_for_current_source_hop() {
+        let mut config = Config::default();
+        config.database.url = "sqlite::memory:".into();
+        config.database.max_connections = 1;
+        config.cascade.mode = CascadeMode::Pull;
+        let db = crate::service::database::DatabaseService::new(&config.database)
+            .await
+            .unwrap();
+        let registry = NodeRegistry::new();
+        for (alias, url) in [
+            ("old-src", "http://127.0.0.1:7780"),
+            ("new-src", "http://127.0.0.1:7781"),
+            ("dst", "http://127.0.0.1:7782"),
+        ] {
+            registry.upsert_node(
+                alias.into(),
+                crate::node::NodeSpec {
+                    token: String::new(),
+                    kind: NodeKind::Static,
+                    url: url.into(),
+                    mode: UpdateMode::Sse,
+                    pub_max: None,
+                    sub_max: Some(10),
+                },
+            );
+            registry.set_online(alias, true, None);
+        }
+        let dst_snapshot = |source_url: &str, session_id: &str| {
+            vec![Stream {
+                id: "room".into(),
+                created_at: 1,
+                publish: api::response::PubSub {
+                    leave_at: 0,
+                    sessions: vec![api::response::Session {
+                        id: session_id.into(),
+                        created_at: 1,
+                        leave_at: 0,
+                        state: RTCPeerConnectionState::Connected,
+                        cascade: Some(api::response::CascadeInfo {
+                            source_url: Some(source_url.into()),
+                            target_url: None,
+                            session_url: None,
+                        }),
+                        has_data_channel: false,
+                        stats: Default::default(),
+                    }],
+                },
+                subscribe: api::response::PubSub {
+                    leave_at: 0,
+                    sessions: vec![],
+                },
+                codecs: vec![],
+                provisioned: false,
+                on_demand: false,
+                stats: Default::default(),
+                stats_scope: Default::default(),
+                cables: vec![],
+            }]
+        };
+        registry
+            .apply_snapshot(
+                "dst",
+                dst_snapshot("http://127.0.0.1:7780/whep/room", "pub-old"),
+            )
+            .unwrap();
+
+        let cluster = ClusterState::new(db.connection.clone());
+        let coordinator = CascadeCoordinator::new(
+            config,
+            registry.clone(),
+            NodeClient::new(reqwest::Client::new(), reqwest::Client::new()),
+            cluster.clone(),
+        );
+        let gen_1 = cluster
+            .put_cascade_intent("room", "old-src", "dst", Some(true))
+            .await
+            .unwrap();
+        coordinator.sync_local_intent("room".into(), "old-src".into(), "dst".into(), true, gen_1);
+        cluster
+            .put_cascade_intent("room", "new-src", "dst", Some(true))
+            .await
+            .unwrap();
+
+        let waiter = coordinator.clone();
+        let mut handle =
+            tokio::spawn(async move { waiter.wait_for_destination_stream("room", "dst").await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), &mut handle)
+                .await
+                .is_err(),
+            "wait_for_destination_stream returned early on stale old-src hop"
+        );
+
+        registry
+            .apply_snapshot(
+                "dst",
+                dst_snapshot("http://127.0.0.1:7781/whep/room", "pub-new"),
+            )
+            .unwrap();
+        tokio::time::timeout(Duration::from_millis(500), handle)
+            .await
+            .expect("wait_for_destination_stream did not complete after new-src hop became healthy")
+            .unwrap();
     }
 }
