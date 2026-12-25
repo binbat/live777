@@ -21,7 +21,9 @@ use crate::error::AppError;
 use crate::node::client::NodeClient;
 use crate::node::{NodeHandle, NodeRegistry};
 use crate::result::Result;
-use crate::service::cluster_state::ClusterState;
+use crate::service::cluster_state::{
+    ClusterState, SESSION_CLEANUP_BATCH_SIZE, SESSION_CLEANUP_INTERVAL, SESSION_ROUTE_TTL_SECS,
+};
 
 const SESSION_RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
 const SESSION_RECONCILE_GRACE: Duration = Duration::from_secs(30);
@@ -78,7 +80,6 @@ impl SessionRouter {
         {
             let router = self.clone();
             let cancel = cancel.clone();
-            let batch_size = self.config.cluster_state.cleanup_batch_size;
             tokio::spawn(async move {
                 let mut interval = tokio::time::interval(SESSION_RECONCILE_INTERVAL);
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -87,7 +88,7 @@ impl SessionRouter {
                         biased;
                         _ = cancel.cancelled() => return,
                         _ = interval.tick() => {
-                            router.reconcile_sessions_once(batch_size, &cancel).await;
+                            router.reconcile_sessions_once(SESSION_CLEANUP_BATCH_SIZE, &cancel).await;
                         }
                     }
                 }
@@ -96,10 +97,8 @@ impl SessionRouter {
 
         {
             let cluster = self.cluster.clone();
-            let lifecycle = self.config.cluster_state.clone();
             tokio::spawn(async move {
-                let mut interval =
-                    tokio::time::interval(Duration::from_secs(lifecycle.cleanup_interval_secs));
+                let mut interval = tokio::time::interval(SESSION_CLEANUP_INTERVAL);
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 interval.tick().await;
                 loop {
@@ -110,7 +109,6 @@ impl SessionRouter {
                             let now = match cluster.db_now_millis().await {
                                 Ok(now) => now,
                                 Err(error) => {
-                                    cluster.record_cleanup_failure();
                                     error!(
                                         ?error,
                                         "failed to read database clock for cluster state cleanup"
@@ -118,33 +116,31 @@ impl SessionRouter {
                                     continue;
                                 }
                             };
-                            let ttl_ms = lifecycle
-                                .session_route_ttl_secs
+                            let ttl_ms = SESSION_ROUTE_TTL_SECS
                                 .saturating_mul(1000)
                                 .min(i64::MAX as u64) as i64;
                             let route_cutoff = now.saturating_sub(ttl_ms);
                             match cluster
-                                .cleanup_expired_before(route_cutoff, lifecycle.cleanup_batch_size)
+                                .cleanup_expired_before(route_cutoff, SESSION_CLEANUP_BATCH_SIZE)
                                 .await
                             {
-                                Ok(stats) if stats.skipped => {
+                                Ok(None) => {
                                     debug!(
                                         "cluster state cleanup skipped; another replica owns the sweep"
                                     );
                                 }
-                                Ok(stats) if stats.routes_deleted > 0 => {
+                                Ok(Some(routes_deleted)) if routes_deleted > 0 => {
                                     info!(
-                                        routes_deleted = stats.routes_deleted,
+                                        routes_deleted,
                                         "cluster state cleanup completed"
                                     );
                                 }
-                                Ok(_) => {
+                                Ok(Some(_)) => {
                                     debug!(
                                         "cluster state cleanup completed; no expired routes"
                                     );
                                 }
                                 Err(error) => {
-                                    cluster.record_cleanup_failure();
                                     error!(?error, "cluster state cleanup failed");
                                 }
                             }
@@ -159,7 +155,6 @@ impl SessionRouter {
         let db_now_ms = match self.cluster.db_now_millis().await {
             Ok(now) => now,
             Err(error) => {
-                self.cluster.record_cleanup_failure();
                 error!(
                     ?error,
                     "failed to read database clock for session reconciliation"
@@ -212,7 +207,6 @@ impl SessionRouter {
                     "reconciled shared session routes from node snapshot"
                 ),
                 Err(error) => {
-                    self.cluster.record_cleanup_failure();
                     error!(
                         alias = %snap.alias,
                         ?error,

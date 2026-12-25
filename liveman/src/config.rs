@@ -38,10 +38,6 @@ pub struct Config {
     #[serde(default)]
     pub database: Database,
 
-    /// Lifecycle policy for replicated Liveman routing and leader lease state.
-    #[serde(default)]
-    pub cluster_state: ClusterState,
-
     #[serde(default)]
     pub playback: Playback,
 
@@ -78,45 +74,6 @@ impl std::fmt::Debug for Database {
             .field("connect_timeout", &self.connect_timeout)
             .finish()
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ClusterState {
-    #[serde(default = "default_session_route_ttl_secs")]
-    pub session_route_ttl_secs: u64,
-    #[serde(default = "default_cluster_cleanup_interval_secs")]
-    pub cleanup_interval_secs: u64,
-    #[serde(default = "default_cluster_cleanup_batch_size")]
-    pub cleanup_batch_size: u64,
-    #[serde(default = "default_leader_lease_ttl_secs")]
-    pub leader_lease_ttl_secs: u64,
-}
-
-impl Default for ClusterState {
-    fn default() -> Self {
-        Self {
-            session_route_ttl_secs: default_session_route_ttl_secs(),
-            cleanup_interval_secs: default_cluster_cleanup_interval_secs(),
-            cleanup_batch_size: default_cluster_cleanup_batch_size(),
-            leader_lease_ttl_secs: default_leader_lease_ttl_secs(),
-        }
-    }
-}
-
-fn default_session_route_ttl_secs() -> u64 {
-    7 * 24 * 60 * 60
-}
-
-fn default_cluster_cleanup_interval_secs() -> u64 {
-    60
-}
-
-fn default_cluster_cleanup_batch_size() -> u64 {
-    500
-}
-
-fn default_leader_lease_ttl_secs() -> u64 {
-    30
 }
 
 impl Default for Database {
@@ -460,24 +417,6 @@ impl Config {
             "http.public must use http or https scheme"
         );
         anyhow::ensure!(
-            self.cluster_state.session_route_ttl_secs > 0
-                && self.cluster_state.session_route_ttl_secs <= 315_360_000,
-            "cluster_state.session_route_ttl_secs must be between 1 and 315360000"
-        );
-        anyhow::ensure!(
-            self.cluster_state.cleanup_interval_secs > 0,
-            "cluster_state.cleanup_interval_secs must be greater than zero"
-        );
-        anyhow::ensure!(
-            self.cluster_state.cleanup_batch_size > 0,
-            "cluster_state.cleanup_batch_size must be greater than zero"
-        );
-        anyhow::ensure!(
-            self.cluster_state.leader_lease_ttl_secs > 0
-                && self.cluster_state.leader_lease_ttl_secs <= 86_400,
-            "cluster_state.leader_lease_ttl_secs must be between 1 and 86400"
-        );
-        anyhow::ensure!(
             self.cascade.check_tick_time.0 > 0,
             "cascade.check_tick_time must be greater than zero"
         );
@@ -700,55 +639,6 @@ fn default_auto_record_max_seconds() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn cluster_state_defaults_and_validation() {
-        let cfg = ClusterState::default();
-        assert_eq!(cfg.session_route_ttl_secs, 604_800);
-        assert_eq!(cfg.cleanup_interval_secs, 60);
-        assert_eq!(cfg.cleanup_batch_size, 500);
-        assert_eq!(cfg.leader_lease_ttl_secs, 30);
-
-        let mut invalid = Config::default();
-        invalid.cluster_state.cleanup_batch_size = 0;
-        assert!(
-            invalid
-                .validate()
-                .unwrap_err()
-                .to_string()
-                .contains("cleanup_batch_size")
-        );
-
-        let mut invalid = Config::default();
-        invalid.cluster_state.session_route_ttl_secs = 0;
-        assert!(
-            invalid
-                .validate()
-                .unwrap_err()
-                .to_string()
-                .contains("session_route_ttl_secs")
-        );
-
-        let mut invalid = Config::default();
-        invalid.cluster_state.cleanup_interval_secs = 0;
-        assert!(
-            invalid
-                .validate()
-                .unwrap_err()
-                .to_string()
-                .contains("cleanup_interval_secs")
-        );
-
-        let mut invalid = Config::default();
-        invalid.cluster_state.leader_lease_ttl_secs = 0;
-        assert!(
-            invalid
-                .validate()
-                .unwrap_err()
-                .to_string()
-                .contains("leader_lease_ttl_secs")
-        );
-    }
 
     #[test]
     fn omitted_cascade_section_keeps_operational_timeouts_and_rejects_zero() {

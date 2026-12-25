@@ -19,11 +19,6 @@ impl MigrationTrait for Migration {
                     )
                     .col(ColumnDef::new(NodePolicies::PubMax).integer().null())
                     .col(ColumnDef::new(NodePolicies::SubMax).integer().null())
-                    .col(
-                        ColumnDef::new(NodePolicies::UpdatedAt)
-                            .big_integer()
-                            .not_null(),
-                    )
                     .to_owned(),
             )
             .await?;
@@ -139,11 +134,6 @@ impl MigrationTrait for Migration {
                             .big_integer()
                             .not_null(),
                     )
-                    .col(
-                        ColumnDef::new(LeaderLeases::UpdatedAt)
-                            .big_integer()
-                            .not_null(),
-                    )
                     .to_owned(),
             )
             .await?;
@@ -161,11 +151,6 @@ impl MigrationTrait for Migration {
                     )
                     .col(
                         ColumnDef::new(RecordSyncCursors::LastTs)
-                            .big_integer()
-                            .not_null(),
-                    )
-                    .col(
-                        ColumnDef::new(RecordSyncCursors::UpdatedAt)
                             .big_integer()
                             .not_null(),
                     )
@@ -225,7 +210,6 @@ enum NodePolicies {
     Alias,
     PubMax,
     SubMax,
-    UpdatedAt,
 }
 
 #[derive(Iden)]
@@ -257,7 +241,6 @@ enum LeaderLeases {
     Role,
     HolderId,
     LeaseUntil,
-    UpdatedAt,
 }
 
 #[derive(Iden)]
@@ -266,5 +249,4 @@ enum RecordSyncCursors {
     Table,
     NodeAlias,
     LastTs,
-    UpdatedAt,
 }

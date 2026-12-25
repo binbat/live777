@@ -7,7 +7,6 @@ pub struct Model {
     pub alias: String,
     pub pub_max: Option<i32>,
     pub sub_max: Option<i32>,
-    pub updated_at: i64,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

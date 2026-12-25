@@ -313,7 +313,7 @@ ones.
   suppressed, and the loop selects on the server's `CancellationToken` so a
   streaming response cannot hold graceful shutdown open.
 - `liveman/src/service/` — business logic (database, `cluster_state` HA
-  tables/DB-clock cleanup/`GET /api/cluster-state`/`recorder` & `usage` leader
+  tables/DB-clock cleanup/`recorder` & `usage` leader
   leases/durable `record_sync` cursors, recordings index);
   `liveman/src/entity/` + `migration/` — Sea-ORM entities and migrations.
 - `libs/api/src/` — shared REST/WebRTC API types (`request`, `response`,

@@ -141,14 +141,6 @@ Callers can pin requests via `POST /whip/{stream}?nodes={alias}` and `POST /whep
 - `503 Service Unavailable` (`no available node`): matching online nodes have no remaining `pub_max` / `sub_max` capacity (including when all nodes are drained via `pubMax = 0, subMax = 0`)
 - `404 Not Found` (`resource not exists`): stream or session route does not exist
 
-### Cluster state lifecycle snapshot
-
-`GET` `/api/cluster-state`
-
-Response: [200] `application/json`
-
-Returns aggregate counts and cleanup telemetry for replicated Liveman state (`sessionRouteCount`, `cascadeIntentCount`, `oldestSessionRouteUpdatedAtMs`, `oldestSessionRouteAgeMs`, `lastCleanupStartedAtMs`, `lastSuccessAtMs`, `lastRoutesDeleted`, `cleanupSkippedTotal`, `cleanupFailuresTotal`). No session IDs or stream names are exposed.
-
 ## Multi-Destination Cascade Intents
 
 Liveman tracks desired cascade hops by `(stream, destination)` in `liveman_cascade_intents`, allowing draining destinations and multiple explicit fan-out targets to coexist without colliding.

@@ -114,17 +114,6 @@ max_connections = 10
 # Connection timeout in seconds (Default: 30)
 connect_timeout = 30
 
-# Replicated session routing and HA leader lease lifecycle.
-[cluster_state]
-# Retention window for replicated session routes in seconds (Default: 604800 = 7d)
-# session_route_ttl_secs = 604800
-# Interval between expired session-route cleanup sweeps in seconds (Default: 60)
-# cleanup_interval_secs = 60
-# Maximum expired rows deleted per cleanup sweep (Default: 500)
-# cleanup_batch_size = 500
-# Singleton background worker (recorder / usage) leader lease TTL in seconds (Default: 30)
-# leader_lease_ttl_secs = 30
-
 # Example for PostgreSQL (requires --features postgres when building from source; pre-enabled in official release binaries and Docker images):
 # [database]
 # url = "postgresql://user:password@localhost:5432/live777"

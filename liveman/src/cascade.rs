@@ -419,12 +419,7 @@ impl CascadeCoordinator {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
-            let ttl_secs = self
-                .inner
-                .config
-                .cluster_state
-                .session_route_ttl_secs
-                .max(24 * 60 * 60);
+            let ttl_secs = crate::service::cluster_state::SESSION_ROUTE_TTL_SECS.max(24 * 60 * 60);
             let claims = Claims {
                 id: stream.to_string(),
                 exp: now_secs.saturating_add(ttl_secs),

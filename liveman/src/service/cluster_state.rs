@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -10,45 +10,48 @@ use std::{
 use anyhow::Result;
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, Statement, TransactionTrait,
+    QueryFilter, QueryOrder, QuerySelect, Set, Statement, TransactionTrait,
     sea_query::{Expr, OnConflict},
 };
-use serde::Serialize;
 
 use crate::entity::{
     cluster_cascade_intent, cluster_leader_lease, cluster_node_policy, cluster_record_sync_cursor,
     cluster_session_route,
 };
 
+pub(crate) const SESSION_ROUTE_TTL_SECS: u64 = 7 * 24 * 60 * 60;
+pub(crate) const SESSION_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
+pub(crate) const SESSION_CLEANUP_BATCH_SIZE: u64 = 500;
+pub(crate) const LEADER_LEASE_TTL_MS: i64 = 30_000;
+const SESSION_REFRESH_INTERVAL_MS: i64 = 60_000;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionRouteRecord {
-    pub session_path: String,
-    pub node_alias: String,
-    pub stream: String,
-    pub owner: Option<String>,
-    pub updated_at: i64,
+pub(crate) struct SessionRouteRecord {
+    pub(crate) node_alias: String,
+    pub(crate) owner: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CascadeIntentRecord {
-    pub stream: String,
-    pub source_node: String,
-    pub destination_node: String,
-    pub recording_required: bool,
-    pub updated_at: i64,
+pub(crate) struct CascadeIntentRecord {
+    pub(crate) stream: String,
+    pub(crate) source_node: String,
+    pub(crate) destination_node: String,
+    pub(crate) recording_required: bool,
+    pub(crate) updated_at: i64,
 }
 
-pub const RECORDER_LEADER_ROLE: &str = "recorder";
-pub const USAGE_LEADER_ROLE: &str = "usage";
+pub(crate) const RECORDER_LEADER_ROLE: &str = "recorder";
+#[cfg(any(feature = "usage", all(test, feature = "sqlite")))]
+pub(crate) const USAGE_LEADER_ROLE: &str = "usage";
 
 #[derive(Debug, Default)]
-pub struct LeaderState {
+pub(crate) struct LeaderState {
     is_leader: AtomicBool,
     lease_deadline: std::sync::Mutex<Option<Instant>>,
 }
 
 impl LeaderState {
-    pub fn is_valid(&self) -> bool {
+    pub(crate) fn is_valid(&self) -> bool {
         if !self.is_leader.load(Ordering::Acquire) {
             return false;
         }
@@ -59,7 +62,7 @@ impl LeaderState {
         guard.is_some_and(|deadline| Instant::now() < deadline)
     }
 
-    pub fn set_acquired(&self, deadline: Instant) {
+    fn set_acquired(&self, deadline: Instant) {
         let mut guard = self
             .lease_deadline
             .lock()
@@ -68,7 +71,7 @@ impl LeaderState {
         self.is_leader.store(true, Ordering::Release);
     }
 
-    pub fn clear(&self) {
+    fn clear(&self) {
         self.is_leader.store(false, Ordering::Release);
         let mut guard = self
             .lease_deadline
@@ -85,7 +88,7 @@ impl LeaderState {
 /// leadership is cleared and workers are drained (with a bounded timeout)
 /// before the database lease is released so standbys cannot overlap with an
 /// exiting holder.
-pub async fn run_leader_lease_loop<F>(
+pub(crate) async fn run_leader_lease_loop<F>(
     cluster: ClusterState,
     cancel: tokio_util::sync::CancellationToken,
     role: &'static str,
@@ -104,7 +107,7 @@ pub async fn run_leader_lease_loop<F>(
     let worker_handles = spawn_workers(leader.clone());
 
     let ttl_ms = lease_ttl_ms.max(1) as u64;
-    let renew_interval = Duration::from_millis((ttl_ms / 3).max(200));
+    let renew_interval = Duration::from_millis((ttl_ms / 3).clamp(200, 1_500));
     let mut interval =
         tokio::time::interval_at(tokio::time::Instant::now() + renew_interval, renew_interval);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -143,40 +146,9 @@ pub async fn run_leader_lease_loop<F>(
 }
 
 #[derive(Clone)]
-pub struct ClusterState {
+pub(crate) struct ClusterState {
     db: DatabaseConnection,
     instance_id: String,
-    telemetry: Arc<CleanupTelemetry>,
-    session_refresh_interval_ms: i64,
-}
-
-#[derive(Debug, Default)]
-struct CleanupTelemetry {
-    last_started_at_ms: AtomicI64,
-    last_success_at_ms: AtomicI64,
-    last_routes_deleted: AtomicU64,
-    skipped_total: AtomicU64,
-    failures_total: AtomicU64,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct CleanupStats {
-    pub routes_deleted: u64,
-    pub skipped: bool,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct ClusterStateSnapshot {
-    pub session_route_count: u64,
-    pub cascade_intent_count: u64,
-    pub oldest_session_route_updated_at_ms: Option<i64>,
-    pub oldest_session_route_age_ms: Option<i64>,
-    pub last_cleanup_started_at_ms: Option<i64>,
-    pub last_success_at_ms: Option<i64>,
-    pub last_routes_deleted: u64,
-    pub cleanup_skipped_total: u64,
-    pub cleanup_failures_total: u64,
 }
 
 const CLEANUP_ADVISORY_LOCK: i64 = 7_778_891;
@@ -185,22 +157,14 @@ const SQL_BIND_CHUNK_SIZE: usize = 500;
 const PG_NOW_MS_EXPR: &str = "(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT";
 
 impl ClusterState {
-    pub fn new(db: DatabaseConnection) -> Self {
+    pub(crate) fn new(db: DatabaseConnection) -> Self {
         Self {
             db,
             instance_id: uuid::Uuid::new_v4().to_string(),
-            telemetry: Arc::new(CleanupTelemetry::default()),
-            session_refresh_interval_ms: 0,
         }
     }
 
-    pub fn with_session_route_ttl_secs(mut self, ttl_secs: u64) -> Self {
-        let quarter_ttl_ms = ttl_secs.saturating_mul(1000) / 4;
-        self.session_refresh_interval_ms = quarter_ttl_ms.min(60_000) as i64;
-        self
-    }
-
-    pub async fn db_now_millis(&self) -> Result<i64> {
+    pub(crate) async fn db_now_millis(&self) -> Result<i64> {
         if self.db.get_database_backend() == DbBackend::Postgres {
             let row = self
                 .db
@@ -215,58 +179,41 @@ impl ClusterState {
         Ok(now_millis())
     }
 
-    pub fn reconcile_cutoff_ms(db_now_ms: i64, snapshot_age: Duration, grace: Duration) -> i64 {
+    pub(crate) fn reconcile_cutoff_ms(
+        db_now_ms: i64,
+        snapshot_age: Duration,
+        grace: Duration,
+    ) -> i64 {
         let age_ms = snapshot_age.as_millis().min(i64::MAX as u128) as i64;
         let grace_ms = grace.as_millis().min(i64::MAX as u128) as i64;
         db_now_ms.saturating_sub(age_ms).saturating_sub(grace_ms)
     }
 
-    pub async fn set_node_policy(
+    pub(crate) async fn set_node_policy(
         &self,
         alias: &str,
         pub_max: Option<u16>,
         sub_max: Option<u16>,
     ) -> Result<()> {
-        let pub_max = pub_max.map(i32::from);
-        let sub_max = sub_max.map(i32::from);
-        if self.db.get_database_backend() == DbBackend::Postgres {
-            self.db
-                .execute(Statement::from_sql_and_values(
-                    DbBackend::Postgres,
-                    format!(
-                        "INSERT INTO liveman_node_policies (alias, pub_max, sub_max, updated_at) \
-                         VALUES ($1, $2, $3, {PG_NOW_MS_EXPR}) \
-                         ON CONFLICT (alias) DO UPDATE SET \
-                             pub_max = EXCLUDED.pub_max, \
-                             sub_max = EXCLUDED.sub_max, \
-                             updated_at = EXCLUDED.updated_at"
-                    ),
-                    [alias.into(), pub_max.into(), sub_max.into()],
-                ))
-                .await?;
-        } else {
-            cluster_node_policy::Entity::insert(cluster_node_policy::ActiveModel {
-                alias: Set(alias.to_string()),
-                pub_max: Set(pub_max),
-                sub_max: Set(sub_max),
-                updated_at: Set(now_millis()),
-            })
-            .on_conflict(
-                OnConflict::column(cluster_node_policy::Column::Alias)
-                    .update_columns([
-                        cluster_node_policy::Column::PubMax,
-                        cluster_node_policy::Column::SubMax,
-                        cluster_node_policy::Column::UpdatedAt,
-                    ])
-                    .to_owned(),
-            )
-            .exec_without_returning(&self.db)
-            .await?;
-        }
+        cluster_node_policy::Entity::insert(cluster_node_policy::ActiveModel {
+            alias: Set(alias.to_string()),
+            pub_max: Set(pub_max.map(i32::from)),
+            sub_max: Set(sub_max.map(i32::from)),
+        })
+        .on_conflict(
+            OnConflict::column(cluster_node_policy::Column::Alias)
+                .update_columns([
+                    cluster_node_policy::Column::PubMax,
+                    cluster_node_policy::Column::SubMax,
+                ])
+                .to_owned(),
+        )
+        .exec_without_returning(&self.db)
+        .await?;
         Ok(())
     }
 
-    pub async fn clear_node_policy(&self, alias: &str) -> Result<bool> {
+    pub(crate) async fn clear_node_policy(&self, alias: &str) -> Result<bool> {
         Ok(cluster_node_policy::Entity::delete_by_id(alias)
             .exec(&self.db)
             .await?
@@ -274,7 +221,9 @@ impl ClusterState {
             > 0)
     }
 
-    pub async fn node_policies(&self) -> Result<HashMap<String, (Option<u16>, Option<u16>)>> {
+    pub(crate) async fn node_policies(
+        &self,
+    ) -> Result<HashMap<String, (Option<u16>, Option<u16>)>> {
         Ok(cluster_node_policy::Entity::find()
             .all(&self.db)
             .await?
@@ -291,7 +240,8 @@ impl ClusterState {
             .collect())
     }
 
-    pub async fn put_session(&self, path: &str, alias: &str, stream: &str) -> Result<()> {
+    #[cfg(all(test, any(feature = "sqlite", feature = "postgres")))]
+    pub(crate) async fn put_session(&self, path: &str, alias: &str, stream: &str) -> Result<()> {
         self.put_session_with_owner(path, alias, stream, None).await
     }
 
@@ -299,7 +249,7 @@ impl ClusterState {
     /// stored owner (including clearing it with `Some(None)`); passing
     /// `owner = None` preserves any existing owner on conflict (e.g. snapshot
     /// recovery or refresh without an authenticated principal).
-    pub async fn put_session_with_owner(
+    pub(crate) async fn put_session_with_owner(
         &self,
         path: &str,
         alias: &str,
@@ -359,14 +309,14 @@ impl ClusterState {
         Ok(())
     }
 
-    pub async fn session_route(&self, path: &str) -> Result<Option<SessionRouteRecord>> {
+    pub(crate) async fn session_route(&self, path: &str) -> Result<Option<SessionRouteRecord>> {
         if self.db.get_database_backend() == DbBackend::Postgres {
             let Some(row) = self
                 .db
                 .query_one(Statement::from_sql_and_values(
                     DbBackend::Postgres,
                     format!(
-                        "SELECT node_alias, stream, owner, updated_at, {PG_NOW_MS_EXPR} AS now_ms \
+                        "SELECT node_alias, owner, updated_at, {PG_NOW_MS_EXPR} AS now_ms \
                          FROM liveman_session_routes WHERE session_path = $1"
                     ),
                     [path.into()],
@@ -376,13 +326,10 @@ impl ClusterState {
                 return Ok(None);
             };
             let node_alias: String = row.try_get("", "node_alias")?;
-            let stream: String = row.try_get("", "stream")?;
             let owner: Option<String> = row.try_get("", "owner")?;
-            let mut updated_at: i64 = row.try_get("", "updated_at")?;
+            let updated_at: i64 = row.try_get("", "updated_at")?;
             let now_ms: i64 = row.try_get("", "now_ms")?;
-            if self.session_refresh_interval_ms == 0
-                || now_ms.saturating_sub(updated_at) >= self.session_refresh_interval_ms
-            {
+            if now_ms.saturating_sub(updated_at) >= SESSION_REFRESH_INTERVAL_MS {
                 self.db
                     .execute(Statement::from_sql_and_values(
                         DbBackend::Postgres,
@@ -394,15 +341,8 @@ impl ClusterState {
                         [path.into()],
                     ))
                     .await?;
-                updated_at = now_ms;
             }
-            return Ok(Some(SessionRouteRecord {
-                session_path: path.to_string(),
-                node_alias,
-                stream,
-                owner,
-                updated_at,
-            }));
+            return Ok(Some(SessionRouteRecord { node_alias, owner }));
         }
 
         let Some(route) = cluster_session_route::Entity::find_by_id(path)
@@ -412,69 +352,48 @@ impl ClusterState {
             return Ok(None);
         };
         let now = now_millis();
-        let mut updated_at = route.updated_at;
-        if self.session_refresh_interval_ms == 0
-            || now.saturating_sub(route.updated_at) >= self.session_refresh_interval_ms
-        {
+        if now.saturating_sub(route.updated_at) >= SESSION_REFRESH_INTERVAL_MS {
             cluster_session_route::Entity::update_many()
                 .col_expr(cluster_session_route::Column::UpdatedAt, Expr::value(now))
                 .filter(cluster_session_route::Column::SessionPath.eq(path))
                 .exec(&self.db)
                 .await?;
-            updated_at = now;
         }
         Ok(Some(SessionRouteRecord {
-            session_path: route.session_path,
             node_alias: route.node_alias,
-            stream: route.stream,
             owner: route.owner,
-            updated_at,
         }))
     }
 
-    pub async fn session_route_readonly(&self, path: &str) -> Result<Option<SessionRouteRecord>> {
+    pub(crate) async fn session_route_readonly(
+        &self,
+        path: &str,
+    ) -> Result<Option<SessionRouteRecord>> {
         Ok(cluster_session_route::Entity::find_by_id(path)
             .one(&self.db)
             .await?
             .map(|route| SessionRouteRecord {
-                session_path: route.session_path,
                 node_alias: route.node_alias,
-                stream: route.stream,
                 owner: route.owner,
-                updated_at: route.updated_at,
             }))
     }
 
-    pub async fn session_node(&self, path: &str) -> Result<Option<String>> {
-        Ok(self
-            .session_route(path)
-            .await?
-            .map(|route| route.node_alias))
-    }
-
-    pub async fn session_node_readonly(&self, path: &str) -> Result<Option<String>> {
+    #[cfg(all(test, any(feature = "sqlite", feature = "postgres")))]
+    pub(crate) async fn session_node_readonly(&self, path: &str) -> Result<Option<String>> {
         Ok(self
             .session_route_readonly(path)
             .await?
             .map(|route| route.node_alias))
     }
 
-    pub async fn remove_session(&self, path: &str) -> Result<()> {
+    pub(crate) async fn remove_session(&self, path: &str) -> Result<()> {
         cluster_session_route::Entity::delete_by_id(path)
             .exec(&self.db)
             .await?;
         Ok(())
     }
 
-    pub async fn remove_sessions_for_stream(&self, stream: &str) -> Result<u64> {
-        Ok(cluster_session_route::Entity::delete_many()
-            .filter(cluster_session_route::Column::Stream.eq(stream))
-            .exec(&self.db)
-            .await?
-            .rows_affected)
-    }
-
-    pub async fn session_nodes_for_stream(&self, stream: &str) -> Result<Vec<String>> {
+    pub(crate) async fn session_nodes_for_stream(&self, stream: &str) -> Result<Vec<String>> {
         let rows = cluster_session_route::Entity::find()
             .filter(cluster_session_route::Column::Stream.eq(stream))
             .all(&self.db)
@@ -484,7 +403,7 @@ impl ClusterState {
         Ok(aliases.into_iter().collect())
     }
 
-    pub async fn remove_sessions_for_stream_on_node(
+    pub(crate) async fn remove_sessions_for_stream_on_node(
         &self,
         stream: &str,
         node_alias: &str,
@@ -497,7 +416,7 @@ impl ClusterState {
             .rows_affected)
     }
 
-    pub async fn has_absent_node_sessions(
+    pub(crate) async fn has_absent_node_sessions(
         &self,
         alias: &str,
         active_paths: &HashSet<String>,
@@ -514,7 +433,7 @@ impl ClusterState {
     /// Remove routes owned by `alias` that are absent from its authoritative
     /// node snapshot. The cutoff protects routes created after the snapshot
     /// was taken from being mistaken for stale state.
-    pub async fn reconcile_node_sessions(
+    pub(crate) async fn reconcile_node_sessions(
         &self,
         alias: &str,
         active_paths: &HashSet<String>,
@@ -561,7 +480,7 @@ impl ClusterState {
         delete_stale_routes(&self.db, Some(alias), &stale, absent_before_ms).await
     }
 
-    pub async fn put_cascade_intent(
+    pub(crate) async fn put_cascade_intent(
         &self,
         stream: &str,
         source_node: &str,
@@ -635,7 +554,7 @@ impl ClusterState {
         Ok(now)
     }
 
-    pub async fn set_cascade_recording_required(
+    pub(crate) async fn set_cascade_recording_required(
         &self,
         stream: &str,
         destination_node: &str,
@@ -664,17 +583,7 @@ impl ClusterState {
         Ok(())
     }
 
-    pub async fn remove_cascade_intent(&self, stream: &str, destination_node: &str) -> Result<()> {
-        cluster_cascade_intent::Entity::delete_by_id((
-            stream.to_string(),
-            destination_node.to_string(),
-        ))
-        .exec(&self.db)
-        .await?;
-        Ok(())
-    }
-
-    pub async fn remove_cascade_intent_if_unmodified(
+    pub(crate) async fn remove_cascade_intent_if_unmodified(
         &self,
         stream: &str,
         destination_node: &str,
@@ -693,7 +602,7 @@ impl ClusterState {
         Ok(query.exec(&self.db).await?.rows_affected > 0)
     }
 
-    pub async fn remove_cascade_intents_for_stream(&self, stream: &str) -> Result<()> {
+    pub(crate) async fn remove_cascade_intents_for_stream(&self, stream: &str) -> Result<()> {
         cluster_cascade_intent::Entity::delete_many()
             .filter(cluster_cascade_intent::Column::Stream.eq(stream))
             .exec(&self.db)
@@ -701,7 +610,7 @@ impl ClusterState {
         Ok(())
     }
 
-    pub async fn cascade_intent(
+    pub(crate) async fn cascade_intent(
         &self,
         stream: &str,
         destination_node: &str,
@@ -721,7 +630,7 @@ impl ClusterState {
         }))
     }
 
-    pub async fn cascade_intents(&self) -> Result<Vec<CascadeIntentRecord>> {
+    pub(crate) async fn cascade_intents(&self) -> Result<Vec<CascadeIntentRecord>> {
         Ok(cluster_cascade_intent::Entity::find()
             .all(&self.db)
             .await?
@@ -736,7 +645,7 @@ impl ClusterState {
             .collect())
     }
 
-    pub async fn refresh_leader_lease(
+    async fn refresh_leader_lease(
         &self,
         role: &str,
         lease_ttl_ms: i64,
@@ -779,19 +688,18 @@ impl ClusterState {
         }
     }
 
-    pub async fn try_acquire_leader_lease(&self, role: &str, lease_ttl_ms: i64) -> Result<bool> {
+    async fn try_acquire_leader_lease(&self, role: &str, lease_ttl_ms: i64) -> Result<bool> {
         let lease_ttl_ms = lease_ttl_ms.max(1);
         let row = if self.db.get_database_backend() == DbBackend::Postgres {
             self.db
                 .query_one(Statement::from_sql_and_values(
                     DbBackend::Postgres,
                     format!(
-                        "INSERT INTO liveman_leader_leases (role, holder_id, lease_until, updated_at) \
-                         VALUES ($1, $2, {PG_NOW_MS_EXPR} + $3, {PG_NOW_MS_EXPR}) \
+                        "INSERT INTO liveman_leader_leases (role, holder_id, lease_until) \
+                         VALUES ($1, $2, {PG_NOW_MS_EXPR} + $3) \
                          ON CONFLICT (role) DO UPDATE SET \
                              holder_id = EXCLUDED.holder_id, \
-                             lease_until = EXCLUDED.lease_until, \
-                             updated_at = EXCLUDED.updated_at \
+                             lease_until = EXCLUDED.lease_until \
                          WHERE liveman_leader_leases.holder_id = EXCLUDED.holder_id \
                             OR liveman_leader_leases.lease_until <= {PG_NOW_MS_EXPR} \
                          RETURNING holder_id"
@@ -809,12 +717,11 @@ impl ClusterState {
             self.db
                 .query_one(Statement::from_sql_and_values(
                     DbBackend::Sqlite,
-                    "INSERT INTO liveman_leader_leases (role, holder_id, lease_until, updated_at) \
-                     VALUES (?, ?, ?, ?) \
+                    "INSERT INTO liveman_leader_leases (role, holder_id, lease_until) \
+                     VALUES (?, ?, ?) \
                      ON CONFLICT (role) DO UPDATE SET \
                          holder_id = excluded.holder_id, \
-                         lease_until = excluded.lease_until, \
-                         updated_at = excluded.updated_at \
+                         lease_until = excluded.lease_until \
                      WHERE liveman_leader_leases.holder_id = excluded.holder_id \
                         OR liveman_leader_leases.lease_until <= ? \
                      RETURNING holder_id",
@@ -823,7 +730,6 @@ impl ClusterState {
                         self.instance_id.clone().into(),
                         lease_until.into(),
                         now.into(),
-                        now.into(),
                     ],
                 ))
                 .await?
@@ -831,7 +737,7 @@ impl ClusterState {
         Ok(row.is_some())
     }
 
-    pub async fn release_leader_lease(&self, role: &str) -> Result<bool> {
+    async fn release_leader_lease(&self, role: &str) -> Result<bool> {
         let deleted = cluster_leader_lease::Entity::delete_many()
             .filter(cluster_leader_lease::Column::Role.eq(role))
             .filter(cluster_leader_lease::Column::HolderId.eq(&self.instance_id))
@@ -841,25 +747,26 @@ impl ClusterState {
         Ok(deleted > 0)
     }
 
-    pub async fn record_sync_cursor(&self, node_alias: &str) -> Result<Option<i64>> {
+    pub(crate) async fn record_sync_cursor(&self, node_alias: &str) -> Result<Option<i64>> {
         Ok(cluster_record_sync_cursor::Entity::find_by_id(node_alias)
             .one(&self.db)
             .await?
             .map(|row| row.last_ts))
     }
 
-    pub async fn set_record_sync_cursor(&self, node_alias: &str, last_ts: i64) -> Result<()> {
+    pub(crate) async fn set_record_sync_cursor(
+        &self,
+        node_alias: &str,
+        last_ts: i64,
+    ) -> Result<()> {
         if self.db.get_database_backend() == DbBackend::Postgres {
             self.db
                 .execute(Statement::from_sql_and_values(
                     DbBackend::Postgres,
-                    format!(
-                        "INSERT INTO liveman_record_sync_cursors (node_alias, last_ts, updated_at) \
-                         VALUES ($1, $2, {PG_NOW_MS_EXPR}) \
-                         ON CONFLICT (node_alias) DO UPDATE SET \
-                             last_ts = GREATEST(liveman_record_sync_cursors.last_ts, EXCLUDED.last_ts), \
-                             updated_at = EXCLUDED.updated_at"
-                    ),
+                    "INSERT INTO liveman_record_sync_cursors (node_alias, last_ts) \
+                     VALUES ($1, $2) \
+                     ON CONFLICT (node_alias) DO UPDATE SET \
+                         last_ts = GREATEST(liveman_record_sync_cursors.last_ts, EXCLUDED.last_ts)",
                     [node_alias.into(), last_ts.into()],
                 ))
                 .await?;
@@ -867,12 +774,11 @@ impl ClusterState {
             self.db
                 .execute(Statement::from_sql_and_values(
                     DbBackend::Sqlite,
-                    "INSERT INTO liveman_record_sync_cursors (node_alias, last_ts, updated_at) \
-                     VALUES (?, ?, ?) \
+                    "INSERT INTO liveman_record_sync_cursors (node_alias, last_ts) \
+                     VALUES (?, ?) \
                      ON CONFLICT (node_alias) DO UPDATE SET \
-                         last_ts = MAX(liveman_record_sync_cursors.last_ts, excluded.last_ts), \
-                         updated_at = excluded.updated_at",
-                    [node_alias.into(), last_ts.into(), now_millis().into()],
+                         last_ts = MAX(liveman_record_sync_cursors.last_ts, excluded.last_ts)",
+                    [node_alias.into(), last_ts.into()],
                 ))
                 .await?;
         }
@@ -881,13 +787,13 @@ impl ClusterState {
 
     /// Remove bounded batches of expired replicated state. PostgreSQL
     /// replicas coordinate with a transaction-scoped advisory lock; a losing
-    /// replica returns `skipped` instead of waiting behind the active sweep.
-    pub async fn cleanup_expired_before(
+    /// replica returns `Ok(None)` instead of waiting behind the active sweep.
+    pub(crate) async fn cleanup_expired_before(
         &self,
         route_cutoff_ms: i64,
         batch_size: u64,
-    ) -> Result<CleanupStats> {
-        let routes_deleted = if self.db.get_database_backend() == DbBackend::Postgres {
+    ) -> Result<Option<u64>> {
+        if self.db.get_database_backend() == DbBackend::Postgres {
             let transaction = self.db.begin().await?;
             let acquired = transaction
                 .query_one(Statement::from_sql_and_values(
@@ -899,80 +805,18 @@ impl ClusterState {
                 .and_then(|row| row.try_get::<bool>("", "acquired").ok())
                 .unwrap_or(false);
             if !acquired {
-                self.telemetry.skipped_total.fetch_add(1, Ordering::Relaxed);
                 transaction.rollback().await?;
-                return Ok(CleanupStats {
-                    skipped: true,
-                    ..Default::default()
-                });
+                return Ok(None);
             }
-            self.telemetry
-                .last_started_at_ms
-                .store(now_millis(), Ordering::Relaxed);
             let deleted =
                 cleanup_expired_with_conn(&transaction, route_cutoff_ms, batch_size).await?;
             transaction.commit().await?;
-            deleted
-        } else {
-            self.telemetry
-                .last_started_at_ms
-                .store(now_millis(), Ordering::Relaxed);
-            cleanup_expired_with_conn(&self.db, route_cutoff_ms, batch_size).await?
-        };
-        self.telemetry
-            .last_success_at_ms
-            .store(now_millis(), Ordering::Relaxed);
-        self.telemetry
-            .last_routes_deleted
-            .store(routes_deleted, Ordering::Relaxed);
-        Ok(CleanupStats {
-            routes_deleted,
-            skipped: false,
-        })
-    }
+            return Ok(Some(deleted));
+        }
 
-    pub fn record_cleanup_failure(&self) {
-        self.telemetry
-            .failures_total
-            .fetch_add(1, Ordering::Relaxed);
+        let deleted = cleanup_expired_with_conn(&self.db, route_cutoff_ms, batch_size).await?;
+        Ok(Some(deleted))
     }
-
-    pub async fn snapshot(&self) -> Result<ClusterStateSnapshot> {
-        let session_route_count = cluster_session_route::Entity::find()
-            .count(&self.db)
-            .await?;
-        let cascade_intent_count = cluster_cascade_intent::Entity::find()
-            .count(&self.db)
-            .await?;
-        let backend = self.db.get_database_backend();
-        let oldest_session_route_updated_at_ms = self
-            .db
-            .query_one(Statement::from_string(
-                backend,
-                "SELECT MIN(updated_at) AS oldest FROM liveman_session_routes".to_string(),
-            ))
-            .await?
-            .and_then(|row| row.try_get::<Option<i64>>("", "oldest").ok().flatten());
-        let now = self.db_now_millis().await?;
-        Ok(ClusterStateSnapshot {
-            session_route_count,
-            cascade_intent_count,
-            oldest_session_route_updated_at_ms,
-            oldest_session_route_age_ms: oldest_session_route_updated_at_ms
-                .map(|timestamp| now.saturating_sub(timestamp).max(0)),
-            last_cleanup_started_at_ms: nonzero(
-                self.telemetry.last_started_at_ms.load(Ordering::Relaxed),
-            ),
-            last_success_at_ms: nonzero(self.telemetry.last_success_at_ms.load(Ordering::Relaxed)),
-            last_routes_deleted: self.telemetry.last_routes_deleted.load(Ordering::Relaxed),
-            cleanup_skipped_total: self.telemetry.skipped_total.load(Ordering::Relaxed),
-            cleanup_failures_total: self.telemetry.failures_total.load(Ordering::Relaxed),
-        })
-    }
-}
-
-fn nonzero(value: i64) -> Option<i64> {
-    (value != 0).then_some(value)
 }
 
 async fn find_stale_routes<C: ConnectionTrait>(
@@ -1115,7 +959,6 @@ mod tests {
             .unwrap();
         let intents = replica.cascade_intents().await.unwrap();
         assert_eq!(intents.len(), 2);
-        assert_eq!(replica.snapshot().await.unwrap().cascade_intent_count, 2);
         assert!(
             intents
                 .iter()
@@ -1151,10 +994,12 @@ mod tests {
                 .any(|intent| intent.destination_node == "viewer-b" && !intent.recording_required)
         );
 
-        replica
-            .remove_cascade_intent("camera", "viewer-a")
-            .await
-            .unwrap();
+        assert!(
+            replica
+                .remove_cascade_intent_if_unmodified("camera", "viewer-a", None, false)
+                .await
+                .unwrap()
+        );
         let remaining = state.cascade_intents().await.unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].destination_node, "viewer-b");
@@ -1181,19 +1026,19 @@ mod tests {
             .cleanup_expired_before(now_millis() - 60_000, 1)
             .await
             .unwrap();
-        assert_eq!(fresh.routes_deleted, 0);
+        assert_eq!(fresh, Some(0));
 
         let first = state
             .cleanup_expired_before(now_millis() + 60_000, 1)
             .await
             .unwrap();
-        assert_eq!(first.routes_deleted, 1);
+        assert_eq!(first, Some(1));
 
         let second = state
             .cleanup_expired_before(now_millis() + 60_000, 1)
             .await
             .unwrap();
-        assert_eq!(second.routes_deleted, 1);
+        assert_eq!(second, Some(1));
     }
 
     #[tokio::test]
@@ -1204,21 +1049,33 @@ mod tests {
             .await
             .unwrap();
         let before_refresh = now_millis();
-        tokio::time::sleep(Duration::from_millis(2)).await;
-
-        assert_eq!(
-            state.session_node("/session/a/1").await.unwrap(),
-            Some("node-a".to_string())
-        );
-        let stats = state
-            .cleanup_expired_before(before_refresh, 10)
+        state
+            .db
+            .execute(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "UPDATE liveman_session_routes SET updated_at = ? WHERE session_path = ?",
+                [(before_refresh - 65_000).into(), "/session/a/1".into()],
+            ))
             .await
             .unwrap();
-        assert_eq!(stats.routes_deleted, 0);
+
+        assert_eq!(
+            state
+                .session_route("/session/a/1")
+                .await
+                .unwrap()
+                .map(|route| route.node_alias),
+            Some("node-a".to_string())
+        );
+        let deleted = state
+            .cleanup_expired_before(before_refresh - 1, 10)
+            .await
+            .unwrap();
+        assert_eq!(deleted, Some(0));
     }
 
     #[tokio::test]
-    async fn remove_sessions_for_stream_deletes_only_matching_stream() {
+    async fn session_nodes_and_remove_sessions_for_stream_on_node_are_scoped() {
         let state = state().await;
         state
             .put_session("/session/cam-a/1", "node-a", "cam-a")
@@ -1233,7 +1090,17 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(state.remove_sessions_for_stream("cam-a").await.unwrap(), 2);
+        assert_eq!(
+            state.session_nodes_for_stream("cam-a").await.unwrap(),
+            vec!["node-a", "node-b"]
+        );
+        assert_eq!(
+            state
+                .remove_sessions_for_stream_on_node("cam-a", "node-a")
+                .await
+                .unwrap(),
+            1
+        );
         assert!(
             state
                 .session_node_readonly("/session/cam-a/1")
@@ -1241,12 +1108,12 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert!(
+        assert_eq!(
             state
                 .session_node_readonly("/session/cam-a/2")
                 .await
-                .unwrap()
-                .is_none()
+                .unwrap(),
+            Some("node-b".to_string())
         );
         assert_eq!(
             state
@@ -1289,28 +1156,28 @@ mod tests {
         );
         assert!(
             state
-                .session_node("/session/active/1")
+                .session_route("/session/active/1")
                 .await
                 .unwrap()
                 .is_some()
         );
         assert!(
             state
-                .session_node("/session/absent-old/1")
+                .session_route("/session/absent-old/1")
                 .await
                 .unwrap()
                 .is_none()
         );
         assert!(
             state
-                .session_node("/session/absent-fresh/1")
+                .session_route("/session/absent-fresh/1")
                 .await
                 .unwrap()
                 .is_some()
         );
         assert!(
             state
-                .session_node("/session/other-node/1")
+                .session_route("/session/other-node/1")
                 .await
                 .unwrap()
                 .is_some()
@@ -1372,27 +1239,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn snapshot_exposes_only_aggregate_lifecycle_health() {
-        let state = state().await;
-        state
-            .put_session("/session/private-meeting/secret", "node-a", "private")
-            .await
-            .unwrap();
-        state
-            .cleanup_expired_before(now_millis() - 60_000, 10)
-            .await
-            .unwrap();
-
-        let snapshot = state.snapshot().await.unwrap();
-        assert_eq!(snapshot.session_route_count, 1);
-        assert_eq!(snapshot.last_routes_deleted, 0);
-        assert!(snapshot.last_success_at_ms.is_some());
-        let json = serde_json::to_string(&snapshot).unwrap();
-        assert!(!json.contains("private-meeting"));
-        assert!(!json.contains("secret"));
-    }
-
-    #[tokio::test]
     async fn single_cascade_intent_and_readonly_session_lookup_work() {
         let state = state().await;
         state
@@ -1425,11 +1271,11 @@ mod tests {
             Some("node-a".to_string())
         );
         // Read-only lookup must not refresh updated_at.
-        let stats = state
+        let deleted = state
             .cleanup_expired_before(before_lookup, 10)
             .await
             .unwrap();
-        assert_eq!(stats.routes_deleted, 1);
+        assert_eq!(deleted, Some(1));
     }
 
     #[tokio::test]
@@ -1505,9 +1351,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_node_throttles_frequent_updated_at_writes() {
-        let state = state().await.with_session_route_ttl_secs(120);
-        assert_eq!(state.session_refresh_interval_ms, 30_000);
+    async fn session_route_throttles_frequent_updated_at_writes() {
+        let state = state().await;
         state
             .put_session("/session/a/1", "node-a", "a")
             .await
@@ -1524,7 +1369,11 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            state.session_node("/session/a/1").await.unwrap(),
+            state
+                .session_route("/session/a/1")
+                .await
+                .unwrap()
+                .map(|route| route.node_alias),
             Some("node-a".to_string())
         );
         let row = cluster_session_route::Entity::find_by_id("/session/a/1")
@@ -1534,7 +1383,7 @@ mod tests {
             .unwrap();
         assert_eq!(row.updated_at, stale_ts);
 
-        let expired_ts = now_millis() - 35_000;
+        let expired_ts = now_millis() - 65_000;
         state
             .db
             .execute(Statement::from_sql_and_values(
@@ -1545,7 +1394,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            state.session_node("/session/a/1").await.unwrap(),
+            state
+                .session_route("/session/a/1")
+                .await
+                .unwrap()
+                .map(|route| route.node_alias),
             Some("node-a".to_string())
         );
         let refreshed = cluster_session_route::Entity::find_by_id("/session/a/1")
@@ -1628,9 +1481,41 @@ mod tests {
             assert!(row.is_some(), "missing index {index}");
         }
 
-        let snapshot = ClusterState::new(db.clone()).snapshot().await.unwrap();
-        assert_eq!(snapshot.session_route_count, 0);
-        assert_eq!(snapshot.cascade_intent_count, 0);
+        for table in [
+            "liveman_node_policies",
+            "liveman_leader_leases",
+            "liveman_record_sync_cursors",
+        ] {
+            let cols = db
+                .query_all(Statement::from_string(
+                    DbBackend::Sqlite,
+                    format!("PRAGMA table_info('{table}')"),
+                ))
+                .await
+                .unwrap();
+            assert!(
+                !cols
+                    .iter()
+                    .any(|row| row.try_get::<String>("", "name").ok().as_deref()
+                        == Some("updated_at")),
+                "unexpected updated_at column on {table}"
+            );
+        }
+
+        assert!(
+            cluster_session_route::Entity::find()
+                .all(&db)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            cluster_cascade_intent::Entity::find()
+                .all(&db)
+                .await
+                .unwrap()
+                .is_empty()
+        );
 
         crate::migration::Migrator::down(&db, None).await.unwrap();
         crate::migration::Migrator::up(&db, None).await.unwrap();
@@ -1645,9 +1530,15 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let stats = state.cleanup_expired_before(i64::MAX, 1_500).await.unwrap();
-        assert_eq!(stats.routes_deleted, 1_200);
-        assert_eq!(state.snapshot().await.unwrap().session_route_count, 0);
+        let deleted = state.cleanup_expired_before(i64::MAX, 1_500).await.unwrap();
+        assert_eq!(deleted, Some(1_200));
+        assert!(
+            cluster_session_route::Entity::find()
+                .all(&state.db)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -1974,8 +1865,26 @@ mod postgres_tests {
                 assert!(exists.is_some(), "missing table {table}");
             }
 
-            let state = ClusterState::new(db.clone()).with_session_route_ttl_secs(120);
-            let replica_b = ClusterState::new(db.clone()).with_session_route_ttl_secs(120);
+            for table in [
+                "liveman_node_policies",
+                "liveman_leader_leases",
+                "liveman_record_sync_cursors",
+            ] {
+                let col = db
+                    .query_one(Statement::from_sql_and_values(
+                        DbBackend::Postgres,
+                        "SELECT column_name FROM information_schema.columns \
+                         WHERE table_schema = 'public' AND table_name = $1 \
+                           AND column_name = 'updated_at'",
+                        [table.into()],
+                    ))
+                    .await
+                    .unwrap();
+                assert!(col.is_none(), "unexpected updated_at column on {table}");
+            }
+
+            let state = ClusterState::new(db.clone());
+            let replica_b = ClusterState::new(db.clone());
             let db_now = state.db_now_millis().await.unwrap();
             assert!(db_now > 0);
 
@@ -2084,7 +1993,11 @@ mod postgres_tests {
             .await
             .unwrap();
             assert_eq!(
-                state.session_node("/session/a/1").await.unwrap(),
+                state
+                    .session_route("/session/a/1")
+                    .await
+                    .unwrap()
+                    .map(|route| route.node_alias),
                 Some("node-a".to_string())
             );
             let after_throttled = cluster_session_route::Entity::find_by_id("/session/a/1")
@@ -2094,7 +2007,7 @@ mod postgres_tests {
                 .unwrap();
             assert_eq!(after_throttled.updated_at, stale_ts);
 
-            let expired_ts = db_now - 35_000;
+            let expired_ts = db_now - 65_000;
             db.execute(Statement::from_sql_and_values(
                 DbBackend::Postgres,
                 "UPDATE liveman_session_routes SET updated_at = $1 WHERE session_path = $2",
@@ -2103,7 +2016,11 @@ mod postgres_tests {
             .await
             .unwrap();
             assert_eq!(
-                state.session_node("/session/a/1").await.unwrap(),
+                state
+                    .session_route("/session/a/1")
+                    .await
+                    .unwrap()
+                    .map(|route| route.node_alias),
                 Some("node-a".to_string())
             );
             let refreshed = cluster_session_route::Entity::find_by_id("/session/a/1")
@@ -2164,8 +2081,12 @@ mod postgres_tests {
                 .await
                 .unwrap();
             assert_eq!(
+                state.session_nodes_for_stream("drop-stream").await.unwrap(),
+                vec!["node-a"]
+            );
+            assert_eq!(
                 state
-                    .remove_sessions_for_stream("drop-stream")
+                    .remove_sessions_for_stream_on_node("drop-stream", "node-a")
                     .await
                     .unwrap(),
                 1
@@ -2277,22 +2198,29 @@ mod postgres_tests {
                 .cleanup_expired_before(db_now + 60_000, 10)
                 .await
                 .unwrap();
-            assert!(skipped.skipped);
+            assert_eq!(skipped, None);
             lock_tx.rollback().await.unwrap();
 
             let cleaned = state
                 .cleanup_expired_before(db_now + 60_000, 10)
                 .await
                 .unwrap();
-            assert!(!cleaned.skipped);
-            assert_eq!(cleaned.routes_deleted, 1);
+            assert_eq!(cleaned, Some(1));
 
-            let snapshot = state.snapshot().await.unwrap();
-            assert_eq!(snapshot.session_route_count, 0);
-            assert_eq!(snapshot.cascade_intent_count, 0);
-            assert_eq!(snapshot.last_routes_deleted, 1);
-            assert_eq!(snapshot.cleanup_skipped_total, 1);
-            assert_eq!(snapshot.cleanup_failures_total, 0);
+            assert!(
+                cluster_session_route::Entity::find()
+                    .all(&db)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                cluster_cascade_intent::Entity::find()
+                    .all(&db)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
 
             state
                 .put_session("/session/to-remove/1", "node-a", "cam-a")

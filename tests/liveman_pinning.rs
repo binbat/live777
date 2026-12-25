@@ -182,31 +182,6 @@ async fn boot_liveman_with_database(
     (addr, tx)
 }
 
-#[cfg(feature = "sqlite")]
-async fn boot_liveman_with_lifecycle(
-    nodes: Vec<liveman::config::Node>,
-    database_url: &str,
-    route_ttl_secs: u64,
-) -> (SocketAddr, oneshot::Sender<()>) {
-    let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
-        .await
-        .unwrap();
-    let addr = listener.local_addr().unwrap();
-    let mut cfg = liveman::config::Config::default();
-    cfg.http.listen = addr;
-    cfg.database.url = database_url.to_string();
-    cfg.nodes = nodes;
-    cfg.cluster_state.session_route_ttl_secs = route_ttl_secs;
-    cfg.cluster_state.cleanup_interval_secs = 1;
-    cfg.cluster_state.cleanup_batch_size = 500;
-    cfg.validate().unwrap();
-    let (tx, rx) = oneshot::channel::<()>();
-    tokio::spawn(liveman::serve(cfg, listener, async {
-        let _ = rx.await;
-    }));
-    (addr, tx)
-}
-
 fn node(alias: &str, addr: SocketAddr, token: &str) -> liveman::config::Node {
     liveman::config::Node {
         alias: alias.to_string(),
@@ -262,16 +237,6 @@ async fn postgres_replicas_share_session_routes() {
     let client = reqwest::Client::new();
     wait_for_nodes(&client, replica_a).await;
     wait_for_nodes(&client, replica_b).await;
-
-    let cluster_state = client
-        .get(format!("http://{replica_a}/api/cluster-state"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(cluster_state.status(), StatusCode::OK);
-    let cluster_state = cluster_state.json::<Value>().await.unwrap();
-    assert_eq!(cluster_state["sessionRouteCount"], 0);
-    assert!(cluster_state.get("cleanupFailuresTotal").is_some());
 
     let created = client
         .post(format!("http://{replica_a}/api/whip/a/test"))
@@ -375,11 +340,11 @@ async fn two_replicas_keep_two_hundred_sessions_pinned_through_failure_and_clean
     let (upstream, calls) = boot_upstream("a", "token-a").await;
     let configured = vec![node("a", upstream, "token-a")];
     let (replica_a, shutdown_a) =
-        boot_liveman_with_lifecycle(configured.clone(), &database_url, 5).await;
+        boot_liveman_with_database(configured.clone(), &database_url).await;
     let client = reqwest::Client::new();
     wait_for_nodes(&client, replica_a).await;
     let (replica_b, _shutdown_b) =
-        boot_liveman_with_lifecycle(configured.clone(), &database_url, 5).await;
+        boot_liveman_with_database(configured.clone(), &database_url).await;
     wait_for_nodes(&client, replica_b).await;
 
     for index in 0..200 {
@@ -451,7 +416,7 @@ async fn two_replicas_keep_two_hundred_sessions_pinned_through_failure_and_clean
     assert_eq!(survivor.status(), StatusCode::CREATED);
     assert_eq!(survivor.headers()["x-upstream-node"], "a");
 
-    let (replica_c, _shutdown_c) = boot_liveman_with_lifecycle(configured, &database_url, 5).await;
+    let (replica_c, _shutdown_c) = boot_liveman_with_database(configured, &database_url).await;
     wait_for_nodes(&client, replica_c).await;
     let restarted = client
         .get(format!("http://{replica_c}/api/nodes/a/policy"))
@@ -464,9 +429,38 @@ async fn two_replicas_keep_two_hundred_sessions_pinned_through_failure_and_clean
     assert_eq!(restarted["pubMax"], 0);
     assert_eq!(restarted["subMax"], 0);
 
-    // Odd sessions emulate abrupt browser closure. They eventually expire,
-    // while the surviving replicas remain available.
-    tokio::time::sleep(Duration::from_secs(7)).await;
+    // Odd sessions emulate abrupt browser closure. Once aged past the
+    // reconciliation grace window, the 5s snapshot sweep removes them while
+    // surviving replicas remain available.
+    use liveman::migration::sea_orm::{ConnectionTrait, DbBackend, EntityTrait, Statement};
+    let db = liveman::service::database::DatabaseService::new(&liveman::config::Database {
+        url: database_url,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    db.get_connection()
+        .execute(Statement::from_string(
+            DbBackend::Sqlite,
+            "UPDATE liveman_session_routes SET updated_at = updated_at - 60000".to_string(),
+        ))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if liveman::entity::cluster_session_route::Entity::find_by_id("/session/meeting-197/s1")
+                .one(db.get_connection())
+                .await
+                .unwrap()
+                .is_none()
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("snapshot reconciliation did not remove aged abandoned session route");
     let expired = client
         .patch(format!("http://{replica_b}/session/meeting-197/s1"))
         .body("late-candidate")
@@ -1105,7 +1099,7 @@ async fn node_policy_pub_max_drain_whep_cascade_and_clear_work() {
 #[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn snapshot_reconciliation_removes_stale_routes_without_dropping_fresh_sessions() {
-    use liveman::migration::sea_orm::{ConnectionTrait, DbBackend, Statement};
+    use liveman::migration::sea_orm::{ConnectionTrait, DbBackend, EntityTrait, Statement};
 
     let directory = tempfile::tempdir().unwrap();
     let database_url = sqlite_file_url(&directory, "liveman.db");
@@ -1123,15 +1117,11 @@ async fn snapshot_reconciliation_removes_stale_routes_without_dropping_fresh_ses
     let db = liveman::service::database::DatabaseService::new(&db_cfg)
         .await
         .unwrap();
-    let cluster = liveman::service::cluster_state::ClusterState::new(db.get_connection().clone());
-    cluster
-        .put_session("/session/stale/s0", "a", "stale")
-        .await
-        .unwrap();
     db.get_connection()
         .execute(Statement::from_string(
             DbBackend::Sqlite,
-            "UPDATE liveman_session_routes SET updated_at = updated_at - 60000 WHERE session_path = '/session/stale/s0'"
+            "INSERT INTO liveman_session_routes (session_path, node_alias, stream, owner, updated_at) \
+             VALUES ('/session/stale/s0', 'a', 'stale', NULL, 1000)"
                 .to_string(),
         ))
         .await
@@ -1148,8 +1138,8 @@ async fn snapshot_reconciliation_removes_stale_routes_without_dropping_fresh_ses
 
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            if cluster
-                .session_node_readonly("/session/stale/s0")
+            if liveman::entity::cluster_session_route::Entity::find_by_id("/session/stale/s0")
+                .one(db.get_connection())
                 .await
                 .unwrap()
                 .is_none()
@@ -1418,6 +1408,7 @@ async fn explicit_multi_destination_cascade_and_recording_lease_work() {
         .unwrap();
     assert_eq!(second.status(), StatusCode::NO_CONTENT);
 
+    use liveman::migration::sea_orm::EntityTrait;
     let db_cfg = liveman::config::Database {
         url: database_url,
         ..Default::default()
@@ -1425,24 +1416,32 @@ async fn explicit_multi_destination_cascade_and_recording_lease_work() {
     let db = liveman::service::database::DatabaseService::new(&db_cfg)
         .await
         .unwrap();
-    let cluster = liveman::service::cluster_state::ClusterState::new(db.get_connection().clone());
-    let intents = cluster.cascade_intents().await.unwrap();
+    let intents = liveman::entity::cluster_cascade_intent::Entity::find()
+        .all(db.get_connection())
+        .await
+        .unwrap();
     assert_eq!(intents.len(), 2);
     assert!(
-        cluster
-            .cascade_intent("room", "b")
-            .await
-            .unwrap()
-            .unwrap()
-            .recording_required
+        liveman::entity::cluster_cascade_intent::Entity::find_by_id((
+            "room".to_string(),
+            "b".to_string(),
+        ))
+        .one(db.get_connection())
+        .await
+        .unwrap()
+        .unwrap()
+        .recording_required
     );
     assert!(
-        !cluster
-            .cascade_intent("room", "c")
-            .await
-            .unwrap()
-            .unwrap()
-            .recording_required
+        !liveman::entity::cluster_cascade_intent::Entity::find_by_id((
+            "room".to_string(),
+            "c".to_string(),
+        ))
+        .one(db.get_connection())
+        .await
+        .unwrap()
+        .unwrap()
+        .recording_required
     );
 
     let released = client
@@ -1452,12 +1451,15 @@ async fn explicit_multi_destination_cascade_and_recording_lease_work() {
         .unwrap();
     assert_eq!(released.status(), StatusCode::NO_CONTENT);
     assert!(
-        !cluster
-            .cascade_intent("room", "b")
-            .await
-            .unwrap()
-            .unwrap()
-            .recording_required
+        !liveman::entity::cluster_cascade_intent::Entity::find_by_id((
+            "room".to_string(),
+            "b".to_string(),
+        ))
+        .one(db.get_connection())
+        .await
+        .unwrap()
+        .unwrap()
+        .recording_required
     );
 }
 

@@ -86,8 +86,7 @@ where
 
     let node_client = NodeClient::new(client_req.build().unwrap(), client_probe.build().unwrap());
     let nodes = NodeRegistry::new();
-    let cluster = ClusterState::new(database_service.get_connection().clone())
-        .with_session_route_ttl_secs(cfg.cluster_state.session_route_ttl_secs);
+    let cluster = ClusterState::new(database_service.get_connection().clone());
     let cancel = CancellationToken::new();
 
     for v in cfg.nodes.clone() {
@@ -211,14 +210,12 @@ where
         .fallback(static_handler);
 
     let recorder_leader_task = if cfg.auto_record.enabled || cfg.record_sync.enabled {
-        let lease_ttl_ms = (cfg.cluster_state.leader_lease_ttl_secs.saturating_mul(1000))
-            .min(i64::MAX as u64) as i64;
         let state = app_state.clone();
         let handle = tokio::spawn(crate::service::cluster_state::run_leader_lease_loop(
             app_state.cluster.clone(),
             app_state.cancel.clone(),
             crate::service::cluster_state::RECORDER_LEADER_ROLE,
-            lease_ttl_ms,
+            crate::service::cluster_state::LEADER_LEASE_TTL_MS,
             move |recorder_leader| {
                 let check_handle = tokio::spawn(tick::auto_record_check(
                     state.clone(),

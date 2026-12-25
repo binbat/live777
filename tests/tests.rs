@@ -778,7 +778,6 @@ async fn test_liveman_cluster_state_and_ha_leader_failover() {
         let mut cfg = liveman::config::Config::default();
         cfg.http.listen = listen;
         cfg.database.url = db_url.clone();
-        cfg.cluster_state.leader_lease_ttl_secs = 4;
         cfg.auto_record.enabled = true;
         cfg.auto_record.auto_streams = vec!["*".to_string()];
         cfg.auto_record.tick_ms = tick_ms;
@@ -817,8 +816,8 @@ async fn test_liveman_cluster_state_and_ha_leader_failover() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 
-    let snap_a: serde_json::Value = client
-        .get(format!("http://{addr_a}/api/cluster-state"))
+    let nodes_a: serde_json::Value = client
+        .get(format!("http://{addr_a}/api/nodes/"))
         .send()
         .await
         .unwrap()
@@ -827,8 +826,8 @@ async fn test_liveman_cluster_state_and_ha_leader_failover() {
         .json()
         .await
         .unwrap();
-    assert_eq!(snap_a["sessionRouteCount"], 0);
-    assert_eq!(snap_a["cascadeIntentCount"], 0);
+    assert_eq!(nodes_a.as_array().unwrap().len(), 1);
+    assert_eq!(nodes_a[0]["alias"], "node0");
 
     let listener_b = TcpListener::bind(SocketAddr::new(ip, 0)).await.unwrap();
     let addr_b = listener_b.local_addr().unwrap();
@@ -841,28 +840,28 @@ async fn test_liveman_cluster_state_and_ha_leader_failover() {
         },
     ));
 
-    let snap_b_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let ready_b_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         if let Ok(resp) = client
-            .get(format!("http://{addr_b}/api/cluster-state"))
+            .get(format!("http://{addr_b}/api/nodes/"))
             .send()
             .await
             && resp.status().is_success()
         {
-            let snap_b: serde_json::Value = resp.json().await.unwrap();
-            assert_eq!(snap_b["sessionRouteCount"], 0);
-            assert_eq!(snap_b["cascadeIntentCount"], 0);
+            let nodes_b: serde_json::Value = resp.json().await.unwrap();
+            assert_eq!(nodes_b.as_array().unwrap().len(), 1);
+            assert_eq!(nodes_b[0]["alias"], "node0");
             break;
         }
         assert!(
-            tokio::time::Instant::now() < snap_b_deadline,
-            "replica B did not serve /api/cluster-state"
+            tokio::time::Instant::now() < ready_b_deadline,
+            "replica B did not serve /api/nodes/"
         );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 
     // Graceful shutdown of replica A must release the recorder lease promptly
-    // so replica B takes over well before the 4s lease TTL expires.
+    // so replica B takes over well before the 30s lease TTL expires.
     let _ = stop_a_tx.send(());
     tokio::time::timeout(std::time::Duration::from_secs(5), handle_a)
         .await

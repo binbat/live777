@@ -140,14 +140,6 @@ Response: [200]
 - `503 Service Unavailable`（`no available node`）：匹配的在线节点无剩余 `pub_max` / `sub_max` 容量（含所有节点被设为 `pubMax = 0, subMax = 0` 排空）
 - `404 Not Found`（`resource not exists`）：流或会话路由不存在
 
-### 集群状态生命周期快照
-
-`GET` `/api/cluster-state`
-
-Response: [200] `application/json`
-
-返回 Liveman 共享状态的聚合计数与清理遥测信息（`sessionRouteCount`、`cascadeIntentCount`、`oldestSessionRouteUpdatedAtMs`、`oldestSessionRouteAgeMs`、`lastCleanupStartedAtMs`、`lastSuccessAtMs`、`lastRoutesDeleted`、`cleanupSkippedTotal`、`cleanupFailuresTotal`），不暴露任何会话 ID 或流名称。
-
 ## 多目标级联意图
 
 Liveman 在 `liveman_cascade_intents` 中按 `(stream, destination)` 管理级联目标，使排空中的旧节点与多个显式扇出目标能够安全并存。

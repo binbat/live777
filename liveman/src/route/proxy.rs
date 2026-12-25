@@ -31,7 +31,6 @@ pub fn route() -> Router<AppState> {
         .route(api::path::route::WHIP_WITH_NODE, post(api_whip))
         .route(api::path::route::WHEP_WITH_NODE, post(api_whep))
         .route("/api/nodes/", get(node::index))
-        .route("/api/cluster-state", get(node::cluster_state))
         .route(
             "/api/nodes/{alias}/policy",
             get(node::get_policy)

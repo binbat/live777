@@ -503,19 +503,13 @@ fn cloudflare_groups_by_scope(groups: &[Value]) -> Result<std::collections::Hash
     Ok(indexed)
 }
 pub(crate) fn spawn(s: AppState) -> tokio::task::JoinHandle<()> {
-    let lease_ttl_ms = (s
-        .config
-        .cluster_state
-        .leader_lease_ttl_secs
-        .saturating_mul(1000))
-    .min(i64::MAX as u64) as i64;
     let cluster = s.cluster.clone();
     let cancel = s.cancel.clone();
     tokio::spawn(crate::service::cluster_state::run_leader_lease_loop(
         cluster,
         cancel,
         crate::service::cluster_state::USAGE_LEADER_ROLE,
-        lease_ttl_ms,
+        crate::service::cluster_state::LEADER_LEASE_TTL_MS,
         move |leader| {
             // Node journals are live feeds; poll them on a short cadence.
             let nodes = s.clone();
