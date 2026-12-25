@@ -1,5 +1,14 @@
 use crate::config::Config;
-use crate::event::{Event, SessionStopReason, StreamDeleteReason};
+#[cfg(any(
+    test,
+    feature = "source",
+    feature = "target-whip",
+    feature = "target-rtp",
+    feature = "target-rtsp",
+    feature = "rtsp"
+))]
+use crate::event::SessionStopReason;
+use crate::event::{Event, StreamDeleteReason};
 
 use crate::result::Result;
 
@@ -108,7 +117,7 @@ struct VirtualSubscriber {
 pub struct Manager {
     #[cfg(feature = "usage")]
     pub(crate) usage: Option<Arc<crate::usage::Tracker>>,
-    stream_map: Arc<RwLock<HashMap<String, PeerForward>>>,
+    pub(crate) stream_map: Arc<RwLock<HashMap<String, PeerForward>>>,
     config: ManagerConfig,
     /// Single shared UDP socket every server-side session multiplexes over
     /// (fixed `udp://` port in `[webrtc] ice_addrs`), created once at startup.
@@ -153,17 +162,8 @@ pub struct Manager {
     /// listen ports on reset. std Mutex: every op is O(1) and never held
     /// across an await.
     cable_hubs: Arc<std::sync::Mutex<HashMap<String, Arc<CableHub>>>>,
-    /// Output target registry keyed by `(stream, trimmed url)`: static
-    /// config targets register at startup, runtime API additions
-    /// (`POST /api/targets/{stream}`, live777#473) alongside them. The
-    /// entry's cancel token stops the target's supervisor individually.
-    /// std Mutex: every op is O(1), no lock is ever held across an await.
-    #[cfg(any(
-        feature = "target-whip",
-        feature = "target-rtp",
-        feature = "target-rtsp"
-    ))]
-    targets: Arc<std::sync::Mutex<HashMap<(String, String), crate::target::TargetEntry>>>,
+    #[cfg(feature = "target")]
+    pub(crate) target_manager: crate::stream::target::TargetManager,
     #[cfg(feature = "source")]
     pub source_manager: SourceManager,
     #[cfg(feature = "cascade")]
@@ -324,6 +324,8 @@ impl Manager {
         let source_manager = SourceManager::with_tier_hooks(&config);
         #[cfg(feature = "cascade")]
         let cascade_manager = crate::stream::cascade::CascadeManager::new(cancel.clone());
+        #[cfg(feature = "target")]
+        let target_manager = crate::stream::target::TargetManager::new(cancel.clone());
 
         tokio::spawn(Self::publish_check_tick(
             stream_map.clone(),
@@ -334,6 +336,8 @@ impl Manager {
             source_manager.clone(),
             #[cfg(feature = "cascade")]
             cascade_manager.clone(),
+            #[cfg(feature = "target")]
+            target_manager.clone(),
             cancel.clone(),
         ));
         tokio::spawn(Self::subscribe_check_tick(
@@ -345,6 +349,8 @@ impl Manager {
             source_manager.clone(),
             #[cfg(feature = "cascade")]
             cascade_manager.clone(),
+            #[cfg(feature = "target")]
+            target_manager.clone(),
             cancel.clone(),
         ));
 
@@ -374,12 +380,8 @@ impl Manager {
             on_demand_locks: Default::default(),
             virtual_subscribers,
             cable_hubs,
-            #[cfg(any(
-                feature = "target-whip",
-                feature = "target-rtp",
-                feature = "target-rtsp"
-            ))]
-            targets: Default::default(),
+            #[cfg(feature = "target")]
+            target_manager,
             #[cfg(feature = "source")]
             source_manager,
             #[cfg(feature = "cascade")]
@@ -459,6 +461,7 @@ impl Manager {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn publish_check_tick(
         stream_map: Arc<RwLock<HashMap<String, PeerForward>>>,
         event_sender: broadcast::Sender<Event>,
@@ -466,6 +469,7 @@ impl Manager {
         cable_hubs: Arc<std::sync::Mutex<HashMap<String, Arc<CableHub>>>>,
         #[cfg(feature = "source")] source_manager: SourceManager,
         #[cfg(feature = "cascade")] cascade_manager: crate::stream::cascade::CascadeManager,
+        #[cfg(feature = "target")] target_manager: crate::stream::target::TargetManager,
         cancel: CancellationToken,
     ) {
         loop {
@@ -528,6 +532,8 @@ impl Manager {
                             .lock()
                             .expect("cable hubs lock poisoned")
                             .remove(stream);
+                        #[cfg(feature = "target")]
+                        target_manager.stop_stream(stream);
                         let publish_leave_at =
                             DateTime::from_timestamp_millis(forward_info.publish_leave_at)
                                 .unwrap()
@@ -549,6 +555,7 @@ impl Manager {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn subscribe_check_tick(
         stream_map: Arc<RwLock<HashMap<String, PeerForward>>>,
         event_sender: broadcast::Sender<Event>,
@@ -556,6 +563,7 @@ impl Manager {
         cable_hubs: Arc<std::sync::Mutex<HashMap<String, Arc<CableHub>>>>,
         #[cfg(feature = "source")] source_manager: SourceManager,
         #[cfg(feature = "cascade")] cascade_manager: crate::stream::cascade::CascadeManager,
+        #[cfg(feature = "target")] target_manager: crate::stream::target::TargetManager,
         cancel: CancellationToken,
     ) {
         loop {
@@ -646,6 +654,8 @@ impl Manager {
                         .lock()
                         .expect("cable hubs lock poisoned")
                         .remove(stream);
+                    #[cfg(feature = "target")]
+                    target_manager.stop_stream(stream);
                     let reason = if orphaned {
                         StreamDeleteReason::Orphaned
                     } else {
@@ -736,7 +746,11 @@ impl Manager {
     /// Whether `stream` currently has a live publisher session (a real WHIP
     /// publisher or a source bridge's virtual one). Drives the target
     /// supervisors' media-driven start/stop.
-    #[cfg(feature = "target")]
+    #[cfg(any(
+        feature = "target-whip",
+        feature = "target-rtp",
+        feature = "target-rtsp"
+    ))]
     pub async fn has_publisher(&self, stream: &str) -> bool {
         self.info(vec![stream.to_string()])
             .await
@@ -747,7 +761,17 @@ impl Manager {
     /// Whether `stream` is a provisioned stream with `on_demand = true`.
     /// Drives the recorder's publish-triggered recording for such streams,
     /// and the target supervisor's on-demand source kick.
-    #[cfg(any(feature = "recorder", all(feature = "source", feature = "target")))]
+    #[cfg(any(
+        feature = "recorder",
+        all(
+            feature = "source",
+            any(
+                feature = "target-whip",
+                feature = "target-rtp",
+                feature = "target-rtsp"
+            )
+        )
+    ))]
     pub fn is_on_demand_stream(&self, stream: &str) -> bool {
         self.config
             .stream
@@ -880,6 +904,8 @@ impl Manager {
                 .lock()
                 .expect("cable hubs lock poisoned")
                 .remove(stream);
+            #[cfg(feature = "target")]
+            self.target_manager.stop_stream(stream);
             self.do_stream_delete(stream.to_string()).await;
             info!("remove stream : {}", stream);
         }
@@ -1321,7 +1347,13 @@ impl Manager {
     /// the stream's outbound totals and the Prometheus `direction="out"`
     /// counters. The counter outlives individual send epochs, so a target's
     /// reported bytes accumulate across rebuilds.
-    #[cfg_attr(not(any(feature = "target", feature = "rtsp")), allow(dead_code))]
+    #[cfg(any(
+        test,
+        feature = "target-whip",
+        feature = "target-rtp",
+        feature = "target-rtsp",
+        feature = "rtsp"
+    ))]
     pub(crate) async fn add_virtual_subscriber(
         &self,
         stream: &str,
@@ -1350,19 +1382,34 @@ impl Manager {
         });
         stats
     }
-    /// Remove a virtual subscriber previously added with
-    /// [`Manager::add_virtual_subscriber`]. Idempotent: unknown ids are a
-    /// no-op, mirroring `remove_subscribe`. The consumer's media counter is
-    /// detached from the forward, folding its un-sampled tail into the
-    /// stream's outbound totals.
-    #[cfg_attr(not(any(feature = "target", feature = "rtsp")), allow(dead_code))]
-    pub(crate) async fn remove_virtual_subscriber(&self, stream: &str, id: &str) {
+    /// Remove the matching virtual-subscriber instance previously added with
+    /// [`Manager::add_virtual_subscriber`]. Idempotent: unknown ids and stale
+    /// instances are a no-op, mirroring `remove_subscribe`. The consumer's
+    /// media counter is detached from the forward only if it is still the
+    /// registered instance, folding its un-sampled tail into the stream's
+    /// outbound totals.
+    #[cfg(any(
+        test,
+        feature = "target-whip",
+        feature = "target-rtp",
+        feature = "target-rtsp",
+        feature = "rtsp"
+    ))]
+    pub(crate) async fn remove_virtual_subscriber(
+        &self,
+        stream: &str,
+        id: &str,
+        stats: &Arc<crate::forward::stats::MediaStats>,
+    ) {
         {
             let mut all = self.virtual_subscribers.write().await;
             let Some(entries) = all.get_mut(stream) else {
                 return;
             };
-            let Some(pos) = entries.iter().position(|s| s.id == id) else {
+            let Some(pos) = entries
+                .iter()
+                .position(|s| s.id == id && Arc::ptr_eq(&s.stats, stats))
+            else {
                 return;
             };
             entries.remove(pos);
@@ -1374,14 +1421,9 @@ impl Manager {
         // fold keeps the stream total monotonic). Only the tap-capable
         // features carry a live forward lookup; without them no tap was
         // ever registered.
-        #[cfg(any(
-            feature = "rtsp",
-            feature = "recorder",
-            feature = "target-rtp",
-            feature = "target-rtsp"
-        ))]
+        #[cfg(any(feature = "target-rtp", feature = "target-rtsp"))]
         if let Some(forward) = self.get_forward(stream).await {
-            forward.remove_tap_stats(id).await;
+            forward.remove_tap_stats(stats).await;
         }
         metrics::SUBSCRIBE.dec();
         let _ = self.event_sender.send(Event::SubscribeStopped {
@@ -1588,87 +1630,6 @@ impl Manager {
         self.cancel.clone()
     }
 
-    /// Register a target; `false` when the `(stream, url)` pair is taken.
-    #[cfg(any(
-        feature = "target-whip",
-        feature = "target-rtp",
-        feature = "target-rtsp"
-    ))]
-    pub(crate) fn register_target(
-        &self,
-        key: (String, String),
-        entry: crate::target::TargetEntry,
-    ) -> bool {
-        self.targets
-            .lock()
-            .expect("target registry lock poisoned")
-            .insert(key, entry)
-            .is_none()
-    }
-
-    /// Drop a target's registry entry (its supervisor has exited).
-    #[cfg(any(
-        feature = "target-whip",
-        feature = "target-rtp",
-        feature = "target-rtsp"
-    ))]
-    pub(crate) fn unregister_target(&self, key: &(String, String)) {
-        self.targets
-            .lock()
-            .expect("target registry lock poisoned")
-            .remove(key);
-    }
-
-    /// Every registered output target as `(stream, config, origin)`, sorted
-    /// by stream then URL for a deterministic API response.
-    #[cfg(any(
-        feature = "target-whip",
-        feature = "target-rtp",
-        feature = "target-rtsp"
-    ))]
-    pub(crate) fn list_targets(
-        &self,
-    ) -> Vec<(
-        String,
-        crate::config::TargetConfig,
-        crate::target::TargetOrigin,
-    )> {
-        let mut targets: Vec<_> = self
-            .targets
-            .lock()
-            .expect("target registry lock poisoned")
-            .iter()
-            .map(|((stream, _), entry)| (stream.clone(), entry.config.clone(), entry.origin))
-            .collect();
-        targets.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.url.cmp(&b.1.url)));
-        targets
-    }
-
-    /// Remove a *runtime* target's registry entry; cancelling the returned
-    /// entry's token stops its supervisor. Config-owned targets stay
-    /// registered.
-    #[cfg(any(
-        feature = "target-whip",
-        feature = "target-rtp",
-        feature = "target-rtsp"
-    ))]
-    pub(crate) fn remove_runtime_target(
-        &self,
-        stream: &str,
-        url: &str,
-    ) -> std::result::Result<crate::target::TargetEntry, crate::target::RemoveTargetError> {
-        use crate::target::{RemoveTargetError, TargetOrigin};
-        let key = (stream.to_string(), url.trim().to_string());
-        let mut targets = self.targets.lock().expect("target registry lock poisoned");
-        match targets.get(&key) {
-            None => Err(RemoveTargetError::NotFound),
-            Some(entry) if entry.origin == TargetOrigin::Config => {
-                Err(RemoveTargetError::ConfigOwned)
-            }
-            Some(_) => Ok(targets.remove(&key).expect("entry checked above")),
-        }
-    }
-
     async fn do_snapshot(
         stream_map: &Arc<RwLock<HashMap<String, PeerForward>>>,
         stream_cfg: &crate::config::StreamConfig,
@@ -1710,7 +1671,10 @@ impl Manager {
         &self,
         streams: Vec<String>,
     ) -> Result<tokio::sync::mpsc::Receiver<Vec<api::response::Stream>>> {
-        let (send, recv) = tokio::sync::mpsc::channel(64);
+        // A newer full snapshot supersedes older ones. Keep a single item of
+        // backpressure so a slow dashboard or Liveman replica cannot accumulate
+        // a queue of obsolete full snapshots.
+        let (send, recv) = tokio::sync::mpsc::channel(1);
         let mut event_recv = self.event_sender.subscribe();
         let stream_map = self.stream_map.clone();
         let stream_cfg = self.config.stream.clone();
@@ -1725,6 +1689,7 @@ impl Manager {
             // idle server sends nothing.
             let mut last_payload: Option<String> = None;
 
+            #[allow(clippy::too_many_arguments)]
             async fn send_snapshot(
                 stream_map: &Arc<RwLock<HashMap<String, PeerForward>>>,
                 stream_cfg: &crate::config::StreamConfig,
@@ -1732,21 +1697,47 @@ impl Manager {
                 streams: &[String],
                 last_payload: &mut Option<String>,
                 send: &tokio::sync::mpsc::Sender<Vec<api::response::Stream>>,
+                event_recv: &mut broadcast::Receiver<Event>,
+                stats_version: &mut watch::Receiver<u64>,
+                cancel: &CancellationToken,
             ) -> bool {
+                let permit = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return false,
+                    permit = send.reserve() => match permit {
+                        Ok(permit) => permit,
+                        Err(_) => return false,
+                    },
+                };
+                // Drain events and stats ticks queued while waiting for a slow
+                // consumer so they fold into this single snapshot.
+                let mut events_closed = false;
+                loop {
+                    match event_recv.try_recv() {
+                        Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+                        Err(broadcast::error::TryRecvError::Empty) => break,
+                        Err(broadcast::error::TryRecvError::Closed) => {
+                            events_closed = true;
+                            break;
+                        }
+                    }
+                }
+                let _ = stats_version.borrow_and_update();
                 let infos =
                     Manager::do_snapshot(stream_map, stream_cfg, virtual_subscribers, streams)
                         .await;
                 let Ok(payload) = serde_json::to_string(&infos) else {
                     // Plain-data structs cannot realistically fail to
                     // serialize; keep the stream alive if they ever do.
-                    return true;
+                    return !events_closed;
                 };
                 if last_payload.as_deref() == Some(payload.as_str()) {
-                    return true;
+                    return !events_closed;
                 }
                 trace!("sse send snapshot with {} streams", infos.len());
                 *last_payload = Some(payload);
-                send.send(infos).await.is_ok()
+                permit.send(infos);
+                !events_closed
             }
 
             // Send an initial snapshot so the consumer has current state immediately.
@@ -1757,6 +1748,9 @@ impl Manager {
                 &streams,
                 &mut last_payload,
                 &send,
+                &mut event_recv,
+                &mut stats_version,
+                &cancel,
             )
             .await
             {
@@ -1765,18 +1759,53 @@ impl Manager {
 
             loop {
                 tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        break;
+                    }
                     event = event_recv.recv() => {
-                        match event {
+                        let mut relevant = match event {
                             Ok(event) => {
-                                if !(streams.is_empty() || streams.iter().any(|s| s == event.stream())) {
-                                    continue;
-                                }
+                                streams.is_empty() || streams.iter().any(|s| s == event.stream())
                             }
                             // Re-sync unconditionally after dropping events.
-                            Err(broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(broadcast::error::RecvError::Lagged(_)) => true,
                             Err(broadcast::error::RecvError::Closed) => break,
+                        };
+                        let mut events_closed = false;
+                        loop {
+                            match event_recv.try_recv() {
+                                Ok(event) => {
+                                    relevant |= streams.is_empty()
+                                        || streams.iter().any(|s| s == event.stream());
+                                }
+                                Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                                    relevant = true;
+                                }
+                                Err(broadcast::error::TryRecvError::Empty) => break,
+                                Err(broadcast::error::TryRecvError::Closed) => {
+                                    events_closed = true;
+                                    break;
+                                }
+                            }
                         }
-                        if !send_snapshot(&stream_map, &stream_cfg, &virtual_subscribers, &streams, &mut last_payload, &send).await {
+                        if relevant
+                            && !send_snapshot(
+                                &stream_map,
+                                &stream_cfg,
+                                &virtual_subscribers,
+                                &streams,
+                                &mut last_payload,
+                                &send,
+                                &mut event_recv,
+                                &mut stats_version,
+                                &cancel,
+                            )
+                            .await
+                        {
+                            break;
+                        }
+                        if events_closed {
                             break;
                         }
                     }
@@ -1789,12 +1818,21 @@ impl Manager {
                         if result.is_err() {
                             break;
                         }
-                        if !send_snapshot(&stream_map, &stream_cfg, &virtual_subscribers, &streams, &mut last_payload, &send).await {
+                        if !send_snapshot(
+                            &stream_map,
+                            &stream_cfg,
+                            &virtual_subscribers,
+                            &streams,
+                            &mut last_payload,
+                            &send,
+                            &mut event_recv,
+                            &mut stats_version,
+                            &cancel,
+                        )
+                        .await
+                        {
                             break;
                         }
-                    }
-                    _ = cancel.cancelled() => {
-                        break;
                     }
                 }
             }
@@ -2685,7 +2723,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let manager = Manager::new(Config::default(), cancel.clone()).await;
         manager.stream_create("cam".to_string()).await.unwrap();
-        manager
+        let stats = manager
             .add_virtual_subscriber("cam", "virtual-target-rtp-230.1.1.2:1720".to_string())
             .await;
 
@@ -2707,6 +2745,16 @@ mod tests {
                 .sessions
                 .iter()
                 .any(|s| s.id == "virtual-target-rtp-230.1.1.2:1720")
+        );
+
+        manager
+            .remove_virtual_subscriber("cam", "virtual-target-rtp-230.1.1.2:1720", &stats)
+            .await;
+        assert!(
+            manager.info(vec!["cam".to_string()]).await[0]
+                .subscribe
+                .sessions
+                .is_empty()
         );
 
         cancel.cancel();
@@ -2911,7 +2959,7 @@ mod tests {
             // A target supervisor registers at startup, then kicks the
             // sources (its standing demand).
             let virtual_id = "virtual-target-rtp-230.1.1.2:1720".to_string();
-            manager
+            let virtual_stats = manager
                 .add_virtual_subscriber("od", virtual_id.clone())
                 .await;
             manager.ensure_on_demand_source("od").await.unwrap();
@@ -2964,7 +3012,9 @@ mod tests {
 
             // The consumer goes away: the close-after timer is re-armed and
             // stops the now-idle sources.
-            manager.remove_virtual_subscriber("od", &virtual_id).await;
+            manager
+                .remove_virtual_subscriber("od", &virtual_id, &virtual_stats)
+                .await;
             let infos = manager.info(vec!["od".to_string()]).await;
             assert!(
                 !infos[0]
@@ -2981,7 +3031,9 @@ mod tests {
             );
 
             // Removal is idempotent.
-            manager.remove_virtual_subscriber("od", &virtual_id).await;
+            manager
+                .remove_virtual_subscriber("od", &virtual_id, &virtual_stats)
+                .await;
 
             cancel.cancel();
             let _ = std::fs::remove_file(&sdp_path);
@@ -3275,5 +3327,65 @@ mod tests {
             Manager::cable_send_error("s", "l", &Error::ErrClosedPipe),
             AppError::InternalServerError(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn slow_sse_consumer_coalesces_event_burst_to_latest_snapshot() {
+        let cancel = CancellationToken::new();
+        let manager = Manager::new(Config::default(), cancel.clone()).await;
+        let mut snapshots = manager.sse_handler(vec![]).await.unwrap();
+
+        let initial = timeout(Duration::from_secs(5), snapshots.recv())
+            .await
+            .expect("initial snapshot timed out")
+            .expect("sse channel closed early");
+        assert!(initial.is_empty());
+
+        for index in 0..80 {
+            manager
+                .stream_create(format!("burst-{index:03}"))
+                .await
+                .unwrap();
+        }
+
+        let mut latest_seen = false;
+        for _ in 0..3 {
+            let snapshot = timeout(Duration::from_secs(5), snapshots.recv())
+                .await
+                .expect("coalesced snapshot timed out")
+                .expect("sse channel closed early");
+            if snapshot.len() == 80 {
+                latest_seen = true;
+                break;
+            }
+        }
+        assert!(
+            latest_seen,
+            "slow SSE consumer did not coalesce burst to latest 80-stream snapshot"
+        );
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn sse_handler_exits_promptly_on_cancel_when_consumer_stalled() {
+        let cancel = CancellationToken::new();
+        let manager = Manager::new(Config::default(), cancel.clone()).await;
+        let mut snapshots = manager.sse_handler(vec![]).await.unwrap();
+
+        // Leave the initial snapshot unread in the channel(1) buffer and
+        // trigger a lifecycle event so the producer waits on send.reserve().
+        manager.stream_create("stalled".to_string()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        cancel.cancel();
+
+        let first = timeout(Duration::from_secs(1), snapshots.recv())
+            .await
+            .expect("initial snapshot timed out");
+        assert!(first.is_some());
+        let closed = timeout(Duration::from_secs(1), snapshots.recv())
+            .await
+            .expect("sse_handler stalled on cancel");
+        assert!(closed.is_none());
     }
 }

@@ -118,7 +118,7 @@ fn validate_rtp_options(dest: &SocketAddr, target: &TargetConfig) -> anyhow::Res
 }
 
 /// The RTP target supervisor; constructed and spawned by
-/// `crate::target::start_target` (static config and runtime API alike).
+/// `super::TargetManager::start` (static config and runtime API alike).
 pub(crate) struct RtpTargetContext {
     manager: Arc<Manager>,
     stream: String,
@@ -167,6 +167,9 @@ impl RtpTargetContext {
     }
 
     pub(crate) async fn run(self) {
+        if self.cancel.is_cancelled() {
+            return;
+        }
         // Subscribe before the initial snapshot/kick so media transitions
         // happening in between are still observed.
         let mut events = self.manager.subscribe_event();
@@ -198,7 +201,10 @@ impl RtpTargetContext {
         // `subscribe.sessions`, and its returned media counter carries the
         // target's outbound bytes into the stream totals and Prometheus
         // (live777#474).
-        let virtual_id = crate::target::virtual_target_session_id(&format!("rtp://{}", self.dest));
+        if self.cancel.is_cancelled() {
+            return;
+        }
+        let virtual_id = super::virtual_target_session_id(&format!("rtp://{}", self.dest));
         let tap_stats = self
             .manager
             .add_virtual_subscriber(&self.stream, virtual_id.clone())
@@ -210,9 +216,15 @@ impl RtpTargetContext {
         );
 
         loop {
+            if self.cancel.is_cancelled() {
+                break;
+            }
             #[cfg(feature = "source")]
             if standing_demand && !desired && senders.is_none() {
                 if let Err(e) = self.manager.ensure_on_demand_source(&self.stream).await {
+                    if self.cancel.is_cancelled() {
+                        break;
+                    }
                     failures = failures.saturating_add(1);
                     let delay = reconnect_delay(failures);
                     warn!(
@@ -239,6 +251,9 @@ impl RtpTargetContext {
                         failures = 0;
                     }
                     Err(e) => {
+                        if self.cancel.is_cancelled() {
+                            break;
+                        }
                         failures = failures.saturating_add(1);
                         let delay = reconnect_delay(failures);
                         warn!(
@@ -361,7 +376,7 @@ impl RtpTargetContext {
             epoch.cancel();
         }
         self.manager
-            .remove_virtual_subscriber(&self.stream, &virtual_id)
+            .remove_virtual_subscriber(&self.stream, &virtual_id, &tap_stats)
             .await;
         info!(
             "[target] [{}] stopped rtp send to {}",
@@ -390,13 +405,10 @@ impl RtpTargetContext {
 
         // Register the target's counter on every epoch: a stream reset
         // recreates the forward, and only the live forward's tap list is
-        // sampled. Re-registering the same id/counter is idempotent.
-        forward.add_tap_stats(
-            crate::target::virtual_target_session_id(&format!("rtp://{}", self.dest)),
-            tap_stats.clone(),
-        );
+        // sampled. Re-registering the same counter instance is idempotent.
+        forward.add_tap_stats(tap_stats.clone());
 
-        let tracks = forward.wait_for_publish_tracks().await?;
+        let tracks = forward.wait_for_publish_tracks(&self.cancel).await?;
 
         let socket = Arc::new(multicast::sender_socket(
             self.dest,
@@ -1796,7 +1808,7 @@ mod tests {
 
         // The target's session shows the sent bytes, and the stream total
         // matches it exactly (the un-sampled tail bridges the 2 s tick).
-        let virtual_id = crate::target::virtual_target_session_id(&format!("rtp://{dest}"));
+        let virtual_id = super::super::virtual_target_session_id(&format!("rtp://{dest}"));
         let info = manager.info(vec!["cam".to_string()]).await.remove(0);
         let session = info
             .subscribe
@@ -1816,7 +1828,12 @@ mod tests {
 
         // Detaching folds the tail: the session goes away, the stream total
         // keeps the bytes.
-        manager.remove_virtual_subscriber("cam", &virtual_id).await;
+        pump_stop.cancel();
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(5), supervisor)
+            .await
+            .expect("run() must exit when the manager is cancelled")
+            .unwrap();
         let info = manager.info(vec!["cam".to_string()]).await.remove(0);
         assert!(
             info.subscribe.sessions.iter().all(|s| s.id != virtual_id),
@@ -1827,13 +1844,6 @@ mod tests {
             "the folded total must not lose bytes: {:?}",
             info.stats.subscribe
         );
-
-        pump_stop.cancel();
-        cancel.cancel();
-        tokio::time::timeout(Duration::from_secs(5), supervisor)
-            .await
-            .expect("run() must exit when the manager is cancelled")
-            .unwrap();
     }
 
     /// A runtime-added target (the POST /api/targets path, live777#473)
@@ -1880,21 +1890,22 @@ mod tests {
 
         // The publisher predates the target: media must still arrive.
         let url = format!("rtp://{dest}");
-        crate::target::start_runtime_target(&manager, "cam".to_string(), rtp_target(&url))
+        manager
+            .target_manager
+            .start_runtime(&manager, "cam".to_string(), rtp_target(&url))
             .await
             .unwrap();
         recv_idr_stream(&listener, &IDR, 96).await;
 
         // Removing the runtime target cancels its supervisor; the send stops.
-        let entry = manager.remove_runtime_target("cam", &url).unwrap();
-        entry.cancel.cancel();
+        manager.target_manager.remove_runtime("cam", &url).unwrap();
         tokio::time::sleep(Duration::from_millis(500)).await;
         let mut buf = [0u8; 1500];
         let stray =
             tokio::time::timeout(Duration::from_secs(1), listener.recv_from(&mut buf)).await;
         assert!(stray.is_err(), "the removed runtime target kept sending");
         assert!(
-            manager.list_targets().is_empty(),
+            manager.target_manager.list().is_empty(),
             "the removed target must leave the registry"
         );
 
@@ -1985,7 +1996,7 @@ mod tests {
 
         // The supervisor is registered as a virtual subscriber, listed in
         // the API like the source's `virtual-source` publisher.
-        let virtual_id = crate::target::virtual_target_session_id(&format!("rtp://{dest}"));
+        let virtual_id = super::super::virtual_target_session_id(&format!("rtp://{dest}"));
         let infos = manager.info(vec!["od".to_string()]).await;
         assert!(
             infos[0]

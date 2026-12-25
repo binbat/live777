@@ -149,7 +149,7 @@ fn validate_rtsp_options(target: &TargetConfig) -> anyhow::Result<()> {
 }
 
 /// The RTSP target supervisor; constructed and spawned by
-/// `crate::target::start_target` (static config and runtime API alike).
+/// `super::TargetManager::start` (static config and runtime API alike).
 pub(crate) struct RtspTargetContext {
     manager: Arc<Manager>,
     stream: String,
@@ -186,6 +186,9 @@ impl RtspTargetContext {
     }
 
     pub(crate) async fn run(self) {
+        if self.cancel.is_cancelled() {
+            return;
+        }
         // Subscribe before the initial snapshot/kick so media transitions
         // happening in between are still observed.
         let mut events = self.manager.subscribe_event();
@@ -217,7 +220,10 @@ impl RtspTargetContext {
         // would stop the sources every close_after underneath it
         // (live777#481). The registration also lists the target in the
         // stream's `subscribe.sessions`.
-        let virtual_id = crate::target::virtual_target_session_id(&self.display);
+        if self.cancel.is_cancelled() {
+            return;
+        }
+        let virtual_id = super::virtual_target_session_id(&self.display);
         let tap_stats = self
             .manager
             .add_virtual_subscriber(&self.stream, virtual_id.clone())
@@ -231,9 +237,15 @@ impl RtspTargetContext {
         );
 
         loop {
+            if self.cancel.is_cancelled() {
+                break;
+            }
             #[cfg(feature = "source")]
             if standing_demand && !desired && session.is_none() {
                 if let Err(e) = self.manager.ensure_on_demand_source(&self.stream).await {
+                    if self.cancel.is_cancelled() {
+                        break;
+                    }
                     failures = failures.saturating_add(1);
                     let delay = reconnect_delay(failures);
                     warn!(
@@ -260,6 +272,9 @@ impl RtspTargetContext {
                         failures = 0;
                     }
                     Err(e) => {
+                        if self.cancel.is_cancelled() {
+                            break;
+                        }
                         failures = failures.saturating_add(1);
                         let delay = reconnect_delay(failures);
                         warn!(
@@ -354,7 +369,7 @@ impl RtspTargetContext {
             epoch.cancel();
         }
         self.manager
-            .remove_virtual_subscriber(&self.stream, &virtual_id)
+            .remove_virtual_subscriber(&self.stream, &virtual_id, &tap_stats)
             .await;
         info!(
             "[target] [{}] stopped rtsp push to {}",
@@ -379,13 +394,10 @@ impl RtspTargetContext {
 
         // Register the target's counter on every epoch: a stream reset
         // recreates the forward, and only the live forward's tap list is
-        // sampled. Re-registering the same id/counter is idempotent.
-        forward.add_tap_stats(
-            crate::target::virtual_target_session_id(&self.display),
-            tap_stats.clone(),
-        );
+        // sampled. Re-registering the same counter instance is idempotent.
+        forward.add_tap_stats(tap_stats.clone());
 
-        let tracks = forward.wait_for_publish_tracks().await?;
+        let tracks = forward.wait_for_publish_tracks(&self.cancel).await?;
 
         // Select the first RTSP-compatible video and audio track; every
         // other track is ignored. The codec whitelist mirrors the SDP

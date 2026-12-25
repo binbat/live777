@@ -13,7 +13,9 @@ you change behavior documented here, update this file.
 - `src/forward/` — SFU forwarding core (publish, subscribe, channel, track,
   bridge, media, RTCP); see "Forwarding Core" below.
 - `src/stream/` — stream manager, cascade lifecycle manager
-  (`src/stream/cascade.rs`), and source adapters; see "Stream Manager" below.
+  (`src/stream/cascade.rs`), source adapters (`src/stream/source/`), and
+  output target supervisors (`src/stream/target/`); see "Stream Manager"
+  below.
 - `src/event.rs` — typed stream-lifecycle events (`stream_created` …
   `subscribe_stopped` with reasons) on a single manager-wide broadcast bus.
   Consumers must tolerate `broadcast::RecvError::Lagged` by continuing the
@@ -21,8 +23,6 @@ you change behavior documented here, update this file.
 - `src/recorder/` — recording pipeline (fmp4, segmenter, uploader,
   codec-specific writers).
 - `src/hook.rs` — stream-lifecycle hook scripts; see below.
-- `src/target.rs`, `src/target_rtp.rs`, `src/target_rtsp.rs` — static WHIP /
-  RTP / RTSP output targets; see below.
 
 ## Forwarding Core (`src/forward/`)
 
@@ -202,8 +202,8 @@ ones.
 ### Cascade manager (`src/stream/cascade.rs`, `cascade`)
 
 `CascadeManager` lives on `stream::Manager` alongside `SourceManager`,
-`targets`, and `cable_hubs`, owning outbound WHIP/WHEP cascade lifecycle across
-stream epochs:
+`TargetManager`, and `cable_hubs`, owning outbound WHIP/WHEP cascade lifecycle
+across stream epochs:
 
 - `cascade_bearer_headers` normalizes `api::request::Cascade.token` and
   `target-whip` userinfo tokens to `Authorization: Bearer <token>` (accepting
@@ -473,27 +473,38 @@ is switched back. Scripts see argv `<stream> <tier>` and
 on the pre-apply run, the pipeline's actual current values on the
 compensation run.
 
-## Static Output Targets
+## Static Output Targets (`src/stream/target/`)
 
 Targets of every scheme can also be managed at runtime (live777#473):
 `POST /api/targets/{stream}` (JWT scope `x`) adds one, `GET
 /api/targets`/`/api/targets/{stream}` (scope `r`) lists them with their
 `origin` (`config`/`runtime`, URLs credential-redacted), and `DELETE
 /api/targets/{stream}?url=` (scope `x`) removes a runtime target (404
-unknown; config-owned targets are listed but rejected with 409). The
-manager's `(stream, url)` registry (`register_target` /
-`remove_runtime_target` / `list_targets`) owns the lifecycle:
-`target::start_target` is the single spawn path shared by `target::init`
-(static config) and the API, each supervisor gets a per-target child of the
-manager's cancel token, and the registry entry drops when the supervisor
-exits. Runtime targets share all supervisor semantics and do not persist
-across restarts. DC (cables-only) targets are not managed here: their UDP
-bridges belong to the stream's cable hub — `init` skips them (their attach
-runs through `attach_static_endpoints`) and the runtime API rejects them
-with a 400 naming them config-only (a hub-level runtime attach/detach API
+unknown; config-owned targets are listed but rejected with 409).
+`TargetManager` (`src/stream/target/manager.rs`, mirroring `SourceManager`
+and `CascadeManager`) owns the `(stream, trimmed url)` registry with monotonic
+instance IDs (`init_static`, `start_runtime`, `start`, `remove_runtime`,
+`list`, `stop_stream`, `shutdown`): `TargetManager::start` is the single spawn
+path shared by `init_static` and the API, each supervisor gets a per-target
+child of `shutdown_cancel`, and exiting supervisors unregister only if their
+instance ID still matches so a remove + immediate re-add cannot be clobbered.
+Virtual-subscriber and tap-stats removal additionally matches the `MediaStats`
+instance (`tap_stats` stores per-instance `Vec<Arc<MediaStats>>` entries), so
+overlapping same-URL supervisors never clobber or detach each other's counter.
+All three target supervisors check cancellation before registration, loop work,
+and error backoff, and RTP/RTSP targets pass the supervisor cancel token into
+`PeerForward::wait_for_publish_tracks(&self.cancel)`. Runtime registration holds the `stream_map` read lock from the
+existence check through registry insertion; dynamic deletion therefore either
+rejects the late registration or waits for it and stops it via `stop_stream`.
+Provisioned-stream resets leave targets untouched; graceful shutdown drains
+active supervisors within a 2 s budget before cancelling `Manager::cancel`. Runtime targets share all supervisor semantics and do not
+persist across restarts. DC (cables-only) targets are not managed here: their
+UDP bridges belong to the stream's cable hub — `init_static` skips them (their
+attach runs through `attach_static_endpoints`) and the runtime API rejects
+them with a 400 naming them config-only (a hub-level runtime attach/detach API
 is a separate future story).
 
-### WHIP push targets (`src/target.rs`, `target-whip`)
+### WHIP push targets (`src/stream/target/whip.rs`, `target-whip`)
 
 Static WHIP push targets (`[[stream.<name>.targets]]`, declarative
 cascade-push). One supervisor task per target keeps the push media-driven:
@@ -505,10 +516,10 @@ stream is standing demand: the supervisor registers as a virtual subscriber
 (`Manager::add_virtual_subscriber`, id `virtual-target-…`) for its whole
 lifetime so the sources are never idle-stopped underneath it, and (re)starts
 them whenever the stream has neither a publisher nor a push session, paced
-by the same backoff. `target::init` dispatches per target by URL scheme, so
-`whip://`, `rtp://` and `rtsp://` targets mix freely on one stream.
+by the same backoff. `TargetManager::start` dispatches per target by URL
+scheme, so `whip://`, `rtp://` and `rtsp://` targets mix freely on one stream.
 
-### RTP/UDP targets (`src/target_rtp.rs`, `target-rtp`)
+### RTP/UDP targets (`src/stream/target/rtp.rs`, `target-rtp`)
 
 Static RTP/UDP output targets (`rtp://group-or-host:port`), the sender
 counterpart of the SDP-file source: live777 acts as the multicast sender,
@@ -518,7 +529,7 @@ standing-demand semantics) plus per-track send tasks that tap the forward
 track broadcast directly (the recorder / RTSP-server pattern, no subscribe
 session): first video track to the URL port, first audio track to port + 2
 (RTP/AVP convention). Like the RTSP target, the epoch waits for the
-*negotiated* publish track counts (`PeerForward::wait_for_publish_tracks`,
+*negotiated* publish track counts (`PeerForward::wait_for_publish_tracks(&self.cancel)`,
 shared by both media targets, on top of
 `PeerForwardInternal::negotiated_publish_track_counts`) instead of the first
 non-empty snapshot — tracks arrive one `on_track` each after
@@ -544,7 +555,7 @@ cascade). The multicast socket builders are shared in
 `livetwo::transport::multicast` — see
 [livetwo/AGENTS.md](../livetwo/AGENTS.md).
 
-### RTSP push targets (`src/target_rtsp.rs`, `target-rtsp`)
+### RTSP push targets (`src/stream/target/rtsp.rs`, `target-rtsp`)
 
 Static RTSP client-push output targets
 (`rtsp://[user:pass@]host:port/path[?transport=tcp|udp]`), the counterpart
@@ -558,7 +569,7 @@ from the forward's track codecs in the shape of the RTSP server's DESCRIBE
 (`a=control:` per media, which the client session derives the SETUP URLs
 from). `PublishStarted` fires at negotiation time while tracks arrive one
 `on_track` each, so the epoch waits for the *negotiated* track counts
-(`PeerForward::wait_for_publish_tracks`, shared with the RTP target) instead
+(`PeerForward::wait_for_publish_tracks(&self.cancel)`, shared with the RTP target) instead
 of the first non-empty snapshot — an AV publisher whose audio track lands
 first would otherwise announce audio-only. UDP is the default transport
 (`?transport=tcp` selects interleaved, mirroring whepfrom); UDP senders bind

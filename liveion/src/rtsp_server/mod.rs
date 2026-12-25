@@ -332,7 +332,7 @@ impl rtsp::server::SessionHandler for RtspHandler {
                         "virtual-rtsp-pull-{}",
                         PULL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                     );
-                    manager
+                    let virtual_stats = manager
                         .add_virtual_subscriber(&stream_id, pull_id.clone())
                         .await;
                     // The safety-net timer may have stopped the source
@@ -341,14 +341,14 @@ impl rtsp::server::SessionHandler for RtspHandler {
                     // before tapping its tracks.
                     if let Err(e) = manager.ensure_on_demand_source(&stream_id).await {
                         manager
-                            .remove_virtual_subscriber(&stream_id, &pull_id)
+                            .remove_virtual_subscriber(&stream_id, &pull_id, &virtual_stats)
                             .await;
                         return Err(anyhow!("on-demand source not ready: {e:?}"));
                     }
                     tokio::spawn(async move {
                         detach_cancel.cancelled().await;
                         manager
-                            .remove_virtual_subscriber(&stream_id, &pull_id)
+                            .remove_virtual_subscriber(&stream_id, &pull_id, &virtual_stats)
                             .await;
                     });
                 }

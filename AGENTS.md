@@ -256,10 +256,10 @@ clients via Link headers).
   stream, source, recorder, info, sdp, target).
 - `liveion/src/forward/` — SFU forwarding core (media stats, RTCP metrics,
   DataChannel cables).
-- `liveion/src/stream/` — stream manager + source adapters (provisioned
-  streams, on-demand lifecycle, bitrate tiers, Wayland compositor).
-- `liveion/src/target*.rs` — WHIP/RTP/RTSP output targets (static config
-  plus the runtime `/api/targets` management API).
+- `liveion/src/stream/` — stream manager, cascade lifecycle manager, source
+  adapters, and WHIP/RTP/RTSP output targets (`stream/target/`; provisioned
+  streams, on-demand lifecycle, bitrate tiers, Wayland compositor, runtime
+  `/api/targets` management API).
 - `liveion/src/event.rs`, `src/recorder/`, `src/hook.rs` — lifecycle event
   bus, recording pipeline, hook scripts.
 
