@@ -1089,6 +1089,70 @@ on_demand = false
     }
 
     #[test]
+    fn overrides_webrtc_ice_external_ips_and_type() {
+        let cfg = apply(
+            base_config(),
+            &[
+                (
+                    "LIVE777__WEBRTC__ICE_EXTERNAL_IPS",
+                    r#"["1.1.1.1 / 10.6.0.4", "2001:db8::10"]"#,
+                ),
+                ("LIVE777__WEBRTC__ICE_EXTERNAL_IP_TYPE", "srflx"),
+                ("LIVE777__WEBRTC__ICE_LITE", "false"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.webrtc.ice_external_ips,
+            vec!["1.1.1.1 / 10.6.0.4".to_string(), "2001:db8::10".to_string()]
+        );
+        assert_eq!(
+            cfg.webrtc.ice_external_ip_type,
+            api::webrtc::IceExternalIpType::Srflx
+        );
+        assert!(!cfg.webrtc.ice_lite);
+        cfg.validate().unwrap();
+
+        let indexed = apply(
+            base_config(),
+            &[
+                ("LIVE777__WEBRTC__ICE_EXTERNAL_IPS__0", "203.0.113.10"),
+                ("LIVE777__WEBRTC__ICE_EXTERNAL_IPS__1", "2001:db8::10"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            indexed.webrtc.ice_external_ips,
+            vec!["203.0.113.10".to_string(), "2001:db8::10".to_string()]
+        );
+        assert_eq!(
+            indexed.webrtc.ice_external_ip_type,
+            api::webrtc::IceExternalIpType::Host
+        );
+        indexed.validate().unwrap();
+
+        let srflx_with_lite = apply(
+            base_config(),
+            &[
+                ("LIVE777__WEBRTC__ICE_EXTERNAL_IPS", r#"["203.0.113.10"]"#),
+                ("LIVE777__WEBRTC__ICE_EXTERNAL_IP_TYPE", "srflx"),
+            ],
+        )
+        .unwrap();
+        assert!(srflx_with_lite.webrtc.ice_lite);
+        let err = srflx_with_lite.validate().unwrap_err().to_string();
+        assert!(err.contains("ice_lite = false"), "unexpected error: {err}");
+
+        assert!(
+            apply(
+                base_config(),
+                &[("LIVE777__WEBRTC__ICE_EXTERNAL_IP_TYPE", "relay")],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn strict_integer_parsing() {
         for raw in ["1.5", "1e3", " 60 ", "60 "] {
             let error = apply(

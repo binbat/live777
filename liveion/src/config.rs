@@ -136,7 +136,12 @@ pub struct WebRtc {
     pub ice_lite: bool,
     /// External 1:1 NAT IP mappings (e.g. cloud EIPs) passed to
     /// `SettingEngineBuilder::with_nat_1to1_ips`, formatted as
-    /// `<external-ip>` or `<external-ip>/<local-ip>`.
+    /// `<external-ip>` or `<external-ip>/<local-ip>`. Applies to both
+    /// server-side WHIP/WHEP sessions and outgoing cascade legs. In `"host"`
+    /// mode matching local addresses (including loopback and other interfaces
+    /// under wildcard `<external-ip>`) are replaced everywhere, so peers on an
+    /// internal network must hairpin via NAT; prefer `<external-ip>/<local-ip>`
+    /// or `"srflx"` for mixed internal/external reachability.
     #[serde(default)]
     pub ice_external_ips: Vec<String>,
     /// ICE candidate type emitted for `ice_external_ips` (`"host"` or `"srflx"`).

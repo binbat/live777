@@ -807,3 +807,137 @@ async fn test_liveion_cascade_pushes_between_udp_mux_nodes() {
     ct.cancel();
     let _ = publisher.close().await;
 }
+
+/// Fixed `udp://` and `tcp://` mux ports in `[webrtc] ice_addrs` combined with
+/// `ice_external_ips` rewrite host candidates to the external IP while keeping
+/// the shared mux ports on the real `liveion::serve` path.
+#[tokio::test]
+async fn test_liveion_nat_1to1_udp_and_tcp_mux() {
+    init_tracing();
+
+    let udp_mux_port = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let tcp_mux_port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+
+    let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let mut cfg = liveion::config::Config::default();
+    cfg.webrtc.ice_addrs = vec![
+        format!("udp://127.0.0.1:{udp_mux_port}"),
+        format!("tcp://127.0.0.1:{tcp_mux_port}"),
+    ];
+    cfg.webrtc.ice_external_ips = vec!["203.0.113.10/127.0.0.1".to_string()];
+    cfg.webrtc.ice_external_ip_type = api::webrtc::IceExternalIpType::Host;
+    cfg.validate().unwrap();
+
+    let listener = TcpListener::bind(SocketAddr::new(ip, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_cancel = CancellationToken::new();
+    let shutdown = server_cancel.clone();
+    let server = tokio::spawn(liveion::serve(cfg, listener, async move {
+        shutdown.cancelled().await;
+    }));
+
+    let mut media_engine = MediaEngine::default();
+    media_engine.register_default_codecs().unwrap();
+    let gather_complete = Arc::new(Notify::new());
+    let offer_peer: Arc<dyn PeerConnection> = Arc::new(
+        PeerConnectionBuilder::new()
+            .with_media_engine(media_engine)
+            .with_handler(Arc::new(GatherCompleteHandler(gather_complete.clone())))
+            .with_udp_addrs(vec!["127.0.0.1:0".parse::<SocketAddr>().unwrap()])
+            .with_configuration(RTCConfigurationBuilder::new().build())
+            .build()
+            .await
+            .unwrap(),
+    );
+    let track: Arc<dyn TrackLocal> = Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
+        "nat-1to1-mux".to_owned(),
+        "video".to_owned(),
+        "video".to_owned(),
+        RtpCodecKind::Video,
+        vec![
+            RTCRtpEncodingParameters::default()
+                .with_rtp_coding_parameters(RTCRtpCodingParameters::default().with_ssrc(0x1234))
+                .with_codec(
+                    RTCRtpCodec::default()
+                        .with_mime_type("video/H264".to_owned())
+                        .with_clock_rate(90_000)
+                        .with_channels(0)
+                        .with_sdp_fmtp_line(String::new())
+                        .with_rtcp_feedback(Vec::new()),
+                ),
+        ],
+    )));
+    offer_peer.add_track(track).await.unwrap();
+    let offer = offer_peer.create_offer(None).await.unwrap();
+    offer_peer.set_local_description(offer).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), gather_complete.notified())
+        .await
+        .expect("offer ICE gathering timed out");
+    let offer_sdp = offer_peer.local_description().await.unwrap().sdp;
+
+    let res = reqwest::Client::new()
+        .post(format!("http://{addr}{}", api::path::whip("-")))
+        .header(http::header::CONTENT_TYPE, "application/sdp")
+        .body(offer_sdp)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(http::StatusCode::CREATED, res.status());
+    let answer = res.text().await.unwrap();
+
+    let candidates = candidate_lines(&answer);
+    let expected_udp_port = udp_mux_port.to_string();
+    let expected_tcp_port = tcp_mux_port.to_string();
+
+    let udp_host: Vec<_> = candidates
+        .iter()
+        .filter(|parts| parts.get(2) == Some(&"udp") && parts.get(7) == Some(&"host"))
+        .collect();
+    assert!(
+        !udp_host.is_empty()
+            && udp_host
+                .iter()
+                .all(|parts| parts.get(4) == Some(&"203.0.113.10")
+                    && parts.get(5) == Some(&expected_udp_port.as_str())),
+        "every UDP host candidate must use external IP and shared mux port {udp_mux_port}:\n{answer}"
+    );
+
+    let tcp_host: Vec<_> = candidates
+        .iter()
+        .filter(|parts| {
+            parts.get(2) == Some(&"tcp")
+                && parts.get(7) == Some(&"host")
+                && parts.windows(2).any(|w| w == ["tcptype", "passive"])
+        })
+        .collect();
+    assert!(
+        !tcp_host.is_empty()
+            && tcp_host
+                .iter()
+                .all(|parts| parts.get(4) == Some(&"203.0.113.10")
+                    && parts.get(5) == Some(&expected_tcp_port.as_str())),
+        "every passive TCP host candidate must use external IP and shared mux port {tcp_mux_port}:\n{answer}"
+    );
+
+    assert!(
+        candidates
+            .iter()
+            .all(|parts| parts.get(4) != Some(&"127.0.0.1")),
+        "no unmapped 127.0.0.1 candidate should remain in answer:\n{answer}"
+    );
+
+    offer_peer.close().await.unwrap();
+    server_cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .expect("liveion server shutdown timed out")
+        .unwrap();
+}

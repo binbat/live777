@@ -69,6 +69,13 @@ ice_addrs = ["udp://auto"]
 # - "srflx": keep local `typ host` candidates and append UDP `typ srflx`
 #   candidates (requires `ice_lite = false` and at least one `udp://` entry in `ice_addrs`).
 # ice_external_ip_type = "host"
+#
+# Scope: applied to both server-side WHIP/WHEP sessions and outgoing cascade
+# sessions (WHIP push / WHEP pull). In "host" mode a matching local address is
+# replaced everywhere — including loopback and LAN/VPC interfaces under wildcard
+# `<external-ip>` — so internal peers (or loopback clients) must hairpin through
+# NAT. Prefer `<external-ip>/<local-ip>` for specific public interfaces or
+# "srflx" when internal clients also connect directly over private IPs.
 
 [stream]
 

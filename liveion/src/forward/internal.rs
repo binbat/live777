@@ -1161,6 +1161,7 @@ impl PeerForwardInternal {
         if !network_types.is_empty() {
             builder = builder.with_network_types(network_types);
         }
+        // Intentionally applies to both server-facing and outgoing cascade legs.
         if !self.ice.ice_external_ips.is_empty() {
             let candidate_type = match self.ice.ice_external_ip_type {
                 api::webrtc::IceExternalIpType::Host => RTCIceCandidateType::Host,
