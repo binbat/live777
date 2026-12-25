@@ -698,9 +698,8 @@ impl Storage {
             let was_online = node.online;
             node.online = true;
             node.last_seen_at = Some(now_millis());
-            if node.snapshot_received_at.is_some() {
-                node.snapshot_received_at = Some(Instant::now());
-            }
+            // Keepalive proves connectivity, not snapshot freshness; only an
+            // applied stream snapshot may advance snapshot_received_at.
             need_info = !was_online && node.info_fetched_at.is_none();
         }
         if need_info {
@@ -980,6 +979,37 @@ mod tests {
 
         storage.node_set_online("node-a", false, None);
         assert!(storage.authoritative_session_snapshots().is_empty());
+    }
+
+    #[tokio::test]
+    async fn keepalive_does_not_refresh_authoritative_snapshot_age() {
+        let storage = Storage::new(reqwest::Client::new());
+        storage.get_map_nodes_mut().write().unwrap().insert(
+            "node-a".into(),
+            Node::new(
+                String::new(),
+                NodeKind::Static,
+                "http://127.0.0.1:7780".into(),
+                UpdateMode::Sse,
+            ),
+        );
+        storage.node_set_online("node-a", true, None);
+        storage.update_snapshot("node-a", Vec::new()).await.unwrap();
+        let snapshot_received_at = Instant::now() - Duration::from_secs(60);
+        storage
+            .get_map_nodes_mut()
+            .write()
+            .unwrap()
+            .get_mut("node-a")
+            .unwrap()
+            .snapshot_received_at = Some(snapshot_received_at);
+
+        storage.node_touch_keepalive("node-a");
+
+        let node = storage.get_map_nodes().get("node-a").cloned().unwrap();
+        assert_eq!(node.snapshot_received_at, Some(snapshot_received_at));
+        let snapshots = storage.authoritative_session_snapshots();
+        assert!(snapshots[0].2 >= Duration::from_secs(60));
     }
 
     #[tokio::test]
