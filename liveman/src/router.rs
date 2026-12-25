@@ -415,8 +415,23 @@ impl SessionRouter {
         (node.pub_max as i32) - (self.nodes.active_pub_count_excluding(&node.alias, stream) as i32)
     }
 
-    pub(crate) fn select_publish_node(&self, stream: &str) -> Option<NodeHandle> {
-        self.select_publish_node_from(self.nodes.nodes(), stream)
+    pub(crate) async fn select_create_stream_node(
+        &self,
+        stream: &str,
+        requested_nodes: &[String],
+    ) -> Result<NodeHandle> {
+        self.nodes.ensure_poll_fresh(&self.client).await;
+        self.validate_query_nodes(requested_nodes).await?;
+        crate::sync_node_policies(&self.cluster, &self.nodes).await;
+        if !self.nodes.stream_hosts(stream).is_empty() {
+            return Err(AppError::ResourceAlreadyExists);
+        }
+        let mut candidates = self.nodes.nodes();
+        if !requested_nodes.is_empty() {
+            candidates.retain(|node| requested_nodes.contains(&node.alias));
+        }
+        self.select_publish_node_from(candidates, stream)
+            .ok_or(AppError::NoAvailableNode)
     }
 
     fn select_publish_node_from(

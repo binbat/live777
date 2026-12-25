@@ -101,24 +101,10 @@ pub async fn create(
     Path(stream_id): Path<String>,
     Query(query): Query<QueryExtract>,
 ) -> Result<Response<String>> {
-    state.nodes.ensure_poll_fresh(&state.node_client).await;
-    if !state.nodes.stream_by_node(&stream_id, &[]).is_empty() {
-        return Err(AppError::ResourceAlreadyExists);
-    }
-    let target = if !query.nodes.is_empty() {
-        state
-            .nodes
-            .nodes()
-            .into_iter()
-            .find(|n| query.nodes.contains(&n.alias))
-            .ok_or(AppError::NoAvailableNode)?
-    } else {
-        crate::sync_node_policies(&state.cluster, &state.nodes).await;
-        state
-            .router
-            .select_publish_node(&stream_id)
-            .ok_or(AppError::NoAvailableNode)?
-    };
+    let target = state
+        .router
+        .select_create_stream_node(&stream_id, &query.nodes)
+        .await?;
     state.node_client.create_stream(&target, &stream_id).await?;
     state.nodes.register_eager_stream(&target.alias, &stream_id);
     Ok(Response::builder()
@@ -617,5 +603,124 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn create_enforces_query_node_errors_online_capacity_and_eager_duplicates() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let created = Arc::new(AtomicUsize::new(0));
+        let created_handler = created.clone();
+        let online_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let online_addr = online_listener.local_addr().unwrap();
+        let online_server = tokio::spawn(async move {
+            axum::serve(
+                online_listener,
+                axum::Router::new().route(
+                    "/api/streams/{stream}",
+                    axum::routing::post(move || {
+                        let count = created_handler.clone();
+                        async move {
+                            count.fetch_add(1, Ordering::SeqCst);
+                            StatusCode::NO_CONTENT
+                        }
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+
+        let db_cfg = crate::config::Database {
+            url: "sqlite::memory:".into(),
+            max_connections: 1,
+            ..Default::default()
+        };
+        let database = DatabaseService::new(&db_cfg).await.unwrap();
+        let cluster = ClusterState::new(database.connection.clone());
+        let nodes = NodeRegistry::new();
+        nodes.upsert_node("a-offline".into(), test_node("http://127.0.0.1:9".into()));
+        nodes.set_online("a-offline", false, None);
+        nodes.upsert_node(
+            "b-online".into(),
+            test_node(format!("http://{online_addr}")),
+        );
+        nodes.set_online("b-online", true, None);
+        let state = test_state(nodes, cluster.clone(), database).await;
+
+        let unknown = create(
+            State(state.clone()),
+            Path("room".into()),
+            Query(QueryExtract {
+                nodes: vec!["ghost".into()],
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(unknown, AppError::UnknownNode));
+
+        let offline = create(
+            State(state.clone()),
+            Path("room".into()),
+            Query(QueryExtract {
+                nodes: vec!["a-offline".into()],
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(offline, AppError::NodeUnhealthy));
+
+        let mixed = create(
+            State(state.clone()),
+            Path("room".into()),
+            Query(QueryExtract {
+                nodes: vec!["a-offline".into(), "b-online".into()],
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(mixed.status(), StatusCode::NO_CONTENT);
+        assert_eq!(created.load(Ordering::SeqCst), 1);
+
+        let duplicate = create(
+            State(state.clone()),
+            Path("room".into()),
+            Query(QueryExtract {
+                nodes: vec!["b-online".into()],
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(duplicate, AppError::ResourceAlreadyExists));
+
+        cluster
+            .set_node_policy("b-online", Some(0), Some(0))
+            .await
+            .unwrap();
+        let drained_pinned = create(
+            State(state.clone()),
+            Path("room-2".into()),
+            Query(QueryExtract {
+                nodes: vec!["b-online".into()],
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(drained_pinned, AppError::NoAvailableNode));
+
+        let drained_unpinned = create(
+            State(state),
+            Path("room-2".into()),
+            Query(QueryExtract { nodes: vec![] }),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(drained_unpinned, AppError::NoAvailableNode));
+        assert_eq!(created.load(Ordering::SeqCst), 1);
+
+        online_server.abort();
     }
 }

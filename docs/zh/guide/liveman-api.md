@@ -141,7 +141,7 @@ Response: [200]
 
 ## 显式节点绑定
 
-调用方可通过 `POST /whip/{stream}?nodes={alias}` 与 `POST /whep/{stream}?nodes={alias}`，或直接通过 `POST /api/whip/{alias}/{stream}` 与 `POST /api/whep/{alias}/{stream}` 严格绑定目标节点。Liveman 仅在指定的节点内路由，绝不会静默回退或级联到未指定的节点，并将返回的会话路由持久化到共享数据库（`liveman_session_routes`），使 `PATCH`/`POST`/`DELETE /session/{stream}/{session}`（以及 `DELETE /layer` 不移除会话路由）可跨副本、跨重启工作。错误响应均为 `text/plain`：
+调用方可通过 `POST /whip/{stream}?nodes={alias}`、`POST /whep/{stream}?nodes={alias}` 与 `POST /api/streams/{stream}?nodes={alias}`，或直接通过 `POST /api/whip/{alias}/{stream}` 与 `POST /api/whep/{alias}/{stream}` 严格绑定目标节点。Liveman 仅在指定的节点内路由，绝不会静默回退或级联到未指定的节点，并将返回的会话路由持久化到共享数据库（`liveman_session_routes`），使 `PATCH`/`POST`/`DELETE /session/{stream}/{session}`（以及 `DELETE /layer` 不移除会话路由）可跨副本、跨重启工作。错误响应均为 `text/plain`：
 
 - `422 Unprocessable Entity`（`requested media node does not exist`）：未知节点别名（或 `?nodes=` 中没有任何节点存在）
 - `502 Bad Gateway`（`requested media node is unhealthy` / `upstream node request failed`）：绑定节点离线、上游请求失败或上游 2xx 响应缺少有效 `Location`
@@ -173,7 +173,7 @@ Liveman 在 `liveman_cascade_intents` 中按 `(stream, destination)` 管理级�
 
 `DELETE` `/api/cascades/{stream}/{destination}`
 
-当目标节点当前无活跃或待确认观众时，立即删除该意图并拆除对应级联跳点；若目标节点仍有观众，则仅将 `persistent` 降为 `false`（不刷新需求时间戳），避免中断现有观众，待观众离开后由空闲回收器自然回收。流级 JWT 需要与 `{stream}` 匹配的管理权限（`x`）。响应 `204 No Content`（意图不存在时幂等返回 `204`），未知目标节点返回 `422`。
+当目标节点当前无活跃或待确认观众时，立即删除该意图并拆除对应级联跳点；若目标节点仍有观众，则仅将 `persistent` 降为 `false`，避免中断现有观众，待观众离开后由空闲回收器自然回收。流级 JWT 需要与 `{stream}` 匹配的管理权限（`x`）。响应 `204 No Content`（意图不存在时幂等返回 `204`），未知目标节点返回 `422`。
 
 ## Source
 

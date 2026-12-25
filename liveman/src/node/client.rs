@@ -130,22 +130,32 @@ impl NodeClient {
         Some((info, start.elapsed()))
     }
 
-    pub(crate) async fn create_stream(&self, node: &NodeHandle, stream: &str) -> Result<()> {
+    pub(crate) async fn create_stream(
+        &self,
+        node: &NodeHandle,
+        stream: &str,
+    ) -> crate::result::Result<()> {
         let mut req =
             self.request_client
                 .post(format!("{}{}", node.url, api::path::streams(stream)));
         if !node.token.is_empty() {
             req = req.bearer_auth(&node.token);
         }
-        let resp = req.send().await?;
-        if !resp.status().is_success() {
-            return Err(anyhow!(
-                "node {} create stream failed with {}",
-                node.alias,
-                resp.status()
-            ));
+        let resp = req.send().await.map_err(|_| AppError::RequestProxyError)?;
+        if resp.status().is_success() {
+            return Ok(());
         }
-        Ok(())
+        if resp.status() == StatusCode::CONFLICT {
+            return Err(AppError::ResourceAlreadyExists);
+        }
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        let message = if body.is_empty() {
+            format!("node {} create stream failed with {status}", node.alias)
+        } else {
+            body
+        };
+        Err(AppError::UpstreamError(status, message))
     }
 
     pub(crate) async fn delete_stream(

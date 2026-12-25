@@ -142,7 +142,7 @@ Response: [200] `application/json` — the updated effective policy. Unknown ali
 
 ## Explicit Node Pinning
 
-Callers can pin requests via `POST /whip/{stream}?nodes={alias}` and `POST /whep/{stream}?nodes={alias}`, or directly via `POST /api/whip/{alias}/{stream}` and `POST /api/whep/{alias}/{stream}`. Liveman routes strictly to the requested node(s) without silently falling back or cascading to an unrequested node, and persists returned session routes in the shared database (`liveman_session_routes`) so `PATCH`/`POST`/`DELETE /session/{stream}/{session}` (and `/layer`, which never evicts the session route on `DELETE`) work across replicas and restarts. Errors are returned as `text/plain`:
+Callers can pin requests via `POST /whip/{stream}?nodes={alias}`, `POST /whep/{stream}?nodes={alias}`, and `POST /api/streams/{stream}?nodes={alias}`, or directly via `POST /api/whip/{alias}/{stream}` and `POST /api/whep/{alias}/{stream}`. Liveman routes strictly to the requested node(s) without silently falling back or cascading to an unrequested node, and persists returned session routes in the shared database (`liveman_session_routes`) so `PATCH`/`POST`/`DELETE /session/{stream}/{session}` (and `/layer`, which never evicts the session route on `DELETE`) work across replicas and restarts. Errors are returned as `text/plain`:
 
 - `422 Unprocessable Entity` (`requested media node does not exist`): unknown alias (or none of `?nodes=` match a configured node)
 - `502 Bad Gateway` (`requested media node is unhealthy` / `upstream node request failed`): pinned node is offline, upstream call failed, or upstream 2xx response lacked a valid `Location`
@@ -174,7 +174,7 @@ Request:
 
 `DELETE` `/api/cascades/{stream}/{destination}`
 
-Removes the explicit intent and tears down the hop immediately when the destination node has no active or pending viewers. When viewers are still attached on the destination node, it downgrades `persistent` to `false` without bumping the demand timestamp so current viewers are not interrupted and the idle reaper reclaims the hop once they leave. Requires management scope (`x`) matching `{stream}`. Returns `204 No Content` (idempotent if no intent exists), or plain-text `422` for an unknown destination node.
+Removes the explicit intent and tears down the hop immediately when the destination node has no active or pending viewers. When viewers are still attached on the destination node, it downgrades `persistent` to `false` so current viewers are not interrupted and the idle reaper reclaims the hop once they leave. Requires management scope (`x`) matching `{stream}`. Returns `204 No Content` (idempotent if no intent exists), or plain-text `422` for an unknown destination node.
 
 ## Source
 
