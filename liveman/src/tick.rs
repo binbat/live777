@@ -73,9 +73,9 @@ async fn do_cascade_check(mut state: AppState) -> Result<()> {
         }
     }
 
-    // Hops that exist on the nodes but have no intent (e.g. created before a
-    // liveman restart) are adopted while the destination still has viewers,
-    // and reaped otherwise.
+    // Hops with no current intent are adopted while the destination still has
+    // viewers, and reaped otherwise. A hop superseded by a different current
+    // intent keeps serving its existing viewers and is reaped once they leave.
     for (alias, streams) in nodes.iter() {
         let Some(node) = map_server.get(alias) else {
             continue;
@@ -106,10 +106,18 @@ async fn do_cascade_check(mut state: AppState) -> Result<()> {
                 if form != CascadeUrlForm::Pinned {
                     continue;
                 }
-                if state.storage.cascade_intent_get(&stream).is_some() {
+                let current_intent = state.storage.cascade_intent_get(&stream);
+                if current_intent.as_ref().is_some_and(|intent| {
+                    intent.src.as_str() == alias.as_str()
+                        && intent.dst.as_str() == dst.alias.as_str()
+                }) {
                     continue;
                 }
-                if has_active_viewers(&nodes, &dst.alias, &stream) {
+                let has_viewers = has_active_viewers(&nodes, &dst.alias, &stream);
+                if current_intent.is_some() && has_viewers {
+                    continue;
+                }
+                if current_intent.is_none() && has_viewers {
                     info!(
                         "adopt untracked push cascade: stream {}, {} -> {}",
                         stream, alias, dst.alias
@@ -155,10 +163,18 @@ async fn do_cascade_check(mut state: AppState) -> Result<()> {
                 else {
                     continue;
                 };
-                if state.storage.cascade_intent_get(&stream).is_some() {
+                let current_intent = state.storage.cascade_intent_get(&stream);
+                if current_intent.as_ref().is_some_and(|intent| {
+                    intent.src.as_str() == src.alias.as_str()
+                        && intent.dst.as_str() == alias.as_str()
+                }) {
                     continue;
                 }
-                if has_active_viewers(&nodes, alias, &stream) {
+                let has_viewers = has_active_viewers(&nodes, alias, &stream);
+                if current_intent.is_some() && has_viewers {
+                    continue;
+                }
+                if current_intent.is_none() && has_viewers {
                     info!(
                         "adopt untracked pull cascade: stream {}, {} -> {}",
                         stream, src.alias, alias
@@ -1014,6 +1030,152 @@ mod tests {
         let map_server = HashMap::from([("cloud".to_string(), cloud.clone())]);
         let map_url_server = HashMap::from([(cloud.url.clone(), cloud)]);
         (map_server, map_url_server)
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn replacing_drained_cascade_destination_retains_then_reaps_old_hop() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let deleted = Arc::new(AtomicUsize::new(0));
+        let deleted_handler = deleted.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source_addr = listener.local_addr().unwrap();
+        let source_server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                axum::Router::new().route(
+                    "/session/room/hop-old",
+                    axum::routing::delete(move || {
+                        let deleted = deleted_handler.clone();
+                        async move {
+                            deleted.fetch_add(1, Ordering::SeqCst);
+                            http::StatusCode::NO_CONTENT
+                        }
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+
+        let mut config = crate::config::Config::default();
+        config.database.url = "sqlite::memory:".into();
+        config.database.max_connections = 1;
+        let database = crate::service::database::DatabaseService::new(&config.database)
+            .await
+            .unwrap();
+        let storage = crate::store::Storage::new(reqwest::Client::new());
+        for (alias, url, accepting) in [
+            ("src", format!("http://{source_addr}"), true),
+            ("old", "http://127.0.0.1:9".into(), false),
+            ("new", "http://127.0.0.1:10".into(), true),
+        ] {
+            let mut node = Node::new(
+                String::new(),
+                crate::store::NodeKind::Static,
+                url,
+                crate::config::UpdateMode::Sse,
+            );
+            node.online = true;
+            node.accepting = accepting;
+            node.sub_max = Some(10);
+            storage
+                .get_map_nodes_mut()
+                .write()
+                .unwrap()
+                .insert(alias.into(), node);
+        }
+
+        let session = |id: &str, target_url: Option<String>| api::response::Session {
+            id: id.into(),
+            created_at: 1,
+            leave_at: 0,
+            state: api::response::RTCPeerConnectionState::Connected,
+            cascade: target_url.map(|target_url| api::response::CascadeInfo {
+                source_url: None,
+                target_url: Some(target_url),
+                session_url: None,
+            }),
+            has_data_channel: false,
+            stats: Default::default(),
+        };
+        let source_stream = Stream {
+            id: "room".into(),
+            created_at: 1,
+            publish: api::response::PubSub {
+                leave_at: 0,
+                sessions: vec![session("publisher", None)],
+            },
+            subscribe: api::response::PubSub {
+                leave_at: 0,
+                sessions: vec![session(
+                    "hop-old",
+                    Some("http://liveman/api/whip/old/room".into()),
+                )],
+            },
+            codecs: vec![],
+            provisioned: false,
+            on_demand: false,
+            stats: Default::default(),
+            stats_scope: Default::default(),
+            cables: vec![],
+        };
+        let mut old_stream = source_stream.clone();
+        old_stream.publish.sessions.clear();
+        old_stream.subscribe.sessions = vec![session("viewer-old", None)];
+        storage
+            .update_snapshot("src", vec![source_stream])
+            .await
+            .unwrap();
+        storage.cascade_intent_insert(CascadeIntent::new(
+            "room".into(),
+            "src".into(),
+            "old".into(),
+        ));
+
+        #[cfg(feature = "usage")]
+        let usage = crate::usage::Meter::open(&config.usage, database.connection.clone())
+            .await
+            .unwrap();
+        let state = crate::AppState {
+            #[cfg(feature = "usage")]
+            usage,
+            config,
+            client: reqwest::Client::new(),
+            cluster: crate::service::cluster_state::ClusterState::new(database.connection.clone()),
+            storage,
+            database,
+            cancel: tokio_util::sync::CancellationToken::new(),
+            whep_locks: crate::WhepAdmissionLocks::default(),
+            #[cfg(feature = "recorder")]
+            file_storage: None,
+        };
+
+        let destination = crate::route::cascade::cascade_new_node(
+            state.clone(),
+            vec![state.storage.server_by_alias("src").unwrap()],
+            "room".into(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(destination.alias, "new");
+
+        state
+            .storage
+            .update_snapshot("old", vec![old_stream])
+            .await
+            .unwrap();
+        do_cascade_check(state.clone()).await.unwrap();
+        assert_eq!(deleted.load(Ordering::SeqCst), 0);
+
+        state.storage.update_snapshot("old", vec![]).await.unwrap();
+        do_cascade_check(state).await.unwrap();
+        source_server.abort();
+        assert_eq!(deleted.load(Ordering::SeqCst), 1);
     }
 
     #[test]
