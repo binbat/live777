@@ -97,7 +97,7 @@ async fn delete_source(
     )
     .await?;
     if res.status().is_success() {
-        state.nodes.remove_eager_stream(&alias, &stream);
+        state.nodes.remove_stream(&alias, &stream);
     }
     Ok(res)
 }

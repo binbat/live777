@@ -321,6 +321,47 @@ impl CascadeCoordinator {
         Ok(())
     }
 
+    pub(crate) async fn intents_for_stream(
+        &self,
+        stream: &str,
+    ) -> Result<Vec<crate::service::cluster_state::CascadeIntentRecord>> {
+        Ok(self
+            .inner
+            .cluster
+            .cascade_intents()
+            .await?
+            .into_iter()
+            .filter(|record| record.stream == stream)
+            .collect())
+    }
+
+    pub(crate) async fn restore_intents(
+        &self,
+        records: Vec<crate::service::cluster_state::CascadeIntentRecord>,
+    ) -> Result<()> {
+        for record in records {
+            let updated_at = self
+                .inner
+                .cluster
+                .put_cascade_intent(
+                    &record.stream,
+                    &record.source_node,
+                    &record.destination_node,
+                    Some(record.recording_required),
+                )
+                .await?;
+            self.upsert_local_intent(
+                record.stream,
+                record.source_node,
+                record.destination_node,
+                Some(record.recording_required),
+                updated_at,
+            );
+        }
+        self.inner.notify.notify_one();
+        Ok(())
+    }
+
     pub(crate) fn internal_cascade_token(&self, stream: &str) -> Option<String> {
         if !self.inner.config.auth.secret.is_empty() {
             let now_secs = std::time::SystemTime::now()
@@ -1093,19 +1134,6 @@ impl CascadeCoordinator {
         dst: &NodeHandle,
         stream: &str,
     ) -> Option<HashSet<String>> {
-        let own_streams = self.inner.client.fetch_streams(dst).await.ok()?;
-        let own_hop = own_streams
-            .into_iter()
-            .find(|s| s.id == stream)?
-            .publish
-            .sessions
-            .into_iter()
-            .find(|s| s.state != RTCPeerConnectionState::Closed)?
-            .cascade
-            .and_then(|c| c.session_url)
-            .and_then(|url| hop_session_id(&url))?;
-        let mut hops = HashSet::from([own_hop]);
-
         let map_server: HashMap<String, NodeHandle> = self
             .inner
             .registry
@@ -1114,6 +1142,33 @@ impl CascadeCoordinator {
             .map(|n| (n.alias.clone(), n))
             .collect();
         let map_url_server = self.inner.registry.nodes_by_origin_url();
+        let own_streams = self.inner.client.fetch_streams(dst).await.ok()?;
+        let mut hops = HashSet::new();
+        for info in own_streams.into_iter().filter(|s| s.id == stream) {
+            for publish in info.publish.sessions {
+                if publish.state == RTCPeerConnectionState::Closed {
+                    continue;
+                }
+                let Some(cascade) = publish.cascade.as_ref() else {
+                    continue;
+                };
+                let resolves_to_src = cascade
+                    .source_url
+                    .as_deref()
+                    .and_then(|url| resolve_cascade_target(url, &map_server, &map_url_server))
+                    .is_some_and(|(resolved_src, resolved_stream, _)| {
+                        resolved_src.alias == src.alias && resolved_stream == stream
+                    });
+                if !resolves_to_src {
+                    continue;
+                }
+                let session_id = cascade.session_url.as_deref().and_then(hop_session_id)?;
+                hops.insert(session_id);
+            }
+        }
+        if hops.is_empty() {
+            return None;
+        }
         let online_streams = self.inner.registry.online_streams_by_node();
 
         let mut peer_aliases: HashSet<String> = self
@@ -1537,7 +1592,10 @@ mod tests {
             .unwrap();
         });
 
-        let new_streams = vec![pull_stream("pub-new", "hop-new", Some("viewer-new"))];
+        let new_streams = vec![
+            pull_stream("pub-stale", "hop-stale", None),
+            pull_stream("pub-new", "hop-new", Some("viewer-new")),
+        ];
         let new_resp = new_streams.clone();
         let new_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let new_addr = new_listener.local_addr().unwrap();
@@ -1600,6 +1658,7 @@ mod tests {
                         sessions: vec![
                             session("direct-viewer", None),
                             session("hop-old", None),
+                            session("hop-stale", None),
                             session("hop-new", None),
                         ],
                     },

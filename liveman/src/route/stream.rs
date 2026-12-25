@@ -125,53 +125,82 @@ pub async fn destroy(
     State(state): State<AppState>,
     Path(stream_id): Path<String>,
 ) -> Result<Response<String>> {
-    // Drop durable + in-memory cascade intents before deleting node streams so
-    // the supervisor cannot recreate hops mid-teardown.
+    let previous_intents = state.cascade.intents_for_stream(&stream_id).await?;
+    // Prevent the supervisor from recreating hops while node deletion is in
+    // progress. Failed operations restore the intents that still have a node.
     state.cascade.remove_all_for_stream(&stream_id).await?;
-    state.nodes.ensure_poll_fresh(&state.node_client).await;
+    let outcome = async {
+        state.nodes.ensure_poll_fresh(&state.node_client).await;
+        let mut aliases = BTreeSet::new();
+        for node in state.nodes.stream_hosts(&stream_id) {
+            aliases.insert(node.alias);
+        }
+        aliases.extend(state.cluster.session_nodes_for_stream(&stream_id).await?);
 
-    let mut aliases = BTreeSet::new();
-    for node in state.nodes.stream_hosts(&stream_id) {
-        aliases.insert(node.alias);
-    }
-    aliases.extend(state.cluster.session_nodes_for_stream(&stream_id).await?);
-
-    let mut conflict: Option<(StatusCode, String)> = None;
-    let mut proxy_failed = false;
-
-    for alias in aliases {
-        let Some(node) = state.nodes.node(&alias).filter(|n| n.online) else {
-            state
-                .cluster
-                .remove_sessions_for_stream_on_node(&stream_id, &alias)
-                .await?;
-            state.nodes.remove_eager_stream(&alias, &stream_id);
-            state
-                .nodes
-                .remove_pending_subs_for_node_stream(&alias, &stream_id);
-            continue;
-        };
-        match state.node_client.delete_stream(&node, &stream_id).await {
-            Ok(DeleteStreamOutcome::Deleted) => {
+        let mut conflict: Option<(StatusCode, String)> = None;
+        let mut proxy_failed = false;
+        let mut failed_aliases = BTreeSet::new();
+        for alias in aliases {
+            let Some(node) = state.nodes.node(&alias) else {
                 state
                     .cluster
                     .remove_sessions_for_stream_on_node(&stream_id, &alias)
                     .await?;
-                state.nodes.remove_eager_stream(&alias, &stream_id);
+                state.nodes.remove_stream(&alias, &stream_id);
                 state
                     .nodes
                     .remove_pending_subs_for_node_stream(&alias, &stream_id);
+                continue;
+            };
+            if !node.online {
+                proxy_failed = true;
+                failed_aliases.insert(alias);
+                continue;
             }
-            Ok(DeleteStreamOutcome::Conflict(body)) => {
-                if conflict.is_none() {
-                    conflict = Some((StatusCode::CONFLICT, body));
+            match state.node_client.delete_stream(&node, &stream_id).await {
+                Ok(DeleteStreamOutcome::Deleted) => {
+                    state
+                        .cluster
+                        .remove_sessions_for_stream_on_node(&stream_id, &alias)
+                        .await?;
+                    state.nodes.remove_stream(&alias, &stream_id);
+                    state
+                        .nodes
+                        .remove_pending_subs_for_node_stream(&alias, &stream_id);
+                }
+                Ok(DeleteStreamOutcome::Conflict(body)) => {
+                    failed_aliases.insert(alias);
+                    if conflict.is_none() {
+                        conflict = Some((StatusCode::CONFLICT, body));
+                    }
+                }
+                Err(error) => {
+                    warn!(alias = %alias, stream = %stream_id, ?error, "failed to delete stream on node");
+                    proxy_failed = true;
+                    failed_aliases.insert(alias);
                 }
             }
-            Err(error) => {
-                warn!(alias = %alias, stream = %stream_id, ?error, "failed to delete stream on node");
-                proxy_failed = true;
-            }
         }
+        Ok::<_, AppError>((conflict, proxy_failed, failed_aliases))
+    }
+    .await;
+
+    let (conflict, proxy_failed, failed_aliases) = match outcome {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            state.cascade.restore_intents(previous_intents).await?;
+            return Err(error);
+        }
+    };
+    if conflict.is_some() || proxy_failed {
+        let records = previous_intents
+            .into_iter()
+            .filter(|record| {
+                failed_aliases.contains(&record.source_node)
+                    || failed_aliases.contains(&record.destination_node)
+            })
+            .collect();
+        state.cascade.restore_intents(records).await?;
     }
 
     if let Some((status, body)) = conflict {
@@ -251,7 +280,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn destroy_preserves_routes_on_conflict_and_deletes_eager_unindexed_stream() {
+    async fn destroy_restores_intents_on_conflict_and_removes_snapshot_hosts() {
         use std::sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
@@ -343,12 +372,18 @@ mod tests {
             cables: vec![],
         };
         nodes.apply_snapshot("prov", vec![room.clone()]).unwrap();
+        nodes.apply_snapshot("eager", vec![room.clone()]).unwrap();
         nodes.apply_snapshot("offline", vec![room]).unwrap();
         nodes.register_eager_stream("eager", "room");
         nodes.register_pending_sub("/session/room/p1".into(), "prov", "room");
         nodes.register_pending_sub("/session/room/e1".into(), "eager", "room");
 
         let state = test_state(nodes.clone(), cluster.clone(), database).await;
+        state
+            .cascade
+            .put_explicit_intent("room".into(), "prov".into(), "eager".into(), Some(false))
+            .await
+            .unwrap();
         let err = destroy(State(state), Path("room".into()))
             .await
             .unwrap_err();
@@ -376,12 +411,20 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert!(
+        assert_eq!(
             cluster
                 .session_node_readonly("/session/room/o1")
                 .await
                 .unwrap()
-                .is_none()
+                .as_deref(),
+            Some("offline")
+        );
+        assert!(
+            cluster
+                .cascade_intent("room", "eager")
+                .await
+                .unwrap()
+                .is_some()
         );
         assert_eq!(nodes.pending_sub_count("eager", "room"), 0);
         let hosts: Vec<String> = nodes
@@ -390,5 +433,71 @@ mod tests {
             .map(|h| h.alias)
             .collect();
         assert_eq!(hosts, vec!["prov"]);
+    }
+
+    #[tokio::test]
+    async fn destroy_offline_node_returns_error_and_preserves_retry_state() {
+        let db_cfg = crate::config::Database {
+            url: "sqlite::memory:".into(),
+            max_connections: 1,
+            ..Default::default()
+        };
+        let database = DatabaseService::new(&db_cfg).await.unwrap();
+        let cluster = ClusterState::new(database.connection.clone());
+        cluster
+            .put_session("/session/room/o1", "offline", "room")
+            .await
+            .unwrap();
+
+        let nodes = NodeRegistry::new();
+        nodes.upsert_node("offline".into(), test_node("http://127.0.0.1:9".into()));
+        nodes.set_online("offline", false, None);
+        nodes
+            .apply_snapshot(
+                "offline",
+                vec![Stream {
+                    id: "room".into(),
+                    created_at: 1,
+                    publish: api::response::PubSub {
+                        leave_at: 0,
+                        sessions: vec![],
+                    },
+                    subscribe: api::response::PubSub {
+                        leave_at: 0,
+                        sessions: vec![],
+                    },
+                    codecs: vec![],
+                    provisioned: false,
+                    on_demand: false,
+                    stats: Default::default(),
+                    stats_scope: Default::default(),
+                    cables: vec![],
+                }],
+            )
+            .unwrap();
+        nodes.register_pending_sub("/session/room/o1".into(), "offline", "room");
+
+        let state = test_state(nodes.clone(), cluster.clone(), database).await;
+        let err = destroy(State(state), Path("room".into()))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, AppError::RequestProxyError));
+        assert_eq!(
+            cluster
+                .session_node_readonly("/session/room/o1")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("offline")
+        );
+        assert_eq!(nodes.pending_sub_count("offline", "room"), 1);
+        nodes.set_online("offline", true, None);
+        let hosts: Vec<String> = nodes
+            .stream_hosts("room")
+            .into_iter()
+            .map(|node| node.alias)
+            .collect();
+        assert_eq!(hosts, vec!["offline"]);
     }
 }

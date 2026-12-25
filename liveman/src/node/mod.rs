@@ -390,13 +390,19 @@ impl NodeRegistry {
         self.notify_change();
     }
 
-    pub(crate) fn remove_eager_stream(&self, alias: &str, stream: &str) {
+    pub(crate) fn remove_stream(&self, alias: &str, stream: &str) {
         let removed = {
             let mut state = self.inner.state.write().unwrap();
-            state
+            let pending_removed = state
                 .pending_streams
                 .remove(&(stream.to_string(), alias.to_string()))
-                .is_some()
+                .is_some();
+            let snapshot_removed = state.nodes.get_mut(alias).is_some_and(|node| {
+                let previous_len = node.streams.len();
+                node.streams.retain(|info| info.id != stream);
+                previous_len != node.streams.len()
+            });
+            pending_removed || snapshot_removed
         };
         if removed {
             self.notify_change();
