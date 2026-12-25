@@ -50,6 +50,7 @@ pub async fn authorize(
                 .unwrap()
                 .as_secs(),
             mode: 7,
+            sub: None,
         })
         .map_err(|err| {
             error!("Error while encoding: {err}");
@@ -95,6 +96,8 @@ pub struct TokenPayload {
     subscribe: bool,
     publish: bool,
     admin: bool,
+    #[serde(default)]
+    sub: Option<String>,
 }
 
 impl From<TokenPayload> for Claims {
@@ -111,6 +114,7 @@ impl From<TokenPayload> for Claims {
                 x: v.admin,
             })
             .into(),
+            sub: v.sub,
         }
     }
 }

@@ -77,6 +77,15 @@ Use this authentication, the token include access, you can control stream, publi
 secret = "<jwt_secret>"
 ```
 
+HS256 JWT claims:
+
+- `id`: stream ID or `"*"` for wildcard access.
+- `exp`: expiration Unix timestamp in seconds (60s leeway).
+- `mode`: permission bitmask (`4` = read/WHEP, `2` = write/WHIP, `1` = manage).
+- `sub` (optional): participant identifier used for session ownership. When set and non-empty, ownership is derived from `sub` so a refreshed token keeps access to the same session; when omitted or empty, ownership falls back to the raw token.
+
+Non-management tokens (without `mode & 1`) may operate on `/session/{stream}/{session}` and `/session/{stream}/{session}/layer` only for sessions they created.
+
 ## Cascade
 
 ### What is cascade?

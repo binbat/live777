@@ -440,8 +440,10 @@ mod tests {
             let offer_sdp = pub_peer.local_description().await.unwrap();
             // Do not send RTP packets so the RTP target parks in
             // wait_for_publish_tracks waiting for on_track.
-            let (answer, _pub_session) =
-                manager.publish("cam".to_string(), offer_sdp).await.unwrap();
+            let (answer, _pub_session) = manager
+                .publish_with_owner("cam".to_string(), offer_sdp, None)
+                .await
+                .unwrap();
             pub_peer.set_remote_description(answer).await.unwrap();
 
             let url = "rtp://127.0.0.1:5004";

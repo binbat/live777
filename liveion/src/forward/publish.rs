@@ -4,6 +4,7 @@ use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 use anyhow::{Result, anyhow};
+use auth::AuthPrincipal;
 use chrono::Utc;
 use rtc::sdp::SessionDescription;
 use tokio::sync::{broadcast, watch};
@@ -68,6 +69,7 @@ pub(crate) struct PublishRTCPeerConnection {
     pub(crate) media_info: MediaInfo,
     pub(crate) create_at: i64,
     pub(crate) cascade: Option<CascadeInfo>,
+    pub(crate) owner: Option<AuthPrincipal>,
     connection_state_rx: watch::Receiver<RTCPeerConnectionState>,
     /// Cancelled on drop — every session-removal path drops the session —
     /// killing this session's data-channel forwarding tasks. The webrtc
@@ -94,6 +96,7 @@ impl PublishRTCPeerConnection {
         peer: Arc<dyn PeerConnection>,
         rtcp_recv: broadcast::Receiver<(RtcpMessage, u32)>,
         cascade: Option<CascadeInfo>,
+        owner: Option<AuthPrincipal>,
         connection_state_rx: watch::Receiver<RTCPeerConnectionState>,
     ) -> Result<Self> {
         let id = uuid::Uuid::new_v4().to_string();
@@ -118,6 +121,7 @@ impl PublishRTCPeerConnection {
             media_info,
             create_at: Utc::now().timestamp_millis(),
             cascade,
+            owner,
             connection_state_rx,
             dc_cancel: CancellationToken::new(),
             cables_spawned: std::sync::atomic::AtomicBool::new(false),

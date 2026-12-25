@@ -66,7 +66,7 @@ pub fn route() -> Router<AppState> {
     Router::new()
         .route("/api/targets", get(list_targets))
         .route(
-            &api::path::targets("{stream}"),
+            api::path::route::TARGETS,
             post(create_target)
                 .get(list_stream_targets)
                 .delete(delete_target),

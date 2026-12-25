@@ -160,6 +160,7 @@ name = "api"
 version = "0.10.2"
 dependencies = [
  "http 1.6.0",
+ "percent-encoding",
  "serde",
  "serde_html_form 0.4.2",
  "serde_json",
@@ -325,12 +326,12 @@ name = "auth"
 version = "0.10.2"
 dependencies = [
  "anyhow",
- "api",
  "axum 0.8.9",
  "base64 0.22.1",
  "headers",
  "http 1.6.0",
  "http-body 1.1.0",
+ "percent-encoding",
  "ring",
  "serde",
  "serde_json",

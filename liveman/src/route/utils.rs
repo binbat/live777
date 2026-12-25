@@ -56,7 +56,7 @@ pub async fn session_delete(
     stream: String,
     session: String,
 ) -> Result<(), Error> {
-    let url = format!("{}/session/{}/{}", server.url, stream, session);
+    let url = format!("{}{}", server.url, api::path::session(&stream, &session));
 
     let mut req = client.delete(url);
     if !server.token.is_empty() {
@@ -83,7 +83,7 @@ pub async fn cascade_pull(
     let url = format!("{}{}", server_dst.url, api::path::cascade(&stream));
 
     let body = serde_json::to_string(&Cascade {
-        source_url: Some(format!("{}/whep/{}", server_src.url, stream)),
+        source_url: Some(format!("{}{}", server_src.url, api::path::whep(&stream))),
         token: Some(server_src.token.clone()),
         target_url: None,
     })
@@ -109,5 +109,79 @@ pub async fn cascade_pull(
             response.text().await?
         );
         Err(anyhow!("http status not success"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+
+    use super::*;
+
+    async fn mock_node() -> (String, oneshot::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (request_tx, request_rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0; 8192];
+            let n = socket.read(&mut buf).await.unwrap();
+            let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+            request_tx.send(request).unwrap();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        (format!("http://{addr}"), request_rx)
+    }
+
+    #[tokio::test]
+    async fn session_delete_encodes_stream_and_session() {
+        let (url, request_rx) = mock_node().await;
+        session_delete(
+            reqwest::Client::new(),
+            Server {
+                url,
+                ..Default::default()
+            },
+            "%63am1".to_string(),
+            "s%1".to_string(),
+        )
+        .await
+        .unwrap();
+        let request = request_rx.await.unwrap();
+        assert!(
+            request.starts_with("DELETE /session/%2563am1/s%251 HTTP/1.1\r\n"),
+            "unexpected request: {request}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cascade_pull_encodes_api_and_source_urls() {
+        let (url, request_rx) = mock_node().await;
+        let server = Server {
+            url: url.clone(),
+            ..Default::default()
+        };
+        cascade_pull(
+            reqwest::Client::new(),
+            server.clone(),
+            server,
+            "%63am1".to_string(),
+        )
+        .await
+        .unwrap();
+        let request = request_rx.await.unwrap();
+        assert!(
+            request.starts_with("POST /api/cascade/%2563am1 HTTP/1.1\r\n"),
+            "unexpected request: {request}"
+        );
+        assert!(
+            request.contains(&format!("{url}/whep/%2563am1")),
+            "unexpected request: {request}"
+        );
     }
 }

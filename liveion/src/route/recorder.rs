@@ -15,7 +15,7 @@ use crate::error::AppError;
 pub fn route() -> Router<AppState> {
     Router::new()
         .route(
-            &api::path::record("{stream}"),
+            api::path::route::RECORD,
             post(record_stream).get(record_status).delete(stop_record),
         )
         .route(

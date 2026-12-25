@@ -1,26 +1,20 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
-#[cfg(any(feature = "metrics", feature = "usage", feature = "target-whip"))]
 use std::sync::Arc;
 #[cfg(feature = "metrics")]
 use std::sync::Once;
 
-#[cfg(any(feature = "metrics", feature = "usage", feature = "target-whip"))]
 use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
 };
 use tokio::net::TcpListener;
-#[cfg(any(feature = "metrics", feature = "usage", feature = "target-whip"))]
 use tokio::sync::Notify;
 #[cfg(any(feature = "rsmpeg", feature = "metrics"))]
 use tokio_util::sync::CancellationToken;
-#[cfg(any(feature = "metrics", feature = "usage", feature = "target-whip"))]
 use webrtc::media_stream::MediaStreamTrack;
 #[cfg(any(feature = "metrics", feature = "usage", feature = "target-whip"))]
 use webrtc::media_stream::track_local::TrackLocal;
-#[cfg(any(feature = "metrics", feature = "usage", feature = "target-whip"))]
 use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
-#[cfg(any(feature = "metrics", feature = "usage", feature = "target-whip"))]
 use webrtc::peer_connection::{PeerConnection, RTCSessionDescription};
 
 mod common;
@@ -2289,4 +2283,953 @@ async fn liveman_coturn_credentials_are_scoped_and_allocation_usage_is_imported(
             .status(),
         http::StatusCode::BAD_REQUEST
     );
+}
+
+#[tokio::test]
+async fn test_stream_scoped_jwt_session_and_layer_auth() {
+    const W: u8 = 2;
+    const R: u8 = 4;
+    const X: u8 = 1;
+
+    let secret = "stream-jwt-secret";
+    let addr = common::start_liveion_with(Some("admin-token"), |cfg| {
+        cfg.auth.secret = secret.to_string();
+    })
+    .await;
+    let client = reqwest::Client::new();
+
+    let jwt = |id: &str, mode: u8| {
+        auth::Keys::new(secret.as_bytes())
+            .token(auth::claims::Claims {
+                id: id.to_string(),
+                exp: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs()
+                    + 3600,
+                mode,
+                sub: None,
+            })
+            .unwrap()
+    };
+
+    let w_token = jwt("cam1", W);
+    let r_token = jwt("cam1", R);
+    let x_token = jwt("cam1", X);
+    let empty_token = jwt("cam1", 0);
+
+    let assert_auth_passed = |status: http::StatusCode, label: &str| {
+        assert_ne!(
+            status,
+            http::StatusCode::UNAUTHORIZED,
+            "{label}: unexpectedly rejected as 401"
+        );
+        assert_ne!(
+            status,
+            http::StatusCode::FORBIDDEN,
+            "{label}: unexpectedly rejected as 403"
+        );
+    };
+
+    let cam1_session = format!("http://{addr}{}", api::path::session("cam1", "nonexistent"));
+    let cam2_session = format!("http://{addr}{}", api::path::session("cam2", "nonexistent"));
+
+    // PATCH and DELETE allow r/w session owners and x managers on cam1.
+    for token in [&w_token, &r_token, &x_token] {
+        let patch = client
+            .patch(&cam1_session)
+            .bearer_auth(token)
+            .header(
+                http::header::CONTENT_TYPE,
+                "application/trickle-ice-sdpfrag",
+            )
+            .body("")
+            .send()
+            .await
+            .unwrap();
+        assert_auth_passed(patch.status(), "PATCH /session/cam1/nonexistent");
+
+        let delete = client
+            .delete(&cam1_session)
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        assert_auth_passed(delete.status(), "DELETE /session/cam1/nonexistent");
+    }
+
+    // A token without scopes and cross-stream requests are forbidden for PATCH/DELETE.
+    assert_eq!(
+        client
+            .patch(&cam1_session)
+            .bearer_auth(&empty_token)
+            .header(
+                http::header::CONTENT_TYPE,
+                "application/trickle-ice-sdpfrag"
+            )
+            .body("")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        http::StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .delete(&cam1_session)
+            .bearer_auth(&empty_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        http::StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .patch(&cam2_session)
+            .bearer_auth(&w_token)
+            .header(
+                http::header::CONTENT_TYPE,
+                "application/trickle-ice-sdpfrag"
+            )
+            .body("")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        http::StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .delete(&cam2_session)
+            .bearer_auth(&r_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        http::StatusCode::FORBIDDEN
+    );
+
+    // POST /session/{stream}/{session} (WHEP subscriber mute): r owner or x manager.
+    let mute_body = serde_json::json!({ "kind": "video", "enabled": false });
+    for token in [&r_token, &x_token] {
+        let post = client
+            .post(&cam1_session)
+            .bearer_auth(token)
+            .json(&mute_body)
+            .send()
+            .await
+            .unwrap();
+        assert_auth_passed(post.status(), "POST /session/cam1/nonexistent");
+    }
+    for token in [&w_token, &empty_token] {
+        assert_eq!(
+            client
+                .post(&cam1_session)
+                .bearer_auth(token)
+                .json(&mute_body)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            http::StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(
+        client
+            .post(&cam2_session)
+            .bearer_auth(&r_token)
+            .json(&mute_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        http::StatusCode::FORBIDDEN
+    );
+
+    // GET/POST/DELETE /session/{stream}/{session}/layer: r owner or x manager.
+    let cam1_layer = format!(
+        "http://{addr}{}",
+        api::path::session_layer("cam1", "nonexistent")
+    );
+    let cam2_layer = format!(
+        "http://{addr}{}",
+        api::path::session_layer("cam2", "nonexistent")
+    );
+    let layer_body = serde_json::json!({ "encodingId": "h" });
+
+    assert_auth_passed(
+        client
+            .get(&cam1_layer)
+            .bearer_auth(&r_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        "GET /session/cam1/nonexistent/layer",
+    );
+    assert_auth_passed(
+        client
+            .post(&cam1_layer)
+            .bearer_auth(&r_token)
+            .json(&layer_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        "POST /session/cam1/nonexistent/layer",
+    );
+    assert_auth_passed(
+        client
+            .delete(&cam1_layer)
+            .bearer_auth(&r_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        "DELETE /session/cam1/nonexistent/layer",
+    );
+
+    assert_auth_passed(
+        client
+            .get(&cam1_layer)
+            .bearer_auth(&x_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        "GET /session/cam1/nonexistent/layer with x",
+    );
+
+    for token in [&w_token, &empty_token] {
+        assert_eq!(
+            client
+                .get(&cam1_layer)
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            http::StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client
+                .post(&cam1_layer)
+                .bearer_auth(token)
+                .json(&layer_body)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            http::StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client
+                .delete(&cam1_layer)
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            http::StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(
+        client
+            .get(&cam2_layer)
+            .bearer_auth(&r_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        http::StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .post(&cam2_layer)
+            .bearer_auth(&r_token)
+            .json(&layer_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        http::StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .delete(&cam2_layer)
+            .bearer_auth(&r_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        http::StatusCode::FORBIDDEN
+    );
+}
+
+fn auth_test_jwt(secret: &str, id: &str, mode: u8, expires_in: u64) -> String {
+    auth_test_jwt_with_sub(secret, id, mode, expires_in, None)
+}
+
+fn auth_test_jwt_with_sub(
+    secret: &str,
+    id: &str,
+    mode: u8,
+    expires_in: u64,
+    sub: Option<&str>,
+) -> String {
+    auth::Keys::new(secret.as_bytes())
+        .token(auth::claims::Claims {
+            id: id.to_string(),
+            exp: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                + expires_in,
+            mode,
+            sub: sub.map(str::to_string),
+        })
+        .unwrap()
+}
+
+#[derive(Clone)]
+struct AuthTestGatherHandler {
+    gather_complete: Arc<Notify>,
+}
+
+#[async_trait::async_trait]
+impl webrtc::peer_connection::PeerConnectionEventHandler for AuthTestGatherHandler {
+    async fn on_ice_gathering_state_change(
+        &self,
+        state: webrtc::peer_connection::RTCIceGatheringState,
+    ) {
+        if state == webrtc::peer_connection::RTCIceGatheringState::Complete {
+            self.gather_complete.notify_one();
+        }
+    }
+}
+
+async fn publish_auth_test_peer(url: String, token: &str) -> (Arc<dyn PeerConnection>, String) {
+    let gather_complete = Arc::new(Notify::new());
+    let publish = livetwo::whip::core::create_publish_peer(
+        gather_complete.clone(),
+        livetwo::whip::core::PublishPeerOptions {
+            ice_servers: Vec::new(),
+            ice_addrs: common::loopback_ice_addrs(),
+            extra_video_codecs: Vec::new(),
+            cable: None,
+        },
+    )
+    .await
+    .unwrap();
+    let peer = publish.peer.clone();
+    let track = Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
+        "auth-test".to_string(),
+        "auth-test".to_string(),
+        "auth-test".to_string(),
+        RtpCodecKind::Video,
+        vec![
+            RTCRtpEncodingParameters::default()
+                .with_rtp_coding_parameters(RTCRtpCodingParameters::default().with_ssrc(42))
+                .with_codec(
+                    RTCRtpCodec::default()
+                        .with_mime_type("video/VP8".to_string())
+                        .with_clock_rate(90_000)
+                        .with_channels(0)
+                        .with_sdp_fmtp_line(String::new())
+                        .with_rtcp_feedback(Vec::new()),
+                ),
+        ],
+    )));
+    peer.add_track(track).await.unwrap();
+    let offer = peer.create_offer(None).await.unwrap();
+    peer.set_local_description(offer).await.unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        gather_complete.notified(),
+    )
+    .await
+    .unwrap();
+    let local = peer.local_description().await.unwrap();
+
+    let response = reqwest::Client::new()
+        .post(url)
+        .bearer_auth(token)
+        .header(http::header::CONTENT_TYPE, "application/sdp")
+        .body(local.sdp)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), http::StatusCode::CREATED);
+    let location = response
+        .headers()
+        .get(http::header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let answer = response.text().await.unwrap();
+    peer.set_remote_description(RTCSessionDescription::answer(answer).unwrap())
+        .await
+        .unwrap();
+    (peer, location)
+}
+
+async fn subscribe_auth_test_peer(url: String, token: &str) -> (Arc<dyn PeerConnection>, String) {
+    let gather_complete = Arc::new(Notify::new());
+    let handler: Arc<dyn webrtc::peer_connection::PeerConnectionEventHandler> =
+        Arc::new(AuthTestGatherHandler {
+            gather_complete: gather_complete.clone(),
+        });
+    let mut media_engine = webrtc::peer_connection::MediaEngine::default();
+    media_engine.register_default_codecs().unwrap();
+    let peer: Arc<dyn PeerConnection> = Arc::new(
+        webrtc::peer_connection::PeerConnectionBuilder::new()
+            .with_media_engine(media_engine)
+            .with_handler(handler)
+            .with_udp_addrs(common::loopback_ice_udp_addrs())
+            .with_configuration(webrtc::peer_connection::RTCConfigurationBuilder::new().build())
+            .build()
+            .await
+            .unwrap(),
+    );
+    peer.add_transceiver_from_kind(
+        RtpCodecKind::Video,
+        Some(
+            webrtc::rtp_transceiver::RTCRtpTransceiverInit::default()
+                .with_direction(webrtc::rtp_transceiver::RTCRtpTransceiverDirection::Recvonly)
+                .with_streams(vec![])
+                .with_send_encodings(vec![]),
+        ),
+    )
+    .await
+    .unwrap();
+    let offer = peer.create_offer(None).await.unwrap();
+    peer.set_local_description(offer).await.unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        gather_complete.notified(),
+    )
+    .await
+    .unwrap();
+    let local = peer.local_description().await.unwrap();
+
+    let response = reqwest::Client::new()
+        .post(url)
+        .bearer_auth(token)
+        .header(http::header::CONTENT_TYPE, "application/sdp")
+        .body(local.sdp)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), http::StatusCode::CREATED);
+    let location = response
+        .headers()
+        .get(http::header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let answer = response.text().await.unwrap();
+    peer.set_remote_description(RTCSessionDescription::answer(answer).unwrap())
+        .await
+        .unwrap();
+    (peer, location)
+}
+
+async fn auth_test_request(
+    client: &reqwest::Client,
+    method: http::Method,
+    url: &str,
+    token: &str,
+) -> http::StatusCode {
+    let request = client.request(method.clone(), url).bearer_auth(token);
+    let request = match method {
+        http::Method::PATCH => request
+            .header(
+                http::header::CONTENT_TYPE,
+                "application/trickle-ice-sdpfrag",
+            )
+            .body(""),
+        http::Method::POST if url.ends_with("/layer") => {
+            request.json(&serde_json::json!({ "encodingId": "h" }))
+        }
+        http::Method::POST => {
+            request.json(&serde_json::json!({ "kind": "video", "enabled": false }))
+        }
+        _ => request,
+    };
+    request.send().await.unwrap().status()
+}
+
+#[tokio::test]
+async fn test_stream_scoped_jwt_enforces_session_ownership() {
+    let secret = "session-owner-secret";
+    let addr = common::start_liveion_with(Some("admin-token"), |cfg| {
+        cfg.auth.secret = secret.to_string();
+    })
+    .await;
+    let client = reqwest::Client::new();
+    let w_token = auth_test_jwt(secret, "cam1", 2, 3600);
+    let r_token = auth_test_jwt(secret, "cam1", 4, 3600);
+    let other_r_token = auth_test_jwt(secret, "cam1", 4, 3601);
+    let x_token = auth_test_jwt(secret, "cam1", 1, 3600);
+    let encoded_id_token = auth_test_jwt(secret, "%63am1", 2, 3600);
+
+    let (publisher, publisher_location) =
+        publish_auth_test_peer(format!("http://{addr}/whip/%63am1"), &w_token).await;
+    let (subscriber, subscriber_location) = subscribe_auth_test_peer(
+        format!("http://{addr}{}", api::path::whep("cam1")),
+        &r_token,
+    )
+    .await;
+    let publisher_url = format!("http://{addr}{publisher_location}");
+    let subscriber_url = format!("http://{addr}{subscriber_location}");
+    let publisher_session = publisher_location.rsplit('/').next().unwrap();
+    let encoded_publisher_url = format!("http://{addr}/session/%63am1/{publisher_session}");
+
+    for (method, url) in [
+        (http::Method::DELETE, publisher_url.as_str()),
+        (http::Method::PATCH, publisher_url.as_str()),
+        (http::Method::DELETE, subscriber_url.as_str()),
+        (http::Method::POST, subscriber_url.as_str()),
+    ] {
+        assert_eq!(
+            auth_test_request(&client, method, url, &other_r_token).await,
+            http::StatusCode::FORBIDDEN
+        );
+    }
+    for method in [http::Method::GET, http::Method::POST, http::Method::DELETE] {
+        assert_eq!(
+            auth_test_request(
+                &client,
+                method,
+                &format!("{subscriber_url}/layer"),
+                &other_r_token,
+            )
+            .await,
+            http::StatusCode::FORBIDDEN
+        );
+    }
+    // Nonexistent session IDs must not bypass ownership to leak stream layers.
+    assert_eq!(
+        auth_test_request(
+            &client,
+            http::Method::GET,
+            &format!(
+                "http://{addr}{}",
+                api::path::session_layer("cam1", "nonexistent")
+            ),
+            &other_r_token,
+        )
+        .await,
+        http::StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        auth_test_request(
+            &client,
+            http::Method::POST,
+            &format!("http://{addr}{}", api::path::session("cam1", "nonexistent")),
+            &other_r_token,
+        )
+        .await,
+        http::StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        auth_test_request(
+            &client,
+            http::Method::DELETE,
+            &encoded_publisher_url,
+            &encoded_id_token,
+        )
+        .await,
+        http::StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .get(format!("http://{addr}{}", api::path::streams("cam1")))
+            .bearer_auth("admin-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        http::StatusCode::OK
+    );
+
+    assert_eq!(
+        auth_test_request(
+            &client,
+            http::Method::PATCH,
+            &encoded_publisher_url,
+            &w_token,
+        )
+        .await,
+        http::StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        auth_test_request(&client, http::Method::PATCH, &subscriber_url, &r_token,).await,
+        http::StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        auth_test_request(&client, http::Method::DELETE, &subscriber_url, &r_token,).await,
+        http::StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        auth_test_request(&client, http::Method::DELETE, &publisher_url, &w_token,).await,
+        http::StatusCode::NO_CONTENT
+    );
+
+    // Distinct `sub` claims isolate viewers sharing the same `exp`, and a
+    // refreshed token with the same `sub` keeps ownership of the session.
+    let sub_a_v1 = auth_test_jwt_with_sub(secret, "cam1", 4, 3600, Some("viewer-a"));
+    let sub_a_v2 = auth_test_jwt_with_sub(secret, "cam1", 4, 7200, Some("viewer-a"));
+    let sub_b_v1 = auth_test_jwt_with_sub(secret, "cam1", 4, 3600, Some("viewer-b"));
+    let (sub_pub, sub_pub_loc) = publish_auth_test_peer(
+        format!("http://{addr}{}", api::path::whip("cam1")),
+        &w_token,
+    )
+    .await;
+    let (sub_viewer, sub_viewer_loc) = subscribe_auth_test_peer(
+        format!("http://{addr}{}", api::path::whep("cam1")),
+        &sub_a_v1,
+    )
+    .await;
+    let sub_viewer_url = format!("http://{addr}{sub_viewer_loc}");
+    assert_eq!(
+        auth_test_request(&client, http::Method::DELETE, &sub_viewer_url, &sub_b_v1).await,
+        http::StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        auth_test_request(&client, http::Method::PATCH, &sub_viewer_url, &sub_a_v2).await,
+        http::StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        auth_test_request(&client, http::Method::DELETE, &sub_viewer_url, &sub_a_v2).await,
+        http::StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        auth_test_request(
+            &client,
+            http::Method::DELETE,
+            &format!("http://{addr}{sub_pub_loc}"),
+            &w_token,
+        )
+        .await,
+        http::StatusCode::NO_CONTENT
+    );
+    sub_pub.close().await.unwrap();
+    sub_viewer.close().await.unwrap();
+
+    // UTF-8 and literal-percent stream IDs round-trip cleanly with encoded headers.
+    for stream_id in ["摄像头", "%63am1"] {
+        let pub_tok = auth_test_jwt(secret, stream_id, 2, 3600);
+        let sub_tok = auth_test_jwt(secret, stream_id, 4, 3600);
+        let other_tok = auth_test_jwt(secret, stream_id, 4, 3601);
+        let (spub, spub_loc) = publish_auth_test_peer(
+            format!("http://{addr}{}", api::path::whip(stream_id)),
+            &pub_tok,
+        )
+        .await;
+        let expected_prefix = format!("/session/{}/", api::path::encode_segment(stream_id));
+        assert!(
+            spub_loc.starts_with(&expected_prefix),
+            "unexpected Location {spub_loc} for stream {stream_id}"
+        );
+        let (ssub, ssub_loc) = subscribe_auth_test_peer(
+            format!("http://{addr}{}", api::path::whep(stream_id)),
+            &sub_tok,
+        )
+        .await;
+        assert!(ssub_loc.starts_with(&expected_prefix));
+        let ssub_url = format!("http://{addr}{ssub_loc}");
+        let spub_url = format!("http://{addr}{spub_loc}");
+        assert_eq!(
+            auth_test_request(&client, http::Method::PATCH, &ssub_url, &sub_tok).await,
+            http::StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            auth_test_request(&client, http::Method::DELETE, &ssub_url, &other_tok).await,
+            http::StatusCode::FORBIDDEN
+        );
+        if stream_id == "%63am1" {
+            assert_eq!(
+                auth_test_request(&client, http::Method::DELETE, &spub_url, &x_token).await,
+                http::StatusCode::FORBIDDEN
+            );
+        }
+        assert_eq!(
+            auth_test_request(&client, http::Method::DELETE, &ssub_url, &sub_tok).await,
+            http::StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            auth_test_request(&client, http::Method::DELETE, &spub_url, &pub_tok).await,
+            http::StatusCode::NO_CONTENT
+        );
+        spub.close().await.unwrap();
+        ssub.close().await.unwrap();
+    }
+
+    let (managed_publisher, managed_location) = publish_auth_test_peer(
+        format!("http://{addr}{}", api::path::whip("cam1")),
+        &w_token,
+    )
+    .await;
+    assert_eq!(
+        auth_test_request(
+            &client,
+            http::Method::DELETE,
+            &format!("http://{addr}{managed_location}"),
+            &x_token,
+        )
+        .await,
+        http::StatusCode::NO_CONTENT
+    );
+
+    publisher.close().await.unwrap();
+    subscriber.close().await.unwrap();
+    managed_publisher.close().await.unwrap();
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn test_liveman_stream_scoped_jwt_enforces_session_ownership() {
+    let secret = "liveman-session-owner-secret";
+    let node_addr = common::start_liveion(Some("node-token")).await;
+    let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .unwrap();
+    let liveman_addr = listener.local_addr().unwrap();
+    let mut config = liveman::config::Config::default();
+    config.http.listen = liveman_addr;
+    config.database.url = "sqlite::memory:".to_string();
+    config.auth.secret = secret.to_string();
+    config.auth.tokens = vec!["admin-token".to_string()];
+    config.nodes = vec![liveman::config::Node {
+        alias: "edge0".to_string(),
+        url: format!("http://{node_addr}"),
+        token: "node-token".to_string(),
+        mode: liveman::config::UpdateMode::Sse,
+        ..Default::default()
+    }];
+    config.validate().unwrap();
+    tokio::spawn(liveman::serve(config, listener, shutdown_signal()));
+
+    let client = reqwest::Client::new();
+    let w_token = auth_test_jwt(secret, "cam1", 2, 3600);
+    let r_token = auth_test_jwt(secret, "cam1", 4, 3600);
+    let other_r_token = auth_test_jwt(secret, "cam1", 4, 3601);
+    let encoded_id_token = auth_test_jwt(secret, "%63am1", 2, 3600);
+
+    let (publisher, publisher_location) = publish_auth_test_peer(
+        format!("http://{liveman_addr}/api/whip/edge0/%63am1"),
+        &w_token,
+    )
+    .await;
+    let (subscriber, subscriber_location) = subscribe_auth_test_peer(
+        format!("http://{liveman_addr}/api/whep/edge0/cam1"),
+        &r_token,
+    )
+    .await;
+    let publisher_url = format!("http://{liveman_addr}{publisher_location}");
+    let subscriber_url = format!("http://{liveman_addr}{subscriber_location}");
+    let publisher_session = publisher_location.rsplit('/').next().unwrap();
+    let encoded_publisher_url = format!("http://{liveman_addr}/session/%63am1/{publisher_session}");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let response = client
+            .get(format!(
+                "http://{liveman_addr}{}",
+                api::path::streams("cam1")
+            ))
+            .bearer_auth("admin-token")
+            .send()
+            .await
+            .unwrap();
+        if response.status() == http::StatusCode::OK {
+            let streams = response
+                .json::<std::collections::HashMap<String, api::response::Stream>>()
+                .await
+                .unwrap();
+            if streams.values().any(|stream| {
+                !stream.publish.sessions.is_empty() && !stream.subscribe.sessions.is_empty()
+            }) {
+                break;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "node snapshot timed out"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    for (method, url) in [
+        (http::Method::DELETE, publisher_url.as_str()),
+        (http::Method::PATCH, publisher_url.as_str()),
+        (http::Method::DELETE, subscriber_url.as_str()),
+        (http::Method::POST, subscriber_url.as_str()),
+    ] {
+        assert_eq!(
+            auth_test_request(&client, method, url, &other_r_token).await,
+            http::StatusCode::FORBIDDEN
+        );
+    }
+    for method in [http::Method::GET, http::Method::POST, http::Method::DELETE] {
+        assert_eq!(
+            auth_test_request(
+                &client,
+                method,
+                &format!("{subscriber_url}/layer"),
+                &other_r_token,
+            )
+            .await,
+            http::StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(
+        auth_test_request(
+            &client,
+            http::Method::GET,
+            &format!(
+                "http://{liveman_addr}{}",
+                api::path::session_layer("cam1", "nonexistent")
+            ),
+            &other_r_token,
+        )
+        .await,
+        http::StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        auth_test_request(
+            &client,
+            http::Method::DELETE,
+            &encoded_publisher_url,
+            &encoded_id_token,
+        )
+        .await,
+        http::StatusCode::FORBIDDEN
+    );
+
+    // Owner DELETE on `/layer` must not evict the active session route.
+    assert_eq!(
+        auth_test_request(
+            &client,
+            http::Method::DELETE,
+            &format!("{subscriber_url}/layer"),
+            &r_token,
+        )
+        .await,
+        http::StatusCode::OK
+    );
+    assert_eq!(
+        auth_test_request(&client, http::Method::PATCH, &subscriber_url, &r_token,).await,
+        http::StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        auth_test_request(&client, http::Method::DELETE, &subscriber_url, &r_token,).await,
+        http::StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        auth_test_request(&client, http::Method::DELETE, &publisher_url, &w_token,).await,
+        http::StatusCode::NO_CONTENT
+    );
+
+    // Subject-based ownership refresh and isolation through liveman.
+    let sub_a_v1 = auth_test_jwt_with_sub(secret, "cam1", 4, 3600, Some("viewer-a"));
+    let sub_a_v2 = auth_test_jwt_with_sub(secret, "cam1", 4, 7200, Some("viewer-a"));
+    let sub_b_v1 = auth_test_jwt_with_sub(secret, "cam1", 4, 3600, Some("viewer-b"));
+    let (sub_pub, sub_pub_loc) = publish_auth_test_peer(
+        format!(
+            "http://{liveman_addr}{}",
+            api::path::whip_with_node("cam1", "edge0")
+        ),
+        &w_token,
+    )
+    .await;
+    let (sub_viewer, sub_viewer_loc) = subscribe_auth_test_peer(
+        format!(
+            "http://{liveman_addr}{}",
+            api::path::whep_with_node("cam1", "edge0")
+        ),
+        &sub_a_v1,
+    )
+    .await;
+    let sub_viewer_url = format!("http://{liveman_addr}{sub_viewer_loc}");
+    assert_eq!(
+        auth_test_request(&client, http::Method::DELETE, &sub_viewer_url, &sub_b_v1).await,
+        http::StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        auth_test_request(&client, http::Method::PATCH, &sub_viewer_url, &sub_a_v2).await,
+        http::StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        auth_test_request(&client, http::Method::DELETE, &sub_viewer_url, &sub_a_v2).await,
+        http::StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        auth_test_request(
+            &client,
+            http::Method::DELETE,
+            &format!("http://{liveman_addr}{sub_pub_loc}"),
+            &w_token,
+        )
+        .await,
+        http::StatusCode::NO_CONTENT
+    );
+    sub_pub.close().await.unwrap();
+    sub_viewer.close().await.unwrap();
+
+    // UTF-8 and literal-percent stream IDs through node-pinned liveman routes.
+    for stream_id in ["摄像头", "%63am1"] {
+        let pub_tok = auth_test_jwt(secret, stream_id, 2, 3600);
+        let sub_tok = auth_test_jwt(secret, stream_id, 4, 3600);
+        let other_tok = auth_test_jwt(secret, stream_id, 4, 3601);
+        let (spub, spub_loc) = publish_auth_test_peer(
+            format!(
+                "http://{liveman_addr}{}",
+                api::path::whip_with_node(stream_id, "edge0")
+            ),
+            &pub_tok,
+        )
+        .await;
+        let expected_prefix = format!("/session/{}/", api::path::encode_segment(stream_id));
+        assert!(
+            spub_loc.starts_with(&expected_prefix),
+            "unexpected Location {spub_loc} for stream {stream_id}"
+        );
+        let (ssub, ssub_loc) = subscribe_auth_test_peer(
+            format!(
+                "http://{liveman_addr}{}",
+                api::path::whep_with_node(stream_id, "edge0")
+            ),
+            &sub_tok,
+        )
+        .await;
+        assert!(ssub_loc.starts_with(&expected_prefix));
+        let ssub_url = format!("http://{liveman_addr}{ssub_loc}");
+        let spub_url = format!("http://{liveman_addr}{spub_loc}");
+        assert_eq!(
+            auth_test_request(&client, http::Method::PATCH, &ssub_url, &sub_tok).await,
+            http::StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            auth_test_request(&client, http::Method::DELETE, &ssub_url, &other_tok).await,
+            http::StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            auth_test_request(&client, http::Method::DELETE, &ssub_url, &sub_tok).await,
+            http::StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            auth_test_request(&client, http::Method::DELETE, &spub_url, &pub_tok).await,
+            http::StatusCode::NO_CONTENT
+        );
+        spub.close().await.unwrap();
+        ssub.close().await.unwrap();
+    }
+
+    publisher.close().await.unwrap();
+    subscriber.close().await.unwrap();
 }

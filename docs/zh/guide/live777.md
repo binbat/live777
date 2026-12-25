@@ -76,6 +76,15 @@ JWT 里面包含了权限信息，可以对单个流的推拉流和管理进行�
 secret = "<jwt_secret>"
 ```
 
+HS256 JWT 载荷字段：
+
+- `id`：流 ID，或 `"*"` 表示通配权限。
+- `exp`：过期 Unix 时间戳（秒，允许 60 秒时钟偏差）。
+- `mode`：权限位掩码（`4` = 读/WHEP，`2` = 写/WHIP，`1` = 管理）。
+- `sub`（可选）：参与者标识，用于会话归属校验。非空时按 `sub` 计算归属，令牌刷新后仍可操作同一会话；省略或为空时回退到原始令牌。
+
+不带管理权限（`mode & 1 == 0`）的令牌仅能操作自己创建的 `/session/{stream}/{session}` 与 `/session/{stream}/{session}/layer` 会话。
+
 ## Cascade
 
 ### 什么是 cascade?

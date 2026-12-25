@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
+use auth::AuthPrincipal;
 use chrono::Utc;
 use tokio::sync::{Mutex, Notify, RwLock, broadcast, watch};
 use tokio_util::sync::CancellationToken;
@@ -1580,6 +1581,40 @@ impl PeerForwardInternal {
             .any(|track| matches!(track, PublishTrackRemote::Virtual(_)))
     }
 
+    pub(crate) async fn has_subscribe_session(&self, id: &str) -> bool {
+        self.subscribe_group
+            .read()
+            .await
+            .iter()
+            .any(|subscribe| subscribe.id == id)
+    }
+
+    pub(crate) async fn is_session_owner(
+        &self,
+        id: &str,
+        owner: Option<&AuthPrincipal>,
+    ) -> Option<bool> {
+        let publish_owner = {
+            let publish = self.publish.read().await;
+            publish
+                .as_ref()
+                .filter(|publish| publish.id == id)
+                .map(|publish| publish.owner)
+        };
+        if let Some(session_owner) = publish_owner {
+            return Some(session_owner.as_ref() == owner);
+        }
+
+        let subscribe_owner = {
+            let subscribe_group = self.subscribe_group.read().await;
+            subscribe_group
+                .iter()
+                .find(|subscribe| subscribe.id == id)
+                .map(|subscribe| subscribe.owner)
+        };
+        subscribe_owner.map(|session_owner| session_owner.as_ref() == owner)
+    }
+
     /// Remove a peer by session id. The returned [`RemovePeerOutcome`] tells
     /// the caller whether the whole stream should be torn down:
     /// - `PublisherRemoved`: the removed session was the publisher.
@@ -2067,6 +2102,7 @@ impl PeerForwardInternal {
         peer: Arc<dyn PeerConnection>,
         cascade: Option<CascadeInfo>,
         connection_state_rx: watch::Receiver<RTCPeerConnectionState>,
+        owner: Option<AuthPrincipal>,
     ) -> Result<(String, CancellationToken)> {
         let (session_id, session_cancel) = {
             let mut publish = self.publish.write().await;
@@ -2089,6 +2125,7 @@ impl PeerForwardInternal {
                 peer.clone(),
                 self.publish_rtcp_channel.subscribe(),
                 cascade,
+                owner,
                 connection_state_rx,
             )
             .await?;
@@ -2902,6 +2939,7 @@ impl PeerForwardInternal {
         media_info: MediaInfo,
         connection_state_rx: watch::Receiver<RTCPeerConnectionState>,
         session_id: String,
+        owner: Option<AuthPrincipal>,
     ) -> Result<(String, CancellationToken)> {
         if matches!(
             *connection_state_rx.borrow(),
@@ -2952,6 +2990,7 @@ impl PeerForwardInternal {
                 super::subscribe::SubscribeRuntime {
                     connection_state_rx,
                     generation_id: *self.media_generation_id.read().await,
+                    owner,
                 },
             )
             .await;
@@ -3094,11 +3133,10 @@ impl PeerForwardInternal {
         let subscribe_group = self.subscribe_group.read().await;
         for subscribe in subscribe_group.iter() {
             if subscribe.id == id {
-                subscribe.select_kind_rid(kind, rid)?;
-                break;
+                return subscribe.select_kind_rid(kind, rid);
             }
         }
-        Ok(())
+        Err(AppError::session_not_found("session not exists"))
     }
 
     pub(crate) async fn subscribe_data_channel(
@@ -4011,7 +4049,7 @@ mod dc_tests {
 
             assert!(
                 internal
-                    .set_publish(peer.clone(), None, state_rx.clone())
+                    .set_publish(peer.clone(), None, state_rx.clone(), None)
                     .await
                     .is_err(),
                 "set_publish must reject a peer already in {terminal}"
@@ -4032,6 +4070,7 @@ mod dc_tests {
                         media_info,
                         state_rx,
                         "sess-pre-reg".to_string(),
+                        None,
                     )
                     .await
                     .is_err(),
