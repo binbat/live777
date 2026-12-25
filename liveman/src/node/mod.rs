@@ -334,10 +334,19 @@ impl NodeRegistry {
     }
 
     pub(crate) fn set_info(&self, alias: &str, info: ServerInfo, rtt: Duration) {
-        if let Some(node) = self.inner.state.write().unwrap().nodes.get_mut(alias) {
+        let changed = {
+            let mut state = self.inner.state.write().unwrap();
+            let Some(node) = state.nodes.get_mut(alias) else {
+                return;
+            };
+            let changed = node.info.as_ref() != Some(&info) || node.duration.is_none();
             node.info = Some(info);
             node.info_fetched_at = Some(Instant::now());
             node.duration = Some(rtt);
+            changed
+        };
+        if changed {
+            self.notify_change();
         }
     }
 

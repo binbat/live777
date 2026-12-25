@@ -98,7 +98,7 @@ impl MigrationTrait for Migration {
                             .not_null(),
                     )
                     .col(
-                        ColumnDef::new(CascadeIntents::RecordingRequired)
+                        ColumnDef::new(CascadeIntents::Persistent)
                             .boolean()
                             .not_null()
                             .default(false),
@@ -230,7 +230,7 @@ enum CascadeIntents {
     Stream,
     DestinationNode,
     SourceNode,
-    RecordingRequired,
+    Persistent,
     UpdatedAt,
 }
 

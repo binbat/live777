@@ -8,7 +8,7 @@ pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub destination_node: String,
     pub source_node: String,
-    pub recording_required: bool,
+    pub persistent: bool,
     pub updated_at: i64,
 }
 

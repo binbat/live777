@@ -1343,12 +1343,51 @@ async fn cross_replica_session_ownership_enforces_auth_principal() {
 
 #[cfg(feature = "sqlite")]
 #[tokio::test]
-async fn explicit_multi_destination_cascade_and_recording_lease_work() {
+async fn explicit_multi_destination_cascade_delete_tears_down_idle_and_spares_active_viewers() {
     let directory = tempfile::tempdir().unwrap();
     let database_url = sqlite_file_url(&directory, "liveman.db");
+    let session = |id: &str, cascade: Option<api::response::CascadeInfo>| api::response::Session {
+        id: id.into(),
+        created_at: 1,
+        leave_at: 0,
+        state: api::response::RTCPeerConnectionState::Connected,
+        cascade,
+        has_data_channel: false,
+        stats: Default::default(),
+    };
     let (a, _calls_a) = boot_upstream("a", "token-a").await;
-    let (b, _calls_b) = boot_upstream("b", "token-b").await;
-    let (c, _calls_c) = boot_upstream("c", "token-c").await;
+    let pull_stream = |pub_id: &str, viewer_id: Option<&str>| {
+        vec![api::response::Stream {
+            id: "room".into(),
+            created_at: 1,
+            publish: api::response::PubSub {
+                leave_at: 0,
+                sessions: vec![session(
+                    pub_id,
+                    Some(api::response::CascadeInfo {
+                        source_url: Some(format!("http://{a}/whep/room")),
+                        target_url: None,
+                        session_url: None,
+                    }),
+                )],
+            },
+            subscribe: api::response::PubSub {
+                leave_at: 0,
+                sessions: viewer_id
+                    .map(|id| vec![session(id, None)])
+                    .unwrap_or_default(),
+            },
+            codecs: vec![],
+            provisioned: false,
+            on_demand: false,
+            stats: Default::default(),
+            stats_scope: Default::default(),
+            cables: vec![],
+        }]
+    };
+    let (b, calls_b) = boot_upstream_with_streams("b", "token-b", pull_stream("hop-b", None)).await;
+    let (c, calls_c) =
+        boot_upstream_with_streams("c", "token-c", pull_stream("hop-c", Some("viewer-c"))).await;
     let dead_listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
         .await
         .unwrap();
@@ -1367,6 +1406,25 @@ async fn explicit_multi_destination_cascade_and_recording_lease_work() {
     .await;
     let client = reqwest::Client::new();
     wait_for_nodes(&client, liveman).await;
+    // Wait until node `c` reports its active viewer in Liveman's snapshot.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let list: Vec<api::response::Stream> = client
+                .get(format!("http://{liveman}/api/streams/?nodes=c"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if list.iter().any(|s| s.id == "room") {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
 
     let same_node = client
         .put(format!("http://{liveman}/api/cascades/room/a"))
@@ -1384,6 +1442,13 @@ async fn explicit_multi_destination_cascade_and_recording_lease_work() {
         .unwrap();
     assert_eq!(missing_node.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
+    let missing_delete = client
+        .delete(format!("http://{liveman}/api/cascades/room/ghost"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_delete.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
     let offline_node = client
         .put(format!("http://{liveman}/api/cascades/room/offline"))
         .json(&serde_json::json!({ "sourceNode": "a" }))
@@ -1394,7 +1459,7 @@ async fn explicit_multi_destination_cascade_and_recording_lease_work() {
 
     let first = client
         .put(format!("http://{liveman}/api/cascades/room/b"))
-        .json(&serde_json::json!({ "sourceNode": "a", "recordingRequired": true }))
+        .json(&serde_json::json!({ "sourceNode": "a", "persistent": true }))
         .send()
         .await
         .unwrap();
@@ -1402,7 +1467,7 @@ async fn explicit_multi_destination_cascade_and_recording_lease_work() {
 
     let second = client
         .put(format!("http://{liveman}/api/cascades/room/c"))
-        .json(&serde_json::json!({ "sourceNode": "a", "recordingRequired": false }))
+        .json(&serde_json::json!({ "sourceNode": "a", "persistent": false }))
         .send()
         .await
         .unwrap();
@@ -1430,7 +1495,7 @@ async fn explicit_multi_destination_cascade_and_recording_lease_work() {
         .await
         .unwrap()
         .unwrap()
-        .recording_required
+        .persistent
     );
     assert!(
         !liveman::entity::cluster_cascade_intent::Entity::find_by_id((
@@ -1441,26 +1506,217 @@ async fn explicit_multi_destination_cascade_and_recording_lease_work() {
         .await
         .unwrap()
         .unwrap()
-        .recording_required
+        .persistent
     );
 
-    let released = client
-        .delete(format!("http://{liveman}/api/cascades/room/b/recording"))
+    // Upgrade `c` to persistent so we can verify viewer-sparing downgrade on DELETE.
+    let persist_c = client
+        .put(format!("http://{liveman}/api/cascades/room/c"))
+        .json(&serde_json::json!({ "sourceNode": "a", "persistent": true }))
         .send()
         .await
         .unwrap();
-    assert_eq!(released.status(), StatusCode::NO_CONTENT);
+    assert_eq!(persist_c.status(), StatusCode::NO_CONTENT);
+
+    // Idle destination `b`: DELETE immediately removes the intent and tears down the hop.
+    let deleted_idle = client
+        .delete(format!("http://{liveman}/api/cascades/room/b"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted_idle.status(), StatusCode::NO_CONTENT);
     assert!(
-        !liveman::entity::cluster_cascade_intent::Entity::find_by_id((
+        liveman::entity::cluster_cascade_intent::Entity::find_by_id((
             "room".to_string(),
             "b".to_string(),
         ))
         .one(db.get_connection())
         .await
         .unwrap()
-        .unwrap()
-        .recording_required
+        .is_none()
     );
+    assert!(
+        calls_b
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|call| call == "b:room/hop-b"),
+        "expected immediate teardown of idle hop on b, got {:?}",
+        *calls_b.lock().unwrap()
+    );
+
+    // Idempotent second DELETE returns 204.
+    let deleted_again = client
+        .delete(format!("http://{liveman}/api/cascades/room/b"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted_again.status(), StatusCode::NO_CONTENT);
+
+    // Active viewer on destination `c`: DELETE downgrades persistent=false without teardown.
+    let downgraded = client
+        .delete(format!("http://{liveman}/api/cascades/room/c"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(downgraded.status(), StatusCode::NO_CONTENT);
+    assert!(
+        !liveman::entity::cluster_cascade_intent::Entity::find_by_id((
+            "room".to_string(),
+            "c".to_string(),
+        ))
+        .one(db.get_connection())
+        .await
+        .unwrap()
+        .unwrap()
+        .persistent
+    );
+    assert!(
+        calls_c.lock().unwrap().is_empty(),
+        "expected active viewer hop on c to be spared, got {:?}",
+        *calls_c.lock().unwrap()
+    );
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn nodes_sse_pushes_initial_snapshot_and_online_transitions() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (drop_tx, drop_rx) = oneshot::channel::<()>();
+    let listener_up = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .unwrap();
+    let up_addr = listener_up.local_addr().unwrap();
+    let up_task = tokio::spawn(async move {
+        let mut drop_rx = drop_rx;
+        loop {
+            tokio::select! {
+                _ = &mut drop_rx => return,
+                accepted = listener_up.accept() => {
+                    let Ok((mut socket, _)) = accepted else { return };
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = socket.read(&mut buf).await else { continue };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if !req.starts_with("GET /api/sse/streams") {
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        continue;
+                    }
+                    let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                    if socket.write_all(header.as_bytes()).await.is_err() {
+                        continue;
+                    }
+                    loop {
+                        tokio::select! {
+                            _ = &mut drop_rx => return,
+                            res = socket.write_all(b": keepalive\n\n") => {
+                                if res.is_err() {
+                                    break;
+                                }
+                                let _ = socket.flush().await;
+                                tokio::time::sleep(Duration::from_millis(40)).await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .unwrap();
+    let liveman = listener.local_addr().unwrap();
+    let mut cfg = liveman::config::Config::default();
+    cfg.http.listen = liveman;
+    cfg.database.url = "sqlite::memory:".to_string();
+    cfg.nodes = vec![liveman::config::Node {
+        alias: "sse-a".to_string(),
+        url: format!("http://{up_addr}"),
+        mode: liveman::config::UpdateMode::Sse,
+        ..Default::default()
+    }];
+    cfg.validate().unwrap();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let server_task = tokio::spawn(liveman::serve(cfg, listener, async {
+        let _ = stop_rx.await;
+    }));
+
+    let client = reqwest::Client::new();
+    let mut resp = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(resp) = client
+                .get(format!("http://{liveman}/api/sse/nodes"))
+                .send()
+                .await
+                && resp.status().is_success()
+            {
+                return resp;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let mut buffer = String::new();
+    async fn next_nodes(resp: &mut reqwest::Response, buf: &mut String) -> Value {
+        loop {
+            if let Some(pos) = buf.find("\n\n") {
+                let frame = buf[..pos].to_string();
+                buf.drain(..pos + 2);
+                let data: Vec<&str> = frame
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data:"))
+                    .map(str::trim_start)
+                    .collect();
+                if !data.is_empty() {
+                    return serde_json::from_str(&data.join("\n")).unwrap();
+                }
+                continue;
+            }
+            let chunk = resp.chunk().await.unwrap().expect("sse ended early");
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    }
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let nodes = next_nodes(&mut resp, &mut buffer).await;
+            if nodes.as_array().is_some_and(|arr| {
+                arr.len() == 1 && arr[0]["alias"] == "sse-a" && arr[0]["status"] == "running"
+            }) {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("did not observe sse-a running via /api/sse/nodes");
+
+    let _ = drop_tx.send(());
+    up_task.await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let nodes = next_nodes(&mut resp, &mut buffer).await;
+            if nodes.as_array().is_some_and(|arr| {
+                arr.len() == 1 && arr[0]["alias"] == "sse-a" && arr[0]["status"] == "stopped"
+            }) {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("did not observe sse-a stopped transition via /api/sse/nodes");
+
+    // Graceful shutdown must complete promptly even while the SSE stream is open.
+    let _ = stop_tx.send(());
+    tokio::time::timeout(Duration::from_secs(3), server_task)
+        .await
+        .expect("liveman graceful shutdown hung with open /api/sse/nodes client")
+        .unwrap();
 }
 
 #[cfg(feature = "sqlite")]

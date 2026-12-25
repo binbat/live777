@@ -37,6 +37,12 @@ export function getNodes() {
     return w.url('/api/nodes/').get().json<Node[]>();
 }
 
+export const NODES_SSE_URL = '/api/sse/nodes';
+
+export function parseNodesSSE(data: string): Node[] {
+    return JSON.parse(data) as Node[];
+}
+
 export { type ServerInfo, type Stream };
 
 export function getStreams(nodes?: string[]) {

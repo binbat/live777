@@ -37,7 +37,7 @@ pub(crate) struct CascadeTrack {
     pub stream: String,
     pub src: String,
     pub dst: String,
-    pub recording_required: bool,
+    pub persistent: bool,
     pub synced_updated_at: Option<i64>,
     pub subs_closed: bool,
     pub attempts: u32,
@@ -52,7 +52,7 @@ impl CascadeTrack {
             stream,
             src,
             dst,
-            recording_required: false,
+            persistent: false,
             synced_updated_at: None,
             subs_closed: false,
             attempts: 0,
@@ -62,8 +62,8 @@ impl CascadeTrack {
         }
     }
 
-    fn with_shared(mut self, recording_required: bool, updated_at: i64) -> Self {
-        self.recording_required = recording_required;
+    fn with_shared(mut self, persistent: bool, updated_at: i64) -> Self {
+        self.persistent = persistent;
         self.synced_updated_at = Some(updated_at);
         self
     }
@@ -135,7 +135,7 @@ impl CascadeCoordinator {
         stream: String,
         source_node: String,
         destination_node: String,
-        recording_required: Option<bool>,
+        persistent: Option<bool>,
     ) -> Result<()> {
         if source_node == destination_node {
             return Err(AppError::BadRequest(
@@ -148,37 +148,90 @@ impl CascadeCoordinator {
         let updated_at = self
             .inner
             .cluster
-            .put_cascade_intent(&stream, &source_node, &destination_node, recording_required)
+            .put_cascade_intent(&stream, &source_node, &destination_node, persistent)
             .await?;
         self.upsert_local_intent(
             stream,
             source_node,
             destination_node,
-            recording_required,
+            persistent,
             updated_at,
         );
         self.inner.notify.notify_one();
         Ok(())
     }
 
-    pub(crate) async fn release_recording_lease(
+    pub(crate) async fn delete_explicit_intent(
         &self,
         stream: &str,
         destination_node: &str,
     ) -> Result<()> {
         self.inner
-            .cluster
-            .set_cascade_recording_required(stream, destination_node, false)
-            .await?;
-        if let Some(track) = self
+            .registry
+            .node(destination_node)
+            .ok_or(AppError::UnknownNode)?;
+        self.inner
+            .registry
+            .ensure_poll_fresh(&self.inner.client)
+            .await;
+
+        let track = if let Some(track) = self.get_intent(stream, destination_node) {
+            track
+        } else if let Some(record) = self
             .inner
+            .cluster
+            .cascade_intent(stream, destination_node)
+            .await?
+        {
+            CascadeTrack::new(record.stream, record.source_node, record.destination_node)
+                .with_shared(record.persistent, record.updated_at)
+        } else {
+            return Ok(());
+        };
+
+        let online_streams = self.inner.registry.online_streams_by_node();
+        let has_viewers = has_active_viewers(&online_streams, destination_node, stream)
+            || self
+                .inner
+                .registry
+                .pending_sub_count(destination_node, stream)
+                > 0;
+        if has_viewers {
+            self.inner
+                .cluster
+                .set_cascade_persistent(stream, destination_node, false)
+                .await?;
+            if let Some(local) = self
+                .inner
+                .intents
+                .write()
+                .unwrap()
+                .get_mut(&(stream.to_string(), destination_node.to_string()))
+            {
+                local.persistent = false;
+            }
+            return Ok(());
+        }
+
+        self.inner
+            .cluster
+            .remove_cascade_intent_if_unmodified(stream, destination_node, None, false)
+            .await?;
+        self.inner
             .intents
             .write()
             .unwrap()
-            .get_mut(&(stream.to_string(), destination_node.to_string()))
-        {
-            track.recording_required = false;
-        }
+            .remove(&(stream.to_string(), destination_node.to_string()));
+        let map_server: HashMap<String, NodeHandle> = self
+            .inner
+            .registry
+            .nodes()
+            .into_iter()
+            .map(|n| (n.alias.clone(), n))
+            .collect();
+        let map_url_server = self.inner.registry.nodes_by_origin_url();
+        self.teardown_hop(&track, false, &map_server, &map_url_server)
+            .await;
         Ok(())
     }
 
@@ -195,7 +248,7 @@ impl CascadeCoordinator {
                 record.stream,
                 record.source_node,
                 record.destination_node,
-                record.recording_required,
+                record.persistent,
                 record.updated_at,
             );
             self.inner.notify.notify_one();
@@ -378,7 +431,7 @@ impl CascadeCoordinator {
                     current.stream,
                     current.source_node,
                     current.destination_node,
-                    current.recording_required,
+                    current.persistent,
                     current.updated_at,
                 );
                 continue;
@@ -390,7 +443,7 @@ impl CascadeCoordinator {
                     &record.stream,
                     &record.source_node,
                     &record.destination_node,
-                    Some(record.recording_required),
+                    Some(record.persistent),
                 )
                 .await?;
             let key = (record.stream.clone(), record.destination_node.clone());
@@ -399,7 +452,7 @@ impl CascadeCoordinator {
                 record.stream,
                 record.source_node,
                 record.destination_node,
-                Some(record.recording_required),
+                Some(record.persistent),
                 updated_at,
             );
             if was_healthy
@@ -484,10 +537,10 @@ impl CascadeCoordinator {
                         track.attempts = 0;
                         track.next_attempt = Instant::now();
                     }
-                    if record.recording_required {
+                    if record.persistent {
                         track.idle_since = None;
                     }
-                    track.recording_required = record.recording_required;
+                    track.persistent = record.persistent;
                     track.synced_updated_at = Some(
                         track
                             .synced_updated_at
@@ -502,7 +555,7 @@ impl CascadeCoordinator {
                             record.source_node,
                             record.destination_node,
                         )
-                        .with_shared(record.recording_required, record.updated_at),
+                        .with_shared(record.persistent, record.updated_at),
                     );
                 }
             }
@@ -518,7 +571,7 @@ impl CascadeCoordinator {
         stream: String,
         src: String,
         dst: String,
-        recording_required: Option<bool>,
+        persistent: Option<bool>,
         updated_at: i64,
     ) {
         let mut intents = self.inner.intents.write().unwrap();
@@ -532,9 +585,9 @@ impl CascadeCoordinator {
                     track.attempts = 0;
                     track.next_attempt = Instant::now();
                 }
-                if let Some(required) = recording_required {
-                    track.recording_required = required;
-                    if required {
+                if let Some(flag) = persistent {
+                    track.persistent = flag;
+                    if flag {
                         track.idle_since = None;
                     }
                 }
@@ -542,8 +595,8 @@ impl CascadeCoordinator {
             }
             None => {
                 let mut track = CascadeTrack::new(stream, src, dst)
-                    .with_shared(recording_required.unwrap_or(false), updated_at);
-                if track.recording_required {
+                    .with_shared(persistent.unwrap_or(false), updated_at);
+                if track.persistent {
                     track.idle_since = None;
                 }
                 intents.insert(key, track);
@@ -556,10 +609,10 @@ impl CascadeCoordinator {
         stream: String,
         src: String,
         dst: String,
-        recording_required: bool,
+        persistent: bool,
         updated_at: i64,
     ) {
-        self.upsert_local_intent(stream, src, dst, Some(recording_required), updated_at);
+        self.upsert_local_intent(stream, src, dst, Some(persistent), updated_at);
     }
 
     fn mark_demand(&self, stream: &str, dst: &str, updated_at: i64) {
@@ -621,7 +674,7 @@ impl CascadeCoordinator {
     async fn remove_shared_if_unmodified(
         &self,
         track: &CascadeTrack,
-        require_not_recording: bool,
+        require_not_persistent: bool,
     ) -> bool {
         match self
             .inner
@@ -630,7 +683,7 @@ impl CascadeCoordinator {
                 &track.stream,
                 &track.dst,
                 track.synced_updated_at,
-                require_not_recording,
+                require_not_persistent,
             )
             .await
         {
@@ -649,7 +702,7 @@ impl CascadeCoordinator {
                         fresh.stream,
                         fresh.source_node,
                         fresh.destination_node,
-                        fresh.recording_required,
+                        fresh.persistent,
                         fresh.updated_at,
                     ),
                     Ok(None) => {
@@ -774,11 +827,51 @@ impl CascadeCoordinator {
             return IntentOutcome::Keep;
         }
 
-        if track.was_healthy && !has_viewers && !track.recording_required {
+        if track.was_healthy && !has_viewers && !track.persistent {
             return IntentOutcome::Keep;
         }
         if Instant::now() < track.next_attempt {
             return IntentOutcome::Keep;
+        }
+
+        // Re-check durable intent right before issuing a hop so a peer replica
+        // cannot re-create a cascade deleted within the last sync interval.
+        let mut src = src;
+        if track.synced_updated_at.is_some() {
+            match self
+                .inner
+                .cluster
+                .cascade_intent(&track.stream, &track.dst)
+                .await
+            {
+                Ok(None) => return IntentOutcome::Dropped,
+                Ok(Some(fresh)) => {
+                    if track.src != fresh.source_node {
+                        let Some(next_src) = self.inner.registry.node(&fresh.source_node) else {
+                            return IntentOutcome::Dropped;
+                        };
+                        track.src = fresh.source_node;
+                        track.subs_closed = false;
+                        track.was_healthy = false;
+                        track.attempts = 0;
+                        src = next_src;
+                    }
+                    track.persistent = fresh.persistent;
+                    track.synced_updated_at = Some(fresh.updated_at);
+                    if track.was_healthy && !has_viewers && !track.persistent {
+                        return IntentOutcome::Keep;
+                    }
+                }
+                Err(error) => {
+                    error!(
+                        ?error,
+                        stream = %track.stream,
+                        dst = %track.dst,
+                        "failed to verify cascade intent before issue"
+                    );
+                    return IntentOutcome::Keep;
+                }
+            }
         }
 
         let mode = self.inner.config.cascade.mode.clone();
@@ -881,7 +974,7 @@ impl CascadeCoordinator {
                 .get(&track.src)
                 .is_some_and(|streams| streams.iter().any(|s| s.id == track.stream));
             let has_viewers = has_active_viewers(&online_streams, &track.dst, &track.stream);
-            if track.recording_required || has_viewers {
+            if track.persistent || has_viewers {
                 track.idle_since = None;
             } else if track.idle_since.is_none() {
                 track.idle_since = Some(Instant::now());
@@ -939,7 +1032,7 @@ impl CascadeCoordinator {
                             shared.stream,
                             shared.source_node.clone(),
                             shared.destination_node,
-                            shared.recording_required,
+                            shared.persistent,
                             shared.updated_at,
                         );
                         if shared.source_node == *alias {
@@ -1020,7 +1113,7 @@ impl CascadeCoordinator {
                             shared.stream,
                             shared.source_node.clone(),
                             shared.destination_node,
-                            shared.recording_required,
+                            shared.persistent,
                             shared.updated_at,
                         );
                         if shared.source_node == src.alias {
@@ -1258,7 +1351,7 @@ impl CascadeCoordinator {
             }
             let sibling_active = self
                 .get_intent(stream, &peer_alias)
-                .is_some_and(|s| s.attempts > 0 || s.was_healthy || s.recording_required)
+                .is_some_and(|s| s.attempts > 0 || s.was_healthy || s.persistent)
                 || online_streams.get(&peer_alias).is_some_and(|streams| {
                     streams.iter().any(|s| {
                         s.id == stream

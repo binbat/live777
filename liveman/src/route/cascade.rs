@@ -12,7 +12,7 @@ use crate::{AppState, result::Result};
 pub struct PutCascadeIntent {
     source_node: String,
     #[serde(default)]
-    recording_required: Option<bool>,
+    persistent: Option<bool>,
 }
 
 pub async fn put_intent(
@@ -22,23 +22,18 @@ pub async fn put_intent(
 ) -> Result<StatusCode> {
     state
         .cascade
-        .put_explicit_intent(
-            stream,
-            request.source_node,
-            destination,
-            request.recording_required,
-        )
+        .put_explicit_intent(stream, request.source_node, destination, request.persistent)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub async fn release_recording(
+pub async fn delete_intent(
     State(state): State<AppState>,
     Path((stream, destination)): Path<(String, String)>,
 ) -> Result<StatusCode> {
     state
         .cascade
-        .release_recording_lease(&stream, &destination)
+        .delete_explicit_intent(&stream, &destination)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

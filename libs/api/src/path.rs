@@ -33,7 +33,6 @@ pub mod route {
     pub const STREAM_CABLE_MESSAGES: &str = "/api/streams/{stream}/cables/{label}/messages";
     pub const CASCADE: &str = "/api/cascade/{stream}";
     pub const CASCADE_INTENT: &str = "/api/cascades/{stream}/{destination}";
-    pub const CASCADE_INTENT_RECORDING: &str = "/api/cascades/{stream}/{destination}/recording";
     pub const TARGETS: &str = "/api/targets/{stream}";
     pub const RECORD: &str = "/api/record/{stream}";
 }
@@ -103,16 +102,12 @@ pub fn cascade_intent(stream: &str, destination: &str) -> String {
     )
 }
 
-pub fn cascade_intent_recording(stream: &str, destination: &str) -> String {
-    format!(
-        "/api/cascades/{}/{}/recording",
-        encode_segment(stream),
-        encode_segment(destination)
-    )
-}
-
 pub fn targets(stream: &str) -> String {
     format!("/api/targets/{}", encode_segment(stream))
+}
+
+pub fn nodes_sse() -> &'static str {
+    "/api/sse/nodes"
 }
 
 pub fn streams_sse() -> &'static str {
@@ -162,10 +157,6 @@ mod tests {
         assert_eq!(
             cascade_intent("room 1", "edge 0"),
             "/api/cascades/room%201/edge%200"
-        );
-        assert_eq!(
-            cascade_intent_recording("room 1", "edge 0"),
-            "/api/cascades/room%201/edge%200/recording"
         );
     }
 

@@ -36,7 +36,7 @@ pub(crate) struct CascadeIntentRecord {
     pub(crate) stream: String,
     pub(crate) source_node: String,
     pub(crate) destination_node: String,
-    pub(crate) recording_required: bool,
+    pub(crate) persistent: bool,
     pub(crate) updated_at: i64,
 }
 
@@ -485,24 +485,24 @@ impl ClusterState {
         stream: &str,
         source_node: &str,
         destination_node: &str,
-        recording_required: Option<bool>,
+        persistent: Option<bool>,
     ) -> Result<i64> {
         if self.db.get_database_backend() == DbBackend::Postgres {
-            let sql = if recording_required.is_some() {
+            let sql = if persistent.is_some() {
                 format!(
                     "INSERT INTO liveman_cascade_intents \
-                     (stream, destination_node, source_node, recording_required, updated_at) \
+                     (stream, destination_node, source_node, persistent, updated_at) \
                      VALUES ($1, $2, $3, $4, {PG_NOW_MS_EXPR}) \
                      ON CONFLICT (stream, destination_node) DO UPDATE SET \
                          source_node = EXCLUDED.source_node, \
-                         recording_required = EXCLUDED.recording_required, \
+                         persistent = EXCLUDED.persistent, \
                          updated_at = EXCLUDED.updated_at \
                      RETURNING updated_at"
                 )
             } else {
                 format!(
                     "INSERT INTO liveman_cascade_intents \
-                     (stream, destination_node, source_node, recording_required, updated_at) \
+                     (stream, destination_node, source_node, persistent, updated_at) \
                      VALUES ($1, $2, $3, $4, {PG_NOW_MS_EXPR}) \
                      ON CONFLICT (stream, destination_node) DO UPDATE SET \
                          source_node = EXCLUDED.source_node, \
@@ -519,7 +519,7 @@ impl ClusterState {
                         stream.into(),
                         destination_node.into(),
                         source_node.into(),
-                        recording_required.unwrap_or(false).into(),
+                        persistent.unwrap_or(false).into(),
                     ],
                 ))
                 .await?
@@ -538,14 +538,14 @@ impl ClusterState {
             cluster_cascade_intent::Column::SourceNode,
             cluster_cascade_intent::Column::UpdatedAt,
         ]);
-        if recording_required.is_some() {
-            conflict.update_column(cluster_cascade_intent::Column::RecordingRequired);
+        if persistent.is_some() {
+            conflict.update_column(cluster_cascade_intent::Column::Persistent);
         }
         cluster_cascade_intent::Entity::insert(cluster_cascade_intent::ActiveModel {
             stream: Set(stream.to_string()),
             destination_node: Set(destination_node.to_string()),
             source_node: Set(source_node.to_string()),
-            recording_required: Set(recording_required.unwrap_or(false)),
+            persistent: Set(persistent.unwrap_or(false)),
             updated_at: Set(now),
         })
         .on_conflict(conflict.to_owned())
@@ -554,20 +554,20 @@ impl ClusterState {
         Ok(now)
     }
 
-    pub(crate) async fn set_cascade_recording_required(
+    pub(crate) async fn set_cascade_persistent(
         &self,
         stream: &str,
         destination_node: &str,
-        required: bool,
+        persistent: bool,
     ) -> Result<()> {
         let mut query = cluster_cascade_intent::Entity::update_many().col_expr(
-            cluster_cascade_intent::Column::RecordingRequired,
-            Expr::value(required),
+            cluster_cascade_intent::Column::Persistent,
+            Expr::value(persistent),
         );
-        // Only refreshing demand (`required = true`) bumps `updated_at`.
-        // Releasing a recording lease preserves `updated_at` so replicas allow
-        // the idle reaper to proceed instead of treating release as fresh demand.
-        if required {
+        // Only refreshing demand (`persistent = true`) bumps `updated_at`.
+        // Downgrading `persistent` to `false` preserves `updated_at` so replicas
+        // allow the idle reaper to proceed instead of treating release as fresh demand.
+        if persistent {
             let updated_at_expr = if self.db.get_database_backend() == DbBackend::Postgres {
                 Expr::cust(PG_NOW_MS_EXPR)
             } else {
@@ -588,7 +588,7 @@ impl ClusterState {
         stream: &str,
         destination_node: &str,
         max_updated_at: Option<i64>,
-        require_not_recording: bool,
+        require_not_persistent: bool,
     ) -> Result<bool> {
         let mut query = cluster_cascade_intent::Entity::delete_many()
             .filter(cluster_cascade_intent::Column::Stream.eq(stream))
@@ -596,8 +596,8 @@ impl ClusterState {
         if let Some(updated_at) = max_updated_at {
             query = query.filter(cluster_cascade_intent::Column::UpdatedAt.lte(updated_at));
         }
-        if require_not_recording {
-            query = query.filter(cluster_cascade_intent::Column::RecordingRequired.eq(false));
+        if require_not_persistent {
+            query = query.filter(cluster_cascade_intent::Column::Persistent.eq(false));
         }
         Ok(query.exec(&self.db).await?.rows_affected > 0)
     }
@@ -625,7 +625,7 @@ impl ClusterState {
             stream: intent.stream,
             source_node: intent.source_node,
             destination_node: intent.destination_node,
-            recording_required: intent.recording_required,
+            persistent: intent.persistent,
             updated_at: intent.updated_at,
         }))
     }
@@ -639,7 +639,7 @@ impl ClusterState {
                 stream: intent.stream,
                 source_node: intent.source_node,
                 destination_node: intent.destination_node,
-                recording_required: intent.recording_required,
+                persistent: intent.persistent,
                 updated_at: intent.updated_at,
             })
             .collect())
@@ -965,9 +965,9 @@ mod tests {
                 .any(|intent| intent.destination_node == "viewer-a")
         );
         assert!(
-            intents.iter().any(|intent| {
-                intent.destination_node == "viewer-b" && intent.recording_required
-            })
+            intents
+                .iter()
+                .any(|intent| { intent.destination_node == "viewer-b" && intent.persistent })
         );
         replica
             .put_cascade_intent("camera", "anchor", "viewer-b", None)
@@ -979,10 +979,10 @@ mod tests {
                 .await
                 .unwrap()
                 .iter()
-                .any(|intent| intent.destination_node == "viewer-b" && intent.recording_required)
+                .any(|intent| intent.destination_node == "viewer-b" && intent.persistent)
         );
         replica
-            .set_cascade_recording_required("camera", "viewer-b", false)
+            .set_cascade_persistent("camera", "viewer-b", false)
             .await
             .unwrap();
         assert!(
@@ -991,7 +991,7 @@ mod tests {
                 .await
                 .unwrap()
                 .iter()
-                .any(|intent| intent.destination_node == "viewer-b" && !intent.recording_required)
+                .any(|intent| intent.destination_node == "viewer-b" && !intent.persistent)
         );
 
         assert!(
@@ -1251,7 +1251,7 @@ mod tests {
             .unwrap()
             .expect("cascade intent should exist");
         assert_eq!(found.source_node, "anchor");
-        assert!(found.recording_required);
+        assert!(found.persistent);
         assert!(
             state
                 .cascade_intent("camera", "missing")
@@ -1279,7 +1279,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn conditional_cascade_delete_preserves_refreshed_or_recording_intents() {
+    async fn conditional_cascade_delete_preserves_refreshed_or_persistent_intents() {
         let state = state().await;
         let first_ts = state
             .put_cascade_intent("camera", "anchor", "viewer-a", None)
@@ -1307,7 +1307,7 @@ mod tests {
         );
 
         state
-            .set_cascade_recording_required("camera", "viewer-a", true)
+            .set_cascade_persistent("camera", "viewer-a", true)
             .await
             .unwrap();
         let locked = state
@@ -1327,7 +1327,7 @@ mod tests {
                 .unwrap()
         );
         state
-            .set_cascade_recording_required("camera", "viewer-a", false)
+            .set_cascade_persistent("camera", "viewer-a", false)
             .await
             .unwrap();
         let released = state
@@ -1336,7 +1336,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(released.updated_at, locked.updated_at);
-        assert!(!released.recording_required);
+        assert!(!released.persistent);
         assert!(
             state
                 .remove_cascade_intent_if_unmodified(
@@ -2107,10 +2107,10 @@ mod postgres_tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(preserved.recording_required);
+            assert!(preserved.persistent);
 
             state
-                .set_cascade_recording_required("cam-a", "viewer-a", false)
+                .set_cascade_persistent("cam-a", "viewer-a", false)
                 .await
                 .unwrap();
             let released = state
@@ -2119,11 +2119,11 @@ mod postgres_tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(released.updated_at, second_ts);
-            assert!(!released.recording_required);
+            assert!(!released.persistent);
 
             tokio::time::sleep(Duration::from_millis(5)).await;
             state
-                .set_cascade_recording_required("cam-a", "viewer-a", true)
+                .set_cascade_persistent("cam-a", "viewer-a", true)
                 .await
                 .unwrap();
             let reacquired = state
@@ -2132,10 +2132,10 @@ mod postgres_tests {
                 .unwrap()
                 .unwrap();
             assert!(reacquired.updated_at > second_ts);
-            assert!(reacquired.recording_required);
+            assert!(reacquired.persistent);
 
             state
-                .set_cascade_recording_required("cam-a", "viewer-a", false)
+                .set_cascade_persistent("cam-a", "viewer-a", false)
                 .await
                 .unwrap();
             assert!(

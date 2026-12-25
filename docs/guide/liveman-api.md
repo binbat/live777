@@ -116,6 +116,14 @@ For Example:
 ]
 ```
 
+### Stream nodes (SSE)
+
+`GET` `/api/sse/nodes`
+
+Response: [200] `text/event-stream`
+
+Sends the same JSON array payload as `GET /api/nodes/` on connect and re-sends it whenever node presence, online status, cached `info`, or policy overrides change (with a 3 s idle poll cadence for `poll`-mode nodes). Identical consecutive payloads are suppressed, and graceful shutdown terminates open streams cleanly.
+
 ### Node capacity policy (and draining)
 
 `GET` `/api/nodes/{alias}/policy` — returns the effective policy `{ "pubMax": number | null, "subMax": number | null }` (`null` means unlimited).
@@ -154,19 +162,19 @@ Request:
 ```json
 {
   "sourceNode": "edge-0",
-  "recordingRequired": true
+  "persistent": true
 }
 ```
 
-- `recordingRequired` (optional boolean): when `true`, prevents the idle reaper from tearing down the hop even with zero active viewers.
+- `persistent` (optional boolean): when `true`, keeps the hop alive even with zero active viewers instead of letting the idle reaper tear it down.
 - Stream-scoped JWTs require management scope (`x`) matching `{stream}`.
 - Returns `204 No Content`, or plain-text `400` (`sourceNode == destination`), `422` (unknown node), or `502` (offline node).
 
-### Release a recording lease on a cascade intent
+### Delete a cascade intent
 
-`DELETE` `/api/cascades/{stream}/{destination}/recording`
+`DELETE` `/api/cascades/{stream}/{destination}`
 
-Clears `recordingRequired` without refreshing demand timestamp so the idle reaper can reclaim the hop once viewers leave. Requires management scope (`x`) matching `{stream}`. Returns `204 No Content`.
+Removes the explicit intent and tears down the hop immediately when the destination node has no active or pending viewers. When viewers are still attached on the destination node, it downgrades `persistent` to `false` without bumping the demand timestamp so current viewers are not interrupted and the idle reaper reclaims the hop once they leave. Requires management scope (`x`) matching `{stream}`. Returns `204 No Content` (idempotent if no intent exists), or plain-text `422` for an unknown destination node.
 
 ## Source
 

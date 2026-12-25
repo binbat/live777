@@ -292,7 +292,7 @@ ones.
 - `liveman/src/` — layered around `node/` (`NodeRegistry`, `NodeClient`,
   background poll/SSE/info/net4mqtt `collector`), `cascade.rs`
   (`CascadeCoordinator`, multi-destination `(stream, dst)` intents synced with
-  `liveman_cascade_intents`, `recordingRequired` leases, and stream-scoped
+  `liveman_cascade_intents`, `persistent` flags, and stream-scoped
   Push cascade JWTs), `router.rs` (`SessionRouter`, strict node pinning,
   cross-replica `liveman_session_routes` + `AuthPrincipal` session ownership,
   rollback, `http.public` prefixing for `Location` and WHEP layer `Link`
@@ -301,16 +301,16 @@ ones.
   strictly with plain-text `422`/`502`/`503`/`404`/`403` without cross-node
   fallback, `GET`/`PUT`/`DELETE /api/nodes/{alias}/policy` persist
   `(pub_max, sub_max)` capacity overrides across replicas (`pubMax = 0,
-  subMax = 0` drains a node), and `PUT /api/cascades/{stream}/{destination}` /
-  `DELETE /api/cascades/{stream}/{destination}/recording` manage explicit
-  multi-destination cascade intents.
-  The dashboard's streams
-  table is SSE-pushed like liveion's: `GET /api/sse/streams`
-  (`route/stream.rs::sse`, same `?nodes=` filter as `GET /api/streams/`)
-  sends the merged cluster view on connect and re-sends it whenever
-  `Storage`'s watch version bumps and on a 3 s idle cadence that drives the
+  subMax = 0` drains a node), and `PUT`/`DELETE /api/cascades/{stream}/{destination}`
+  manage explicit multi-destination cascade intents (immediate teardown when
+  idle; downgrade `persistent = false` when viewers remain).
+  The dashboard's streams and nodes tables are SSE-pushed: `GET /api/sse/streams`
+  (`route/stream.rs::sse`, same `?nodes=` filter as `GET /api/streams/`) and
+  `GET /api/sse/nodes` (`route/node.rs::sse`)
+  send the current snapshot on connect and re-send it whenever
+  `NodeRegistry`'s watch version bumps and on a 3 s idle cadence that drives the
   throttled lazy poll of poll-mode nodes; identical consecutive payloads are
-  suppressed, and the loop selects on the server's `CancellationToken` so a
+  suppressed, and both loops select on the server's `CancellationToken` so a
   streaming response cannot hold graceful shutdown open.
 - `liveman/src/service/` — business logic (database, `cluster_state` HA
   tables/DB-clock cleanup/`recorder` & `usage` leader

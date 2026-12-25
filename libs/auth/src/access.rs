@@ -74,20 +74,12 @@ fn session_path_matches(path: &str, id: &str, layer: bool) -> bool {
         && decoded_segment(stream).is_some_and(|stream| stream.as_ref() == id)
 }
 
-fn cascade_intent_path_matches(path: &str, id: &str, recording: bool) -> bool {
+fn cascade_intent_path_matches(path: &str, id: &str) -> bool {
     let Some((stream, destination)) = path
         .strip_prefix("/api/cascades/")
         .and_then(|rest| rest.split_once('/'))
     else {
         return false;
-    };
-    let destination = if recording {
-        let Some(destination) = destination.strip_suffix("/recording") else {
-            return false;
-        };
-        destination
-    } else {
-        destination
     };
     !stream.is_empty()
         && !destination.is_empty()
@@ -188,10 +180,7 @@ fn allowed(claims: &Claims, method: &Method, path: &str) -> bool {
         (id, &Method::POST, path) if stream_path_matches(path, "/api/cascade/", id) => {
             Access::from(claims.mode).x
         }
-        (id, &Method::PUT, path) if cascade_intent_path_matches(path, id, false) => {
-            Access::from(claims.mode).x
-        }
-        (id, &Method::DELETE, path) if cascade_intent_path_matches(path, id, true) => {
+        (id, &Method::PUT | &Method::DELETE, path) if cascade_intent_path_matches(path, id) => {
             Access::from(claims.mode).x
         }
         // Cable messages: both directions need the `x` scope. POST
@@ -612,7 +601,7 @@ mod tests {
         assert!(allowed(
             &claims("room 1", X),
             &Method::DELETE,
-            "/api/cascades/room%201/edge%200/recording"
+            "/api/cascades/room%201/edge%200"
         ));
         for mode in [R, W, 0] {
             assert!(!allowed(
@@ -623,12 +612,17 @@ mod tests {
             assert!(!allowed(
                 &claims("room", mode),
                 &Method::DELETE,
-                "/api/cascades/room/edge0/recording"
+                "/api/cascades/room/edge0"
             ));
         }
         assert!(!allowed(
             &claims("room", X),
             &Method::PUT,
+            "/api/cascades/other/edge0"
+        ));
+        assert!(!allowed(
+            &claims("room", X),
+            &Method::DELETE,
             "/api/cascades/other/edge0"
         ));
         assert!(!allowed(
@@ -644,7 +638,7 @@ mod tests {
         assert!(!allowed(
             &claims("room", X),
             &Method::DELETE,
-            "/api/cascades/room/edge0"
+            "/api/cascades/room/edge0/recording"
         ));
         assert!(allowed(
             &claims("*", X),

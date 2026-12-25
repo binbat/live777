@@ -115,6 +115,14 @@ Response: [200]
 ]
 ```
 
+### 节点列表实时推送（SSE）
+
+`GET` `/api/sse/nodes`
+
+响应: [200] `text/event-stream`
+
+建立连接时发送与 `GET /api/nodes/` 相同的 JSON 数组快照，并在节点上下线、发现/移除、缓存的 `info` 或策略覆盖发生变化时立即重推（同时以 3 s 周期驱动 `poll` 节点惰性刷新）；连续相同的负载会被去重抑制，优雅停机时会立即关闭连接。
+
 ### 节点容量策略（含排空与恢复）
 
 `GET` `/api/nodes/{alias}/policy` — 返回节点当前生效的策略 `{ "pubMax": number | null, "subMax": number | null }`（`null` 表示不限制）。
@@ -153,19 +161,19 @@ Liveman 在 `liveman_cascade_intents` 中按 `(stream, destination)` 管理级�
 ```json
 {
   "sourceNode": "edge-0",
-  "recordingRequired": true
+  "persistent": true
 }
 ```
 
-- `recordingRequired`（可选布尔值）：设为 `true` 时，即使目标节点当前没有观众，空闲回收器也不会拆除该跳点。
+- `persistent`（可选布尔值）：设为 `true` 时，即使目标节点当前没有观众，空闲回收器也不会拆除该跳点。
 - 流级 JWT 需要与 `{stream}` 匹配的管理权限（`x`）。
 - 响应 `204 No Content`；参数非法（`sourceNode == destination`）返回 `400`，未知节点返回 `422`，离线节点返回 `502`。
 
-### 释放级联意图的录制租约
+### 删除级联意图
 
-`DELETE` `/api/cascades/{stream}/{destination}/recording`
+`DELETE` `/api/cascades/{stream}/{destination}`
 
-清除 `recordingRequired` 且不刷新需求时间戳，以便在无观众时由空闲回收器自然回收该跳点。流级 JWT 需要与 `{stream}` 匹配的管理权限（`x`）。响应 `204 No Content`。
+当目标节点当前无活跃或待确认观众时，立即删除该意图并拆除对应级联跳点；若目标节点仍有观众，则仅将 `persistent` 降为 `false`（不刷新需求时间戳），避免中断现有观众，待观众离开后由空闲回收器自然回收。流级 JWT 需要与 `{stream}` 匹配的管理权限（`x`）。响应 `204 No Content`（意图不存在时幂等返回 `204`），未知目标节点返回 `422`。
 
 ## Source
 
