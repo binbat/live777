@@ -289,7 +289,14 @@ ones.
 - `livetwo` — WHIP publish core, isolated FFmpeg decode workers, multicast
   transport, client DataChannel bridges →
   [livetwo/AGENTS.md](livetwo/AGENTS.md).
-- `liveman/src/route/` — proxy/cascade/admin routes. The dashboard's streams
+- `liveman/src/route/` — proxy/cascade/admin routes. Session routes are backed
+  by shared `liveman_session_routes` (reconciled from authoritative node
+  snapshots, rolled back on write/`extra_ice` errors, preserving `http.public`
+  mount prefixes and stripping upstream `Host`). Node-pinned routes
+  (`/api/whip|whep/{alias}/{stream}`, `?nodes={alias}`) fail strictly with
+  plain-text `422`/`502`/`503`/`404` without cross-node fallback, and
+  `PUT /api/nodes/{alias}/state` persists node drain policies across replicas.
+  The dashboard's streams
   table is SSE-pushed like liveion's: `GET /api/sse/streams`
   (`route/stream.rs::sse`, same `?nodes=` filter as `GET /api/streams/`)
   sends the merged cluster view on connect and re-sends it whenever

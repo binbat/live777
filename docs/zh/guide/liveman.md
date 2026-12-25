@@ -217,6 +217,12 @@ token = "live777"
 url = "http://127.0.0.1:7777"
 # 每条流的订阅容量，用于 WHEP 路由与级联目标选择（缺省 = 不限制）
 sub_max = 1
+# 可选的新流与级联准入策略：
+# 省略时在重启间保留数据库中的持久化策略（默认 true）；
+# 显式配置时在启动时覆盖数据库值
+# accepting = true
+# 可选，在 GET /api/nodes/ 中上报的 PeerConnection 容量上限
+# max_peer_connections = 2000
 ```
 
 没有显式 `[[nodes]]` 条目的节点（主要是 net4mqtt 动态发现的节点）使用第一条命中的 `[[node_rules]]` glob 规则（无命中 = 不限制）。显式的 `[[nodes]] sub_max` 始终优先于规则：

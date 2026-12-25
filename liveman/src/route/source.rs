@@ -45,7 +45,8 @@ async fn proxy_sources(
         Some(query) => format!("{path}?{query}"),
         None => path.to_string(),
     };
-    *req.uri_mut() = Uri::try_from(path).map_err(|_| AppError::RequestProxyError)?;
+    *req.uri_mut() =
+        Uri::try_from(path).map_err(|_| AppError::BadRequest("invalid path".to_string()))?;
     match state.storage.get_map_server().get(alias).cloned() {
         Some(server) => super::proxy::request_proxy(state, req, &server).await,
         None => Err(AppError::NoAvailableNode),

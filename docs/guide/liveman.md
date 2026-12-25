@@ -217,6 +217,12 @@ url = "http://127.0.0.1:7777"
 # Per-stream subscriber capacity for WHEP routing and cascade target
 # selection (absent = unlimited)
 sub_max = 1
+# Optional admission policy for unpinned new streams and cascades:
+# omit to preserve the persisted database policy across restarts (default: true);
+# set explicitly to override the persisted value on startup
+# accepting = true
+# Optional PeerConnection limit reported in GET /api/nodes/
+# max_peer_connections = 2000
 ```
 
 Nodes without an explicit `[[nodes]]` entry — primarily dynamically discovered (net4mqtt) nodes — take their policy from the first matching `[[node_rules]]` glob (no match = unlimited). An explicit `[[nodes]] sub_max` always wins over the rules:

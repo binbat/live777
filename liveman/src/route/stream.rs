@@ -290,21 +290,130 @@ pub async fn destroy(
     State(mut state): State<AppState>,
     Path(stream_id): Path<String>,
 ) -> crate::result::Result<Response<String>> {
+    // A deleted stream cannot use a saved cascade intent. Remove the durable
+    // intent as well as the in-memory supervisor entry BEFORE deleting node
+    // streams so the supervisor cannot recreate hops mid-teardown.
+    state
+        .cluster
+        .remove_cascade_intents_for_stream(&stream_id)
+        .await?;
+    state.storage.cascade_intent_remove(&stream_id);
+
     let map_server_stream = get_map_server_stream(state.storage.info_raw_all().await.unwrap());
 
     let servers = state.storage.get_cluster();
     for server in servers.into_iter() {
         if let Some(stream) = map_server_stream.get(&format!("{}:{}", server.alias, stream_id)) {
-            let client = reqwest::Client::new();
-            client
-                .delete(format!("{}{}", server.url, api::path::streams(&stream.id)))
+            state
+                .client
+                .delete(format!(
+                    "{}{}",
+                    server.url.trim_end_matches('/'),
+                    api::path::streams(&stream.id)
+                ))
                 .header(header::AUTHORIZATION, format!("Bearer {}", server.token))
                 .send()
                 .await?;
         }
     }
 
+    state.cluster.remove_sessions_for_stream(&stream_id).await?;
+    state.storage.pending_subs_remove_for_stream(&stream_id);
+
     Ok(Response::builder()
         .status(StatusCode::NO_CONTENT)
         .body("".to_string())?)
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn destroying_a_stream_removes_persisted_routes_and_cascade_intents() {
+        let mut config = crate::config::Config::default();
+        config.database.url = "sqlite::memory:".into();
+        config.database.max_connections = 1;
+        let database = crate::service::database::DatabaseService::new(&config.database)
+            .await
+            .unwrap();
+        let cluster = crate::service::cluster_state::ClusterState::new(database.connection.clone());
+        cluster
+            .put_cascade_intent("stream-a", "source", "viewer", None)
+            .await
+            .unwrap();
+        cluster
+            .put_cascade_intent("stream-b", "source", "viewer", None)
+            .await
+            .unwrap();
+        cluster
+            .put_session("/session/stream-a/s1", "source", "stream-a")
+            .await
+            .unwrap();
+        cluster
+            .put_session("/session/stream-b/s2", "source", "stream-b")
+            .await
+            .unwrap();
+        let storage = crate::store::Storage::new(reqwest::Client::new());
+        storage.pending_sub_add(
+            "/session/stream-a/s1".into(),
+            "source".into(),
+            "stream-a".into(),
+        );
+        storage.pending_sub_add(
+            "/session/stream-b/s2".into(),
+            "source".into(),
+            "stream-b".into(),
+        );
+        storage.cascade_intent_insert(crate::store::CascadeIntent::new(
+            "stream-a".into(),
+            "source".into(),
+            "viewer".into(),
+        ));
+        #[cfg(feature = "usage")]
+        let usage = crate::usage::Meter::open(&config.usage, database.connection.clone())
+            .await
+            .unwrap();
+        let state = crate::AppState {
+            #[cfg(feature = "usage")]
+            usage,
+            config,
+            client: reqwest::Client::new(),
+            storage: storage.clone(),
+            cluster: cluster.clone(),
+            database,
+            cancel: tokio_util::sync::CancellationToken::new(),
+            whep_locks: crate::WhepAdmissionLocks::default(),
+            #[cfg(feature = "recorder")]
+            file_storage: None,
+        };
+        assert_eq!(
+            destroy(State(state), Path("stream-a".into()))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        let remaining_intents = cluster.cascade_intents().await.unwrap();
+        assert_eq!(remaining_intents.len(), 1);
+        assert_eq!(remaining_intents[0].stream, "stream-b");
+        assert!(storage.cascade_intent_get("stream-a").is_none());
+        assert!(
+            cluster
+                .session_node_readonly("/session/stream-a/s1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            cluster
+                .session_node_readonly("/session/stream-b/s2")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("source")
+        );
+        assert_eq!(storage.pending_sub_count("source", "stream-a"), 0);
+        assert_eq!(storage.pending_sub_count("source", "stream-b"), 1);
+    }
 }

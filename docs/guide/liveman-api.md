@@ -82,6 +82,13 @@ Response: [200]
 - `alias`: String, Alias must be unique
 - `url`: String, Node API URL
 - `status`: StringEnum("running" | "stopped"), Node contact health: the latest poll result for `poll` nodes (any HTTP response counts as reachable), the SSE connection state for `sse` nodes, and the discovery presence for net4mqtt nodes
+- `accepting`: Boolean, whether unpinned new streams and automatic cascades may be placed on this node
+- `draining`: Boolean, inverse of `accepting`; draining never blocks existing explicitly pinned streams or sessions
+- `peerConnectionCount`: Integer, aggregate non-closed publisher/subscriber PeerConnections observed in the current node snapshot
+- `peerConnectionLimit`: Optional integer configured by `max_peer_connections`
+- `activeStreamCount`: Integer, streams with at least one non-closed publisher or subscriber session
+- `ingressBps` / `egressBps`: Integer, aggregate current media bitrate from the node snapshot
+- `lastSeenAt`: Integer or `null`, Unix time in milliseconds of the most recent successful node contact (refreshed by polls, SSE events, and SSE keepalive comments)
 - `duration`: String, Round-trip of the latest node contact (e.g. `"12ms"`): the poll RTT for `poll` nodes, the SSE connect handshake RTT for `sse` nodes, or the `/api/info` fetch RTT whenever liveman refreshes the node's build info; `"-"` until the first successful contact
 - `info`: Object, optional — the node's own `GET /api/info` build information (`version`, `gitHash`, `buildTime`, `features`), cached by liveman and refetched on reconnect; absent until the first successful fetch
 
@@ -93,6 +100,14 @@ For Example:
     "alias": "buildin-0",
     "url": "http://127.0.0.1:55581",
     "status": "running",
+    "accepting": true,
+    "draining": false,
+    "peerConnectionCount": 12,
+    "peerConnectionLimit": 2000,
+    "activeStreamCount": 5,
+    "ingressBps": 4200000,
+    "egressBps": 16800000,
+    "lastSeenAt": 1797000000000,
     "duration": "3ms",
     "info": {
       "version": "v0.10.2",
@@ -105,16 +120,53 @@ For Example:
     "alias": "buildin-1",
     "url": "http://127.0.0.1:55582",
     "status": "running",
+    "accepting": true,
+    "draining": false,
+    "peerConnectionCount": 0,
+    "peerConnectionLimit": null,
+    "activeStreamCount": 0,
+    "ingressBps": 0,
+    "egressBps": 0,
+    "lastSeenAt": 1797000000000,
     "duration": "5ms"
   },
   {
     "alias": "buildin-2",
     "url": "http://127.0.0.1:55583",
     "status": "stopped",
+    "accepting": true,
+    "draining": false,
+    "peerConnectionCount": 0,
+    "peerConnectionLimit": null,
+    "activeStreamCount": 0,
+    "ingressBps": 0,
+    "egressBps": 0,
+    "lastSeenAt": null,
     "duration": "-"
   }
 ]
 ```
+
+### Drain or re-enable a node
+
+`PUT` `/api/nodes/{alias}/state`
+
+Request:
+
+```json
+{ "accepting": false }
+```
+
+Response: [200] `application/json` — the updated node view. Unknown aliases return `422` plain text (`requested media node does not exist`). With PostgreSQL (`--features postgres`), the policy is shared across all Liveman replicas and survives restarts; with file-backed SQLite, it survives single-instance restarts. Omitting `accepting` in `[[nodes]]` preserves the persisted policy (defaulting to `true` on first registration), while setting it explicitly overrides the database value on startup.
+
+## Explicit Node Pinning
+
+Callers can pin requests via `POST /whip/{stream}?nodes={alias}` and `POST /whep/{stream}?nodes={alias}`, or directly via `POST /api/whip/{alias}/{stream}` and `POST /api/whep/{alias}/{stream}`. Liveman routes strictly to the requested node(s) without silently falling back or cascading to an unrequested node, and persists returned session routes in the shared database (`liveman_session_routes`) so `PATCH`/`POST`/`DELETE /session/{stream}/{session}` (and `/layer`, which never evicts the session route on `DELETE`) work across replicas and restarts. Errors are returned as `text/plain`:
+
+- `422 Unprocessable Entity` (`requested media node does not exist`): unknown alias (or none of `?nodes=` match a configured node)
+- `502 Bad Gateway` (`requested media node is unhealthy` / `upstream node request failed`): pinned node is offline, upstream call failed, or upstream 2xx response lacked a valid `Location`
+- `503 Service Unavailable` (`no available node`): matching online nodes have no capacity (or all unpinned nodes are draining)
+- `404 Not Found` (`resource not exists`): stream or session route does not exist
 
 ### Cluster state lifecycle snapshot
 

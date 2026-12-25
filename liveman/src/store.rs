@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -24,7 +24,7 @@ pub struct Server {
     pub sub_max: u16,
 }
 
-#[derive(Default, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Node {
     pub token: String,
     pub kind: NodeKind,
@@ -37,6 +37,9 @@ pub struct Node {
     /// by their `/api/streams/` poll result, SSE nodes by their stream
     /// connection, and net4mqtt nodes by discovery presence.
     pub online: bool,
+    pub accepting: bool,
+    pub max_peer_connections: Option<u32>,
+    pub last_seen_at: Option<i64>,
 
     streams: Vec<Stream>,
     /// Round-trip of the last successful node contact: the poll RTT for
@@ -51,6 +54,32 @@ pub struct Node {
     /// next contact instead of waiting out the refresh TTL.
     #[serde(skip)]
     pub info_fetched_at: Option<Instant>,
+    /// Set only after an authoritative stream snapshot has been applied.
+    /// Stored as a monotonic `Instant` so clock skew or NTP steps never
+    /// distort snapshot age calculations.
+    #[serde(skip)]
+    snapshot_received_at: Option<Instant>,
+}
+
+impl Default for Node {
+    fn default() -> Self {
+        Self {
+            token: String::new(),
+            kind: NodeKind::default(),
+            url: String::new(),
+            mode: UpdateMode::default(),
+            sub_max: None,
+            online: false,
+            accepting: true,
+            max_peer_connections: None,
+            last_seen_at: None,
+            streams: Vec::new(),
+            duration: None,
+            info: None,
+            info_fetched_at: None,
+            snapshot_received_at: None,
+        }
+    }
 }
 
 impl Node {
@@ -62,6 +91,48 @@ impl Node {
             mode,
             ..Default::default()
         }
+    }
+
+    pub fn peer_connection_count(&self) -> u32 {
+        self.streams
+            .iter()
+            .flat_map(|stream| {
+                stream
+                    .publish
+                    .sessions
+                    .iter()
+                    .chain(&stream.subscribe.sessions)
+            })
+            .filter(|session| session.state != api::response::RTCPeerConnectionState::Closed)
+            .count() as u32
+    }
+
+    pub fn active_stream_count(&self) -> u32 {
+        self.streams
+            .iter()
+            .filter(|stream| {
+                stream
+                    .publish
+                    .sessions
+                    .iter()
+                    .chain(&stream.subscribe.sessions)
+                    .any(|session| session.state != api::response::RTCPeerConnectionState::Closed)
+            })
+            .count() as u32
+    }
+
+    pub fn ingress_bps(&self) -> u64 {
+        self.streams
+            .iter()
+            .map(|stream| stream.stats.publish.bitrate)
+            .sum()
+    }
+
+    pub fn egress_bps(&self) -> u64 {
+        self.streams
+            .iter()
+            .map(|stream| stream.stats.subscribe.bitrate)
+            .sum()
     }
 }
 
@@ -140,7 +211,6 @@ pub struct Storage {
     time: Arc<std::sync::Mutex<Instant>>,
     client: reqwest::Client,
     stream: Arc<RwLock<HashMap<String, Vec<String>>>>,
-    session: Arc<RwLock<HashMap<String, String>>>,
     /// WHEP sessions recorded eagerly on the proxy path but not yet
     /// confirmed by a node snapshot: session path -> (alias, stream, when).
     /// Capacity accounting overlays these on the snapshot-stale subscribe
@@ -226,7 +296,6 @@ impl Storage {
             )),
             client,
             stream: Arc::new(RwLock::new(HashMap::new())),
-            session: Arc::new(RwLock::new(HashMap::new())),
             pending_subs: Arc::new(RwLock::new(HashMap::new())),
             update_lock: Arc::new(tokio::sync::Mutex::new(())),
             cascade_intents: Arc::new(RwLock::new(HashMap::new())),
@@ -265,6 +334,17 @@ impl Storage {
             .collect()
     }
 
+    pub fn server_by_alias(&self, alias: &str) -> Result<Server> {
+        let node = self
+            .list
+            .read()
+            .map_err(|error| anyhow!("{error:?}"))?
+            .get(alias)
+            .cloned()
+            .ok_or_else(|| anyhow!("node not found"))?;
+        Ok((alias.to_string(), node).into())
+    }
+
     /// Drop offline nodes from a routing candidate list (`Node::online` is
     /// maintained by poll/SSE/net4mqtt contact health). Candidates built
     /// from snapshots keep stale entries after a node departs; picking one
@@ -274,6 +354,37 @@ impl Storage {
         servers.retain(|s| nodes.get(&s.alias).map(|n| n.online).unwrap_or(false));
     }
 
+    /// Drop draining nodes from unpinned placement/cascade candidate lists.
+    /// Explicitly pinned routes bypass this filter so existing sessions keep
+    /// working while a node drains.
+    pub fn filter_accepting(&self, servers: &mut Vec<Server>) {
+        let nodes = self.list.read().unwrap();
+        servers.retain(|s| nodes.get(&s.alias).is_some_and(|n| n.accepting));
+    }
+
+    /// Drop nodes whose latest snapshot shows `stream` as a publisher-less,
+    /// non-provisioned cascade shell (so a replacement WHIP publish is not
+    /// trapped on an empty shell). Nodes absent from `node.streams` stay
+    /// eligible to preserve eager `stream_put` registrations before the next
+    /// snapshot arrives.
+    pub fn retain_active_or_provisioned_hosts(&self, servers: &mut Vec<Server>, stream: &str) {
+        let nodes = self.list.read().unwrap();
+        servers.retain(|server| {
+            let Some(node) = nodes.get(&server.alias) else {
+                return false;
+            };
+            let Some(info) = node.streams.iter().find(|info| info.id == stream) else {
+                return true;
+            };
+            info.provisioned
+                || info
+                    .publish
+                    .sessions
+                    .iter()
+                    .any(|session| session.state != api::response::RTCPeerConnectionState::Closed)
+        });
+    }
+
     pub async fn nodes(&mut self) -> Vec<Server> {
         self.update().await;
         self.get_cluster()
@@ -281,32 +392,23 @@ impl Storage {
 
     pub async fn update_snapshot(&self, alias: &str, streams: Vec<Stream>) -> Result<()> {
         let _guard = self.update_lock.lock().await;
-        Self::apply_snapshot_body(
-            &self.list,
-            &self.session,
-            &self.stream,
-            &self.pending_subs,
-            alias,
-            streams,
-        )?;
+        Self::apply_snapshot_body(&self.list, &self.stream, &self.pending_subs, alias, streams)?;
         self.notify_change();
         Ok(())
     }
 
     fn apply_snapshot_body(
         list: &Arc<RwLock<HashMap<String, Node>>>,
-        session: &Arc<RwLock<HashMap<String, String>>>,
         stream: &Arc<RwLock<HashMap<String, Vec<String>>>>,
         pending_subs: &PendingSubs,
         alias: &str,
         streams: Vec<Stream>,
     ) -> Result<()> {
-        // Hold all three indexes at once with a consistent lock order
-        // (list -> session -> stream) so the snapshot is applied atomically
+        // Hold both indexes at once with a consistent lock order
+        // (list -> stream) so the snapshot is applied atomically
         // relative to other snapshot updates. These are std::sync::RwLock guards
         // held for short in-memory operations only; they never cross an await.
         let mut list = list.write().map_err(|e| anyhow!("{:?}", e))?;
-        let mut session_map = session.write().map_err(|e| anyhow!("{:?}", e))?;
         let mut stream_map = stream.write().map_err(|e| anyhow!("{:?}", e))?;
 
         // Remove stale alias references contributed by this node.
@@ -315,34 +417,11 @@ impl Storage {
         }
         stream_map.retain(|_, aliases| !aliases.is_empty());
 
-        // Remove stale session entries contributed by this node, publish
-        // side included: WHIP and cascade-hop locations recorded eagerly
-        // would otherwise linger as 404-routable ghosts forever.
-        let old_streams = list
-            .get(alias)
-            .map(|node| node.streams.clone())
-            .unwrap_or_default();
-        for stream in old_streams {
-            for session in stream
-                .subscribe
-                .sessions
-                .into_iter()
-                .chain(stream.publish.sessions)
-            {
-                let key = api::path::session(&stream.id, &session.id);
-                if let Some(existing_alias) = session_map.get(&key)
-                    && existing_alias == alias
-                {
-                    session_map.remove(&key);
-                }
-            }
-        }
-
         // The snapshot is authoritative for what it contains: eager WHEP
         // records it confirms are now counted by the snapshot itself.
         // Fresh unconfirmed entries are newer than this snapshot and keep
         // counting; entries older than the TTL would never be confirmed.
-        let confirmed: std::collections::HashSet<String> = streams
+        let confirmed: HashSet<String> = streams
             .iter()
             .flat_map(|s| {
                 s.subscribe
@@ -355,7 +434,7 @@ impl Storage {
             .write()
             .map_err(|e| anyhow!("{:?}", e))?
             .retain(|key, (a, _, at)| {
-                a != alias || (!confirmed.contains(key) && at.elapsed() < PENDING_SUB_TTL)
+                at.elapsed() < PENDING_SUB_TTL && (a != alias || !confirmed.contains(key))
             });
 
         // Update the node's stream list.
@@ -363,32 +442,47 @@ impl Storage {
             .get_mut(alias)
             .ok_or_else(|| anyhow!("node not found"))?;
         node.streams = streams.clone();
+        node.snapshot_received_at = Some(Instant::now());
 
-        // Rebuild stream/session indexes for the new snapshot. Closed
-        // sessions linger in the node listing for display (30 s TTL) but are
-        // not routable, so they stay out of the session index.
+        // Rebuild stream index for the new snapshot.
         for stream in streams {
             stream_map
                 .entry(stream.id.clone())
                 .or_default()
                 .push(alias.to_string());
-            for session in stream
-                .subscribe
-                .sessions
-                .into_iter()
-                .chain(stream.publish.sessions)
-            {
-                if session.state == api::response::RTCPeerConnectionState::Closed {
-                    continue;
-                }
-                session_map.insert(
-                    api::path::session(&stream.id, &session.id),
-                    alias.to_string(),
-                );
-            }
         }
 
         Ok(())
+    }
+
+    /// Return the routable sessions and monotonic snapshot age from each node
+    /// for which this replica has received an authoritative snapshot while the
+    /// node is online.
+    pub fn authoritative_session_snapshots(&self) -> Vec<(String, HashSet<String>, Duration)> {
+        self.list
+            .read()
+            .unwrap()
+            .iter()
+            .filter_map(|(alias, node)| {
+                let received_at = node.online.then_some(node.snapshot_received_at).flatten()?;
+                let paths = node
+                    .streams
+                    .iter()
+                    .flat_map(|stream| {
+                        stream
+                            .subscribe
+                            .sessions
+                            .iter()
+                            .chain(&stream.publish.sessions)
+                            .filter(|session| {
+                                session.state != api::response::RTCPeerConnectionState::Closed
+                            })
+                            .map(|session| api::path::session(&stream.id, &session.id))
+                    })
+                    .collect();
+                Some((alias.clone(), paths, received_at.elapsed()))
+            })
+            .collect()
     }
 
     pub async fn info_get(&mut self, alias: String) -> Result<Vec<Stream>, Error> {
@@ -473,46 +567,10 @@ impl Storage {
         self.stream.read().unwrap().clone()
     }
 
-    // Serialize with snapshot updates so proxy writes are not interleaved
-    // with apply_snapshot_body rebuilding the stream/session indexes.
-    pub async fn session_put(&self, session: String, alias: String) -> Result<()> {
-        let _guard = self.update_lock.lock().await;
-        self.session
-            .write()
-            .map_err(|e| anyhow!("{:?}", e))?
-            .insert(session, alias);
-        Ok(())
-    }
-
-    pub async fn session_get(&mut self, session: String) -> Result<Server> {
-        self.update().await;
-        let alias = self
-            .session
-            .read()
-            .map_err(|e| anyhow!("{:?}", e))?
-            .get(&session)
-            .ok_or(anyhow!("session not found"))?
-            .clone();
-
-        let node = self
-            .list
-            .read()
-            .map_err(|e| anyhow!("{:?}", e))?
-            .get(&alias)
-            .ok_or(anyhow!("node not found"))?
-            .clone();
-
-        Ok((alias, node).into())
-    }
-
-    // Serialize with snapshot updates so proxy writes are not interleaved
-    // with apply_snapshot_body rebuilding the stream/session indexes.
+    // Serialize with snapshot updates so pending_subs removals are not
+    // interleaved with apply_snapshot_body.
     pub async fn session_remove(&self, session: &str) -> Result<()> {
         let _guard = self.update_lock.lock().await;
-        self.session
-            .write()
-            .map_err(|e| anyhow!("{:?}", e))?
-            .remove(session);
         self.pending_subs
             .write()
             .map_err(|e| anyhow!("{:?}", e))?
@@ -523,10 +581,16 @@ impl Storage {
     /// Record an eagerly-proxied WHEP session for capacity accounting (see
     /// `pending_subs`).
     pub fn pending_sub_add(&self, session: String, alias: String, stream: String) {
+        let mut pending = self.pending_subs.write().unwrap();
+        pending.retain(|_, (_, _, at)| at.elapsed() < PENDING_SUB_TTL);
+        pending.insert(session, (alias, stream, Instant::now()));
+    }
+
+    pub fn pending_subs_remove_for_stream(&self, stream: &str) {
         self.pending_subs
             .write()
             .unwrap()
-            .insert(session, (alias, stream, Instant::now()));
+            .retain(|_, (_, s, _)| s != stream);
     }
 
     /// Unconfirmed WHEP sessions currently counted against (alias, stream).
@@ -607,21 +671,56 @@ impl Storage {
     pub fn node_set_online(&self, alias: &str, online: bool, rtt: Option<Duration>) {
         let mut need_info = false;
         if let Some(node) = self.list.write().unwrap().get_mut(alias) {
+            let was_online = node.online;
             node.online = online;
             if online && let Some(rtt) = rtt {
                 node.duration = Some(rtt);
             }
-            if !online {
+            if online {
+                node.last_seen_at = Some(now_millis());
+            } else {
                 // Force a re-fetch on the next contact: a node that
                 // restarted may come back running a different build. The
                 // last known info is kept for display while offline.
                 node.info_fetched_at = None;
+                node.snapshot_received_at = None;
             }
-            need_info = online && node.info_fetched_at.is_none();
+            need_info = !was_online && online && node.info_fetched_at.is_none();
         }
         if need_info {
             self.info_notify.notify_one();
         }
+    }
+
+    pub fn node_touch_keepalive(&self, alias: &str) {
+        let mut need_info = false;
+        if let Some(node) = self.list.write().unwrap().get_mut(alias) {
+            let was_online = node.online;
+            node.online = true;
+            node.last_seen_at = Some(now_millis());
+            if node.snapshot_received_at.is_some() {
+                node.snapshot_received_at = Some(Instant::now());
+            }
+            need_info = !was_online && node.info_fetched_at.is_none();
+        }
+        if need_info {
+            self.info_notify.notify_one();
+        }
+    }
+
+    pub fn node_set_accepting(&self, alias: &str, accepting: bool) -> Result<Node> {
+        let mut nodes = self.list.write().map_err(|e| anyhow!("{:?}", e))?;
+        let node = nodes
+            .get_mut(alias)
+            .ok_or_else(|| anyhow!("node not found"))?;
+        let changed = node.accepting != accepting;
+        node.accepting = accepting;
+        let result = node.clone();
+        drop(nodes);
+        if changed {
+            self.notify_change();
+        }
+        Ok(result)
     }
 
     /// Cache a node's `GET /api/info` response for the dashboard. The
@@ -676,7 +775,11 @@ impl Storage {
             requests.push((
                 alias,
                 self.client
-                    .get(format!("{}{}", node.url, api::path::streams("")))
+                    .get(format!(
+                        "{}{}",
+                        node.url.trim_end_matches('/'),
+                        api::path::streams("")
+                    ))
                     .header(header::AUTHORIZATION, format!("Bearer {}", node.token))
                     .send(),
             ));
@@ -728,7 +831,6 @@ impl Storage {
                             trace!("{:?}", streams.clone());
                             if let Err(e) = Self::apply_snapshot_body(
                                 &self.list,
-                                &self.session,
                                 &self.stream,
                                 &self.pending_subs,
                                 &alias,
@@ -750,9 +852,55 @@ impl Storage {
     }
 }
 
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn new_pending_subscription_reclaims_expired_unconfirmed_sessions() {
+        let storage = Storage::new(reqwest::Client::new());
+        storage.pending_sub_add("old".into(), "offline-node".into(), "stream-a".into());
+        storage
+            .pending_subs
+            .write()
+            .unwrap()
+            .get_mut("old")
+            .unwrap()
+            .2 = Instant::now() - PENDING_SUB_TTL - Duration::from_secs(1);
+
+        storage.pending_sub_add("new".into(), "online-node".into(), "stream-b".into());
+        assert_eq!(storage.pending_sub_count("online-node", "stream-b"), 1);
+        assert_eq!(storage.pending_subs.read().unwrap().len(), 1);
+
+        storage
+            .pending_subs
+            .write()
+            .unwrap()
+            .get_mut("new")
+            .unwrap()
+            .2 = Instant::now() - PENDING_SUB_TTL - Duration::from_secs(1);
+        storage.get_map_nodes_mut().write().unwrap().insert(
+            "online-node".into(),
+            Node::new(
+                String::new(),
+                NodeKind::Static,
+                "http://127.0.0.1:7780".into(),
+                UpdateMode::Sse,
+            ),
+        );
+        storage
+            .update_snapshot("online-node", Vec::new())
+            .await
+            .unwrap();
+        assert!(storage.pending_subs.read().unwrap().is_empty());
+    }
 
     #[test]
     fn server_sub_max_comes_from_node_config() {
@@ -774,5 +922,155 @@ mod tests {
         );
         let server: Server = ("cloud".to_string(), unlimited).into();
         assert_eq!(server.sub_max, u16::MAX);
+    }
+
+    #[test]
+    fn filter_accepting_skips_draining_nodes() {
+        let storage = Storage::new(reqwest::Client::new());
+        {
+            let nodes = storage.get_map_nodes_mut();
+            let mut map = nodes.write().unwrap();
+            map.insert(
+                "accepting".to_string(),
+                Node::new(
+                    String::new(),
+                    NodeKind::Static,
+                    "http://127.0.0.1:7780".to_string(),
+                    UpdateMode::Poll,
+                ),
+            );
+            let mut draining = Node::new(
+                String::new(),
+                NodeKind::Static,
+                "http://127.0.0.1:7781".to_string(),
+                UpdateMode::Poll,
+            );
+            draining.accepting = false;
+            map.insert("draining".to_string(), draining);
+        }
+
+        let mut servers = storage.get_cluster();
+        assert_eq!(servers.len(), 2);
+        storage.filter_accepting(&mut servers);
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].alias, "accepting");
+    }
+
+    #[tokio::test]
+    async fn authoritative_snapshots_require_snapshot_and_current_liveness() {
+        let storage = Storage::new(reqwest::Client::new());
+        storage.get_map_nodes_mut().write().unwrap().insert(
+            "node-a".to_string(),
+            Node::new(
+                String::new(),
+                NodeKind::Static,
+                "http://127.0.0.1:7780".to_string(),
+                UpdateMode::Sse,
+            ),
+        );
+        storage.node_set_online("node-a", true, None);
+        assert!(storage.authoritative_session_snapshots().is_empty());
+
+        storage.update_snapshot("node-a", Vec::new()).await.unwrap();
+        let snapshots = storage.authoritative_session_snapshots();
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].0, "node-a");
+        assert!(snapshots[0].1.is_empty());
+        assert!(snapshots[0].2 < Duration::from_secs(5));
+
+        storage.node_set_online("node-a", false, None);
+        assert!(storage.authoritative_session_snapshots().is_empty());
+    }
+
+    #[tokio::test]
+    async fn retain_active_or_provisioned_hosts_drops_only_empty_cascade_shells() {
+        let storage = Storage::new(reqwest::Client::new());
+        {
+            let nodes = storage.get_map_nodes_mut();
+            let mut map = nodes.write().unwrap();
+            for alias in ["shell", "provisioned", "live", "eager"] {
+                map.insert(
+                    alias.to_string(),
+                    Node::new(
+                        String::new(),
+                        NodeKind::Static,
+                        format!("http://127.0.0.1:7780/{alias}"),
+                        UpdateMode::Sse,
+                    ),
+                );
+            }
+        }
+        let shell_stream: Stream = serde_json::from_value(serde_json::json!({
+            "id": "cam",
+            "createdAt": 0,
+            "provisioned": false,
+            "publish": { "leaveAt": 0, "sessions": [] },
+            "subscribe": { "leaveAt": 0, "sessions": [] },
+            "codecs": []
+        }))
+        .unwrap();
+        let provisioned_stream: Stream = serde_json::from_value(serde_json::json!({
+            "id": "cam",
+            "createdAt": 0,
+            "provisioned": true,
+            "publish": { "leaveAt": 0, "sessions": [] },
+            "subscribe": { "leaveAt": 0, "sessions": [] },
+            "codecs": []
+        }))
+        .unwrap();
+        let live_stream: Stream = serde_json::from_value(serde_json::json!({
+            "id": "cam",
+            "createdAt": 0,
+            "provisioned": false,
+            "publish": {
+                "leaveAt": 0,
+                "sessions": [{
+                    "id": "pub-1",
+                    "createdAt": 0,
+                    "leaveAt": 0,
+                    "state": "connected",
+                    "hasDataChannel": false,
+                    "stats": { "bytes": 0, "packets": 0, "bitrate": 0 }
+                }]
+            },
+            "subscribe": { "leaveAt": 0, "sessions": [] },
+            "codecs": []
+        }))
+        .unwrap();
+        storage
+            .update_snapshot("shell", vec![shell_stream])
+            .await
+            .unwrap();
+        storage
+            .update_snapshot("provisioned", vec![provisioned_stream])
+            .await
+            .unwrap();
+        storage
+            .update_snapshot("live", vec![live_stream])
+            .await
+            .unwrap();
+        storage.update_snapshot("eager", vec![]).await.unwrap();
+
+        let mut servers = vec![
+            Server {
+                alias: "shell".into(),
+                ..Default::default()
+            },
+            Server {
+                alias: "provisioned".into(),
+                ..Default::default()
+            },
+            Server {
+                alias: "live".into(),
+                ..Default::default()
+            },
+            Server {
+                alias: "eager".into(),
+                ..Default::default()
+            },
+        ];
+        storage.retain_active_or_provisioned_hosts(&mut servers, "cam");
+        let aliases: Vec<_> = servers.into_iter().map(|s| s.alias).collect();
+        assert_eq!(aliases, vec!["provisioned", "live", "eager"]);
     }
 }

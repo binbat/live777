@@ -26,6 +26,14 @@ export interface Node {
     url: string;
     duration: string;
     status: 'running' | 'stopped';
+    accepting?: boolean;
+    draining?: boolean;
+    peerConnectionCount?: number;
+    peerConnectionLimit?: number | null;
+    activeStreamCount?: number;
+    ingressBps?: number;
+    egressBps?: number;
+    lastSeenAt?: number | null;
     /**
      * The node's own build info (GET /api/info), cached by liveman;
      * absent until the first successful fetch

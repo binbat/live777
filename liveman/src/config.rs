@@ -165,6 +165,13 @@ pub struct Node {
     /// it and no longer carries `each_stream_max_sub` for liveman's sake.
     #[serde(default)]
     pub sub_max: Option<u16>,
+    /// Initial or explicit admission policy for new streams/cascades.
+    /// - `None` (omitted): preserves persisted DB policy across restarts (default `true`).
+    /// - `Some(bool)`: explicitly overrides the DB policy on startup.
+    #[serde(default)]
+    pub accepting: Option<bool>,
+    #[serde(default)]
+    pub max_peer_connections: Option<u32>,
 }
 
 /// Policy rule applied to nodes whose alias matches `pattern` (glob) and
@@ -266,6 +273,17 @@ pub struct Http {
     pub cors: api::cors::Cors,
     #[serde(default)]
     pub public: String,
+}
+
+impl Http {
+    /// Mount path prefix from `http.public` (e.g. `"/liveman"` for
+    /// `"https://ice.example:10443/liveman/"`), or `""` when mounted at `/`.
+    pub fn public_path_prefix(&self) -> String {
+        url::Url::parse(&self.public)
+            .ok()
+            .map(|parsed| parsed.path().trim_end_matches('/').to_string())
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -435,6 +453,12 @@ impl Config {
         if self.http.public.is_empty() {
             self.http.public = format!("http://{}", self.http.listen);
         }
+        let parsed_public = url::Url::parse(&self.http.public)
+            .map_err(|e| anyhow::anyhow!("invalid http.public URL {:?}: {e}", self.http.public))?;
+        anyhow::ensure!(
+            matches!(parsed_public.scheme(), "http" | "https"),
+            "http.public must use http or https scheme"
+        );
         anyhow::ensure!(
             self.cluster_state.session_route_ttl_secs > 0
                 && self.cluster_state.session_route_ttl_secs <= 315_360_000,
@@ -859,5 +883,69 @@ mod tests {
         )
         .unwrap();
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn node_accepting_and_max_peer_connections_parse() {
+        let node: Node = toml::from_str(
+            r#"
+            alias = "node-0"
+            url = "http://127.0.0.1:7777"
+            max_peer_connections = 200
+        "#,
+        )
+        .unwrap();
+        assert_eq!(node.accepting, None);
+        assert_eq!(node.max_peer_connections, Some(200));
+
+        let disabled: Node = toml::from_str(
+            r#"
+            alias = "node-0"
+            url = "http://127.0.0.1:7777"
+            accepting = false
+        "#,
+        )
+        .unwrap();
+        assert_eq!(disabled.accepting, Some(false));
+
+        let enabled: Node = toml::from_str(
+            r#"
+            alias = "node-0"
+            url = "http://127.0.0.1:7777"
+            accepting = true
+        "#,
+        )
+        .unwrap();
+        assert_eq!(enabled.accepting, Some(true));
+    }
+
+    #[test]
+    fn http_public_path_prefix_and_validation() {
+        let mut default_cfg = Config::default();
+        default_cfg.validate().unwrap();
+        assert_eq!(default_cfg.http.public_path_prefix(), "");
+
+        let mut root_cfg = Config::default();
+        root_cfg.http.public = "https://liveman.example/".to_string();
+        root_cfg.validate().unwrap();
+        assert_eq!(root_cfg.http.public_path_prefix(), "");
+
+        let mut mounted_cfg = Config::default();
+        mounted_cfg.http.public = "https://ice.example:10443/liveman/".to_string();
+        mounted_cfg.validate().unwrap();
+        assert_eq!(mounted_cfg.http.public_path_prefix(), "/liveman");
+
+        let mut ipv6_cfg = Config::default();
+        ipv6_cfg.http.public = "http://[::1]:8888/edge/".to_string();
+        ipv6_cfg.validate().unwrap();
+        assert_eq!(ipv6_cfg.http.public_path_prefix(), "/edge");
+
+        let mut bad_url = Config::default();
+        bad_url.http.public = "not a url".to_string();
+        assert!(bad_url.validate().is_err());
+
+        let mut bad_scheme = Config::default();
+        bad_scheme.http.public = "ftp://liveman.example/".to_string();
+        assert!(bad_scheme.validate().is_err());
     }
 }

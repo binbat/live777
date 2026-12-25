@@ -103,6 +103,10 @@ pub async fn subscribe_streams(
                                 line = lines.next_line() => {
                                     match line {
                                         Ok(Some(line)) => {
+                                            // A received SSE line proves the connection is alive,
+                                            // including comment-only keepalives. Refresh liveness
+                                            // independently from stream snapshot updates.
+                                            storage.node_touch_keepalive(&alias);
                                             if line.is_empty() {
                                                 if !data_buf.is_empty() {
                                                     match serde_json::from_str::<Vec<Stream>>(&data_buf) {

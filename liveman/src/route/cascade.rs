@@ -25,23 +25,34 @@ pub async fn cascade_new_node(
     nodes: Vec<Server>,
     stream: String,
 ) -> Result<Server> {
+    crate::sync_node_policies(&state.cluster, &state.storage).await;
     // A stream cascades to at most one destination; an existing intent pins
     // the choice so rapid successive viewers never spawn duplicate hops.
     if let Some(intent) = state.storage.cascade_intent_get(&stream) {
-        // A viewer just arrived: that's demand — reopen the supervisor's
-        // no-viewers gates so the hop is (re)established immediately instead
-        // of waiting out the idle reaper.
-        state.storage.cascade_intent_demand(&stream);
-        return state
-            .storage
-            .get_map_server()
+        let map_nodes = state.storage.get_map_nodes();
+        let map_server = state.storage.get_map_server();
+        let reusable = map_nodes
             .get(&intent.dst)
-            .cloned()
-            .ok_or(AppError::NoAvailableNode);
+            .is_some_and(|node| node.online && node.accepting)
+            && map_server
+                .get(&intent.dst)
+                .is_some_and(|server| server.sub_max > 0);
+        if reusable {
+            // A viewer just arrived: that's demand — reopen the supervisor's
+            // no-viewers gates so the hop is (re)established immediately instead
+            // of waiting out the idle reaper.
+            state.storage.cascade_intent_demand(&stream);
+            return map_server
+                .get(&intent.dst)
+                .cloned()
+                .ok_or(AppError::NoAvailableNode);
+        }
+        state.storage.cascade_intent_remove(&stream);
     }
 
     let mut all = state.storage.nodes().await;
     state.storage.filter_online(&mut all);
+    state.storage.filter_accepting(&mut all);
     let set_all: HashSet<Server> = all.into_iter().collect();
     let set_src: HashSet<Server> = nodes.clone().into_iter().collect();
 

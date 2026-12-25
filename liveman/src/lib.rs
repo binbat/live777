@@ -33,6 +33,9 @@ mod tick;
 pub mod usage;
 mod utils;
 
+const SESSION_RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
+const SESSION_RECONCILE_GRACE: Duration = Duration::from_secs(30);
+
 pub async fn serve<F>(cfg: Config, listener: TcpListener, signal: F)
 where
     F: Future<Output = ()> + Send + 'static,
@@ -107,6 +110,14 @@ where
     for v in cfg.nodes.clone() {
         let mut node = Node::new(v.token.clone(), NodeKind::Static, v.url.clone(), v.mode);
         node.sub_max = v.sub_max.or_else(|| cfg.node_sub_max(&v.alias));
+        node.accepting = match cluster.ensure_node(&v.alias, v.accepting).await {
+            Ok(accepting) => accepting,
+            Err(error) => {
+                tracing::warn!(alias = %v.alias, ?error, "failed to load node accepting policy");
+                v.accepting.unwrap_or(true)
+            }
+        };
+        node.max_peer_connections = v.max_peer_connections;
         nodes.write().unwrap().insert(v.alias.clone(), node);
 
         if v.mode == UpdateMode::Sse {
@@ -184,6 +195,8 @@ where
             let cancel_discovery = cancel.clone();
             let discovery_nodes = cfg.nodes.clone();
             let discovery_rules = crate::config::compile_node_rules(&cfg.node_rules);
+            let cluster_discovery = cluster.clone();
+            let runtime_handle = tokio::runtime::Handle::current();
             std::thread::spawn(move || {
                 let dns = net4mqtt::kxdns::Kxdns::new(domain);
                 tokio::runtime::Runtime::new()
@@ -216,6 +229,19 @@ where
                                                     &discovery_rules,
                                                     &agent_id,
                                                 );
+                                                node.accepting = runtime_handle
+                                                    .spawn({
+                                                        let cluster = cluster_discovery.clone();
+                                                        let alias = agent_id.clone();
+                                                        async move {
+                                                            cluster
+                                                                .ensure_node(&alias, None)
+                                                                .await
+                                                                .unwrap_or(true)
+                                                        }
+                                                    })
+                                                    .await
+                                                    .unwrap_or(true);
                                                 nodes.write().unwrap().insert(agent_id.clone(), node);
                                             } else {
                                                 nodes.write().unwrap().remove(&agent_id);
@@ -289,10 +315,93 @@ where
         database: database_service,
         cluster: cluster.clone(),
         cancel: cancel.clone(),
-        whep_locks: Arc::new(std::sync::RwLock::new(HashMap::new())),
+        whep_locks: WhepAdmissionLocks::default(),
         #[cfg(feature = "recorder")]
         file_storage,
     };
+
+    {
+        let cluster = cluster.clone();
+        let storage = app_state.storage.clone();
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(2));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return,
+                    _ = interval.tick() => {
+                        sync_node_policies(&cluster, &storage).await;
+                    }
+                }
+            }
+        });
+    }
+
+    {
+        let cluster = cluster.clone();
+        let storage = app_state.storage.clone();
+        let cancel = cancel.clone();
+        let batch_size = cfg.cluster_state.cleanup_batch_size;
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(SESSION_RECONCILE_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return,
+                    _ = interval.tick() => {
+                        let db_now_ms = match cluster.db_now_millis().await {
+                            Ok(now) => now,
+                            Err(error) => {
+                                cluster.record_cleanup_failure();
+                                error!(
+                                    ?error,
+                                    "failed to read database clock for session reconciliation"
+                                );
+                                continue;
+                            }
+                        };
+                        let snapshots = storage.authoritative_session_snapshots();
+                        if snapshots.is_empty() {
+                            continue;
+                        }
+                        for (alias, active_paths, snapshot_age) in snapshots {
+                            if cancel.is_cancelled() {
+                                return;
+                            }
+                            let cutoff = ClusterState::reconcile_cutoff_ms(
+                                db_now_ms,
+                                snapshot_age,
+                                SESSION_RECONCILE_GRACE,
+                            );
+                            match cluster
+                                .reconcile_node_sessions(
+                                    &alias,
+                                    &active_paths,
+                                    cutoff,
+                                    batch_size,
+                                )
+                                .await
+                            {
+                                Ok(0) => {}
+                                Ok(deleted) => tracing::info!(
+                                    alias,
+                                    routes_deleted = deleted,
+                                    "reconciled shared session routes from node snapshot"
+                                ),
+                                Err(error) => {
+                                    cluster.record_cleanup_failure();
+                                    error!(alias, ?error, "session route reconciliation failed");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     {
         let cluster = cluster.clone();
@@ -483,6 +592,19 @@ async fn static_handler(_: Uri) -> impl IntoResponse {
     (StatusCode::NOT_FOUND, "feature webui not enable")
 }
 
+pub(crate) async fn sync_node_policies(cluster: &ClusterState, storage: &Storage) {
+    match cluster.node_policies().await {
+        Ok(policies) => {
+            for (alias, accepting) in policies {
+                let _ = storage.node_set_accepting(&alias, accepting);
+            }
+        }
+        Err(error) => {
+            tracing::warn!(?error, "failed to sync node accepting policies");
+        }
+    }
+}
+
 #[derive(Clone)]
 struct AppState {
     #[cfg(feature = "usage")]
@@ -500,18 +622,90 @@ struct AppState {
     /// creation it justifies must be one critical section, or two
     /// concurrent viewers can both pass a `sub_max = 1` check before either
     /// session exists in any snapshot.
-    whep_locks: Arc<std::sync::RwLock<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    whep_locks: WhepAdmissionLocks,
     #[cfg(feature = "recorder")]
     file_storage: Option<opendal::Operator>,
 }
 
-impl AppState {
-    fn whep_lock(&self, stream: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.whep_locks
-            .write()
-            .unwrap()
+#[derive(Clone, Default)]
+struct WhepAdmissionLocks {
+    entries: Arc<std::sync::Mutex<HashMap<String, WhepAdmissionEntry>>>,
+}
+
+struct WhepAdmissionEntry {
+    lock: Arc<tokio::sync::Mutex<()>>,
+    users: usize,
+}
+
+struct WhepAdmissionLease {
+    locks: WhepAdmissionLocks,
+    stream: String,
+    lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl WhepAdmissionLocks {
+    fn lease(&self, stream: &str) -> WhepAdmissionLease {
+        let mut entries = self.entries.lock().unwrap();
+        let entry = entries
             .entry(stream.to_string())
-            .or_default()
-            .clone()
+            .or_insert_with(|| WhepAdmissionEntry {
+                lock: Arc::new(tokio::sync::Mutex::new(())),
+                users: 0,
+            });
+        entry.users += 1;
+        WhepAdmissionLease {
+            locks: self.clone(),
+            stream: stream.to_string(),
+            lock: entry.lock.clone(),
+        }
+    }
+}
+
+impl Drop for WhepAdmissionLease {
+    fn drop(&mut self) {
+        let mut entries = self.locks.entries.lock().unwrap();
+        if let Some(entry) = entries.get_mut(&self.stream) {
+            entry.users -= 1;
+            if entry.users == 0 {
+                entries.remove(&self.stream);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelled_waiters_and_finished_requests_release_stream_locks() {
+        let locks = WhepAdmissionLocks::default();
+        let first = locks.lease("stream-1");
+        let held = first.lock.clone().lock_owned().await;
+        let second = locks.lease("stream-1");
+        assert!(Arc::ptr_eq(&first.lock, &second.lock));
+        assert_eq!(locks.entries.lock().unwrap()["stream-1"].users, 2);
+
+        let waiter = tokio::spawn(async move {
+            let lease = second;
+            let _guard = lease.lock.clone().lock_owned().await;
+        });
+        tokio::task::yield_now().await;
+        waiter.abort();
+        let _ = waiter.await;
+        assert_eq!(locks.entries.lock().unwrap().len(), 1);
+        assert_eq!(locks.entries.lock().unwrap()["stream-1"].users, 1);
+
+        drop(held);
+        drop(first);
+        assert!(locks.entries.lock().unwrap().is_empty());
+
+        for n in 0..100 {
+            let lease = locks.lease(&format!("stream-{n}"));
+            let _guard = lease.lock.clone().lock_owned().await;
+            drop(_guard);
+            drop(lease);
+        }
+        assert!(locks.entries.lock().unwrap().is_empty());
     }
 }
