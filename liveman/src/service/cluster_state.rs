@@ -37,7 +37,7 @@ pub(crate) struct CascadeIntentRecord {
     pub(crate) source_node: String,
     pub(crate) destination_node: String,
     pub(crate) persistent: bool,
-    pub(crate) updated_at: i64,
+    pub(crate) generation: String,
 }
 
 pub(crate) const RECORDER_LEADER_ROLE: &str = "recorder";
@@ -486,72 +486,46 @@ impl ClusterState {
         source_node: &str,
         destination_node: &str,
         persistent: Option<bool>,
-    ) -> Result<i64> {
-        if self.db.get_database_backend() == DbBackend::Postgres {
-            let sql = if persistent.is_some() {
-                format!(
-                    "INSERT INTO liveman_cascade_intents \
-                     (stream, destination_node, source_node, persistent, updated_at) \
-                     VALUES ($1, $2, $3, $4, {PG_NOW_MS_EXPR}) \
-                     ON CONFLICT (stream, destination_node) DO UPDATE SET \
-                         source_node = EXCLUDED.source_node, \
-                         persistent = EXCLUDED.persistent, \
-                         updated_at = EXCLUDED.updated_at \
-                     RETURNING updated_at"
-                )
-            } else {
-                format!(
-                    "INSERT INTO liveman_cascade_intents \
-                     (stream, destination_node, source_node, persistent, updated_at) \
-                     VALUES ($1, $2, $3, $4, {PG_NOW_MS_EXPR}) \
-                     ON CONFLICT (stream, destination_node) DO UPDATE SET \
-                         source_node = EXCLUDED.source_node, \
-                         updated_at = EXCLUDED.updated_at \
-                     RETURNING updated_at"
-                )
-            };
-            let row = self
-                .db
-                .query_one(Statement::from_sql_and_values(
-                    DbBackend::Postgres,
-                    sql,
-                    [
-                        stream.into(),
-                        destination_node.into(),
-                        source_node.into(),
-                        persistent.unwrap_or(false).into(),
-                    ],
-                ))
-                .await?
-                .ok_or_else(|| {
-                    anyhow::anyhow!("put_cascade_intent RETURNING updated_at returned no row")
-                })?;
-            return Ok(row.try_get::<i64>("", "updated_at")?);
-        }
-
-        let now = now_millis();
-        let mut conflict = OnConflict::columns([
-            cluster_cascade_intent::Column::Stream,
-            cluster_cascade_intent::Column::DestinationNode,
-        ]);
-        conflict.update_columns([
-            cluster_cascade_intent::Column::SourceNode,
-            cluster_cascade_intent::Column::UpdatedAt,
-        ]);
-        if persistent.is_some() {
-            conflict.update_column(cluster_cascade_intent::Column::Persistent);
-        }
-        cluster_cascade_intent::Entity::insert(cluster_cascade_intent::ActiveModel {
-            stream: Set(stream.to_string()),
-            destination_node: Set(destination_node.to_string()),
-            source_node: Set(source_node.to_string()),
-            persistent: Set(persistent.unwrap_or(false)),
-            updated_at: Set(now),
-        })
-        .on_conflict(conflict.to_owned())
-        .exec_without_returning(&self.db)
-        .await?;
-        Ok(now)
+    ) -> Result<String> {
+        let backend = self.db.get_database_backend();
+        let values = if backend == DbBackend::Postgres {
+            "$1, $2, $3, $4, $5"
+        } else {
+            "?, ?, ?, ?, ?"
+        };
+        let persistent_update = if persistent.is_some() {
+            "persistent = EXCLUDED.persistent,"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "INSERT INTO liveman_cascade_intents \
+             (stream, destination_node, source_node, persistent, generation) \
+             VALUES ({values}) \
+             ON CONFLICT (stream, destination_node) DO UPDATE SET \
+                 source_node = EXCLUDED.source_node, \
+                 {persistent_update} \
+                 generation = EXCLUDED.generation \
+             RETURNING generation"
+        );
+        let row = self
+            .db
+            .query_one(Statement::from_sql_and_values(
+                backend,
+                sql,
+                [
+                    stream.into(),
+                    destination_node.into(),
+                    source_node.into(),
+                    persistent.unwrap_or(false).into(),
+                    uuid::Uuid::new_v4().to_string().into(),
+                ],
+            ))
+            .await?
+            .ok_or_else(|| {
+                anyhow::anyhow!("put_cascade_intent RETURNING generation returned no row")
+            })?;
+        Ok(row.try_get("", "generation")?)
     }
 
     pub(crate) async fn set_cascade_persistent(
@@ -559,42 +533,47 @@ impl ClusterState {
         stream: &str,
         destination_node: &str,
         persistent: bool,
-    ) -> Result<()> {
-        let mut query = cluster_cascade_intent::Entity::update_many().col_expr(
-            cluster_cascade_intent::Column::Persistent,
-            Expr::value(persistent),
-        );
-        // Only refreshing demand (`persistent = true`) bumps `updated_at`.
-        // Downgrading `persistent` to `false` preserves `updated_at` so replicas
-        // allow the idle reaper to proceed instead of treating release as fresh demand.
-        if persistent {
-            let updated_at_expr = if self.db.get_database_backend() == DbBackend::Postgres {
-                Expr::cust(PG_NOW_MS_EXPR)
-            } else {
-                Expr::value(now_millis())
-            };
-            query = query.col_expr(cluster_cascade_intent::Column::UpdatedAt, updated_at_expr);
-        }
-        query
-            .filter(cluster_cascade_intent::Column::Stream.eq(stream))
-            .filter(cluster_cascade_intent::Column::DestinationNode.eq(destination_node))
-            .exec(&self.db)
-            .await?;
-        Ok(())
+    ) -> Result<Option<String>> {
+        let backend = self.db.get_database_backend();
+        let sql = if backend == DbBackend::Postgres {
+            "UPDATE liveman_cascade_intents \
+             SET persistent = $1, generation = $2 \
+             WHERE stream = $3 AND destination_node = $4 \
+             RETURNING generation"
+        } else {
+            "UPDATE liveman_cascade_intents \
+             SET persistent = ?, generation = ? \
+             WHERE stream = ? AND destination_node = ? \
+             RETURNING generation"
+        };
+        self.db
+            .query_one(Statement::from_sql_and_values(
+                backend,
+                sql,
+                [
+                    persistent.into(),
+                    uuid::Uuid::new_v4().to_string().into(),
+                    stream.into(),
+                    destination_node.into(),
+                ],
+            ))
+            .await?
+            .map(|row| row.try_get("", "generation").map_err(Into::into))
+            .transpose()
     }
 
     pub(crate) async fn remove_cascade_intent_if_unmodified(
         &self,
         stream: &str,
         destination_node: &str,
-        max_updated_at: Option<i64>,
+        expected_generation: Option<&str>,
         require_not_persistent: bool,
     ) -> Result<bool> {
         let mut query = cluster_cascade_intent::Entity::delete_many()
             .filter(cluster_cascade_intent::Column::Stream.eq(stream))
             .filter(cluster_cascade_intent::Column::DestinationNode.eq(destination_node));
-        if let Some(updated_at) = max_updated_at {
-            query = query.filter(cluster_cascade_intent::Column::UpdatedAt.lte(updated_at));
+        if let Some(generation) = expected_generation {
+            query = query.filter(cluster_cascade_intent::Column::Generation.eq(generation));
         }
         if require_not_persistent {
             query = query.filter(cluster_cascade_intent::Column::Persistent.eq(false));
@@ -626,7 +605,7 @@ impl ClusterState {
             source_node: intent.source_node,
             destination_node: intent.destination_node,
             persistent: intent.persistent,
-            updated_at: intent.updated_at,
+            generation: intent.generation,
         }))
     }
 
@@ -640,7 +619,7 @@ impl ClusterState {
                 source_node: intent.source_node,
                 destination_node: intent.destination_node,
                 persistent: intent.persistent,
-                updated_at: intent.updated_at,
+                generation: intent.generation,
             })
             .collect())
     }
@@ -984,6 +963,7 @@ mod tests {
         replica
             .set_cascade_persistent("camera", "viewer-b", false)
             .await
+            .unwrap()
             .unwrap();
         assert!(
             state
@@ -1281,20 +1261,24 @@ mod tests {
     #[tokio::test]
     async fn conditional_cascade_delete_preserves_refreshed_or_persistent_intents() {
         let state = state().await;
-        let first_ts = state
+        let first_generation = state
             .put_cascade_intent("camera", "anchor", "viewer-a", None)
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(2)).await;
-        let refreshed_ts = state
+        let refreshed_generation = state
             .put_cascade_intent("camera", "anchor", "viewer-a", None)
             .await
             .unwrap();
-        assert!(refreshed_ts > first_ts);
+        assert_ne!(refreshed_generation, first_generation);
 
         assert!(
             !state
-                .remove_cascade_intent_if_unmodified("camera", "viewer-a", Some(first_ts), true)
+                .remove_cascade_intent_if_unmodified(
+                    "camera",
+                    "viewer-a",
+                    Some(first_generation.as_str()),
+                    true
+                )
                 .await
                 .unwrap()
         );
@@ -1309,6 +1293,7 @@ mod tests {
         state
             .set_cascade_persistent("camera", "viewer-a", true)
             .await
+            .unwrap()
             .unwrap();
         let locked = state
             .cascade_intent("camera", "viewer-a")
@@ -1320,7 +1305,7 @@ mod tests {
                 .remove_cascade_intent_if_unmodified(
                     "camera",
                     "viewer-a",
-                    Some(locked.updated_at),
+                    Some(locked.generation.as_str()),
                     true,
                 )
                 .await
@@ -1329,20 +1314,21 @@ mod tests {
         state
             .set_cascade_persistent("camera", "viewer-a", false)
             .await
+            .unwrap()
             .unwrap();
         let released = state
             .cascade_intent("camera", "viewer-a")
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(released.updated_at, locked.updated_at);
+        assert_ne!(released.generation, locked.generation);
         assert!(!released.persistent);
         assert!(
             state
                 .remove_cascade_intent_if_unmodified(
                     "camera",
                     "viewer-a",
-                    Some(released.updated_at),
+                    Some(released.generation.as_str()),
                     true,
                 )
                 .await
@@ -2092,16 +2078,15 @@ mod postgres_tests {
                 1
             );
 
-            let first_ts = state
+            let first_generation = state
                 .put_cascade_intent("cam-a", "anchor", "viewer-a", Some(true))
                 .await
                 .unwrap();
-            tokio::time::sleep(Duration::from_millis(5)).await;
-            let second_ts = state
+            let second_generation = state
                 .put_cascade_intent("cam-a", "anchor", "viewer-a", None)
                 .await
                 .unwrap();
-            assert!(second_ts > first_ts);
+            assert_ne!(second_generation, first_generation);
             let preserved = state
                 .cascade_intent("cam-a", "viewer-a")
                 .await
@@ -2112,35 +2097,42 @@ mod postgres_tests {
             state
                 .set_cascade_persistent("cam-a", "viewer-a", false)
                 .await
+                .unwrap()
                 .unwrap();
             let released = state
                 .cascade_intent("cam-a", "viewer-a")
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(released.updated_at, second_ts);
+            assert_ne!(released.generation, second_generation);
             assert!(!released.persistent);
 
-            tokio::time::sleep(Duration::from_millis(5)).await;
             state
                 .set_cascade_persistent("cam-a", "viewer-a", true)
                 .await
+                .unwrap()
                 .unwrap();
             let reacquired = state
                 .cascade_intent("cam-a", "viewer-a")
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(reacquired.updated_at > second_ts);
+            assert_ne!(reacquired.generation, second_generation);
             assert!(reacquired.persistent);
 
-            state
+            let final_generation = state
                 .set_cascade_persistent("cam-a", "viewer-a", false)
                 .await
+                .unwrap()
                 .unwrap();
             assert!(
                 !state
-                    .remove_cascade_intent_if_unmodified("cam-a", "viewer-a", Some(first_ts), true)
+                    .remove_cascade_intent_if_unmodified(
+                        "cam-a",
+                        "viewer-a",
+                        Some(first_generation.as_str()),
+                        true
+                    )
                     .await
                     .unwrap()
             );
@@ -2149,7 +2141,7 @@ mod postgres_tests {
                     .remove_cascade_intent_if_unmodified(
                         "cam-a",
                         "viewer-a",
-                        Some(reacquired.updated_at),
+                        Some(final_generation.as_str()),
                         true,
                     )
                     .await

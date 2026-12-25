@@ -38,7 +38,7 @@ pub(crate) struct CascadeTrack {
     pub src: String,
     pub dst: String,
     pub persistent: bool,
-    pub synced_updated_at: Option<i64>,
+    pub synced_generation: Option<String>,
     pub subs_closed: bool,
     pub attempts: u32,
     pub next_attempt: Instant,
@@ -53,7 +53,7 @@ impl CascadeTrack {
             src,
             dst,
             persistent: false,
-            synced_updated_at: None,
+            synced_generation: None,
             subs_closed: false,
             attempts: 0,
             next_attempt: Instant::now(),
@@ -62,14 +62,18 @@ impl CascadeTrack {
         }
     }
 
-    fn with_shared(mut self, persistent: bool, updated_at: i64) -> Self {
+    fn with_shared(mut self, persistent: bool, generation: String) -> Self {
         self.persistent = persistent;
-        self.synced_updated_at = Some(updated_at);
+        self.synced_generation = Some(generation);
         self
     }
 
     fn key(&self) -> (String, String) {
         (self.stream.clone(), self.dst.clone())
+    }
+
+    fn same_revision(&self, other: &Self) -> bool {
+        self.src == other.src && self.synced_generation == other.synced_generation
     }
 }
 
@@ -145,7 +149,7 @@ impl CascadeCoordinator {
         self.wait_nodes_online(&[&source_node, &destination_node])
             .await?;
 
-        let updated_at = self
+        let generation = self
             .inner
             .cluster
             .put_cascade_intent(&stream, &source_node, &destination_node, persistent)
@@ -155,7 +159,7 @@ impl CascadeCoordinator {
             source_node,
             destination_node,
             persistent,
-            updated_at,
+            generation,
         );
         self.inner.notify.notify_one();
         Ok(())
@@ -184,7 +188,7 @@ impl CascadeCoordinator {
             .await?
         {
             CascadeTrack::new(record.stream, record.source_node, record.destination_node)
-                .with_shared(record.persistent, record.updated_at)
+                .with_shared(record.persistent, record.generation)
         } else {
             return Ok(());
         };
@@ -197,18 +201,20 @@ impl CascadeCoordinator {
                 .pending_sub_count(destination_node, stream)
                 > 0;
         if has_viewers {
-            self.inner
+            let generation = self
+                .inner
                 .cluster
                 .set_cascade_persistent(stream, destination_node, false)
                 .await?;
-            if let Some(local) = self
-                .inner
-                .intents
-                .write()
-                .unwrap()
-                .get_mut(&(stream.to_string(), destination_node.to_string()))
+            let mut intents = self.inner.intents.write().unwrap();
+            if let Some(local) = intents
+                .get_mut(&track.key())
+                .filter(|local| local.same_revision(&track))
             {
                 local.persistent = false;
+                if let Some(generation) = generation {
+                    local.synced_generation = Some(generation);
+                }
             }
             return Ok(());
         }
@@ -217,11 +223,7 @@ impl CascadeCoordinator {
             .cluster
             .remove_cascade_intent_if_unmodified(stream, destination_node, None, false)
             .await?;
-        self.inner
-            .intents
-            .write()
-            .unwrap()
-            .remove(&(stream.to_string(), destination_node.to_string()));
+        self.remove_local_if_current(&track);
         let map_server: HashMap<String, NodeHandle> = self
             .inner
             .registry
@@ -249,7 +251,7 @@ impl CascadeCoordinator {
                 record.source_node,
                 record.destination_node,
                 record.persistent,
-                record.updated_at,
+                record.generation,
             );
             self.inner.notify.notify_one();
         }
@@ -331,12 +333,12 @@ impl CascadeCoordinator {
             .collect();
         reusable.sort_by(|a, b| a.dst.cmp(&b.dst));
         if let Some(track) = reusable.into_iter().next() {
-            let updated_at = self
+            let generation = self
                 .inner
                 .cluster
                 .put_cascade_intent(stream, &track.src, &track.dst, None)
                 .await?;
-            self.mark_demand(stream, &track.dst, updated_at);
+            self.mark_demand(stream, &track.dst, generation);
             return self
                 .inner
                 .registry
@@ -354,13 +356,13 @@ impl CascadeCoordinator {
             destination = %dst.alias,
             "cascade intent allocated"
         );
-        let updated_at = self
+        let generation = self
             .inner
             .cluster
             .put_cascade_intent(stream, &src.alias, &dst.alias, None)
             .await?;
         let track = CascadeTrack::new(stream.to_string(), src.alias.clone(), dst.alias.clone())
-            .with_shared(false, updated_at);
+            .with_shared(false, generation);
         self.inner
             .intents
             .write()
@@ -432,11 +434,11 @@ impl CascadeCoordinator {
                     current.source_node,
                     current.destination_node,
                     current.persistent,
-                    current.updated_at,
+                    current.generation,
                 );
                 continue;
             }
-            let updated_at = self
+            let generation = self
                 .inner
                 .cluster
                 .put_cascade_intent(
@@ -453,7 +455,7 @@ impl CascadeCoordinator {
                 record.source_node,
                 record.destination_node,
                 Some(record.persistent),
-                updated_at,
+                generation,
             );
             if was_healthy
                 && let Some(track) = self.inner.intents.write().unwrap().get_mut(&key)
@@ -530,6 +532,8 @@ impl CascadeCoordinator {
             active_keys.insert(key.clone());
             match intents.get_mut(&key) {
                 Some(track) => {
+                    let generation_changed =
+                        track.synced_generation.as_deref() != Some(record.generation.as_str());
                     if track.src != record.source_node {
                         track.src = record.source_node;
                         track.subs_closed = false;
@@ -537,15 +541,11 @@ impl CascadeCoordinator {
                         track.attempts = 0;
                         track.next_attempt = Instant::now();
                     }
-                    if record.persistent {
+                    if generation_changed || record.persistent {
                         track.idle_since = None;
                     }
                     track.persistent = record.persistent;
-                    track.synced_updated_at = Some(
-                        track
-                            .synced_updated_at
-                            .map_or(record.updated_at, |current| current.max(record.updated_at)),
-                    );
+                    track.synced_generation = Some(record.generation);
                 }
                 None => {
                     intents.insert(
@@ -555,14 +555,14 @@ impl CascadeCoordinator {
                             record.source_node,
                             record.destination_node,
                         )
-                        .with_shared(record.persistent, record.updated_at),
+                        .with_shared(record.persistent, record.generation),
                     );
                 }
             }
         }
         // Only drop entries that were previously confirmed in DB; local-only
         // tracks not yet inserted would never exist here anyway.
-        intents.retain(|key, track| track.synced_updated_at.is_none() || active_keys.contains(key));
+        intents.retain(|key, track| track.synced_generation.is_none() || active_keys.contains(key));
         Ok(())
     }
 
@@ -572,12 +572,14 @@ impl CascadeCoordinator {
         src: String,
         dst: String,
         persistent: Option<bool>,
-        updated_at: i64,
+        generation: String,
     ) {
         let mut intents = self.inner.intents.write().unwrap();
         let key = (stream.clone(), dst.clone());
         match intents.get_mut(&key) {
             Some(track) => {
+                let generation_changed =
+                    track.synced_generation.as_deref() != Some(generation.as_str());
                 if track.src != src {
                     track.src = src;
                     track.subs_closed = false;
@@ -587,15 +589,15 @@ impl CascadeCoordinator {
                 }
                 if let Some(flag) = persistent {
                     track.persistent = flag;
-                    if flag {
-                        track.idle_since = None;
-                    }
                 }
-                track.synced_updated_at = Some(updated_at);
+                if generation_changed || track.persistent {
+                    track.idle_since = None;
+                }
+                track.synced_generation = Some(generation);
             }
             None => {
                 let mut track = CascadeTrack::new(stream, src, dst)
-                    .with_shared(persistent.unwrap_or(false), updated_at);
+                    .with_shared(persistent.unwrap_or(false), generation);
                 if track.persistent {
                     track.idle_since = None;
                 }
@@ -610,12 +612,12 @@ impl CascadeCoordinator {
         src: String,
         dst: String,
         persistent: bool,
-        updated_at: i64,
+        generation: String,
     ) {
-        self.upsert_local_intent(stream, src, dst, Some(persistent), updated_at);
+        self.upsert_local_intent(stream, src, dst, Some(persistent), generation);
     }
 
-    fn mark_demand(&self, stream: &str, dst: &str, updated_at: i64) {
+    fn mark_demand(&self, stream: &str, dst: &str, generation: String) {
         if let Some(track) = self
             .inner
             .intents
@@ -626,7 +628,7 @@ impl CascadeCoordinator {
             track.idle_since = None;
             track.was_healthy = false;
             track.next_attempt = Instant::now();
-            track.synced_updated_at = Some(updated_at);
+            track.synced_generation = Some(generation);
         }
         self.inner.notify.notify_one();
     }
@@ -651,7 +653,14 @@ impl CascadeCoordinator {
     }
 
     fn update_supervisor_progress(&self, next: &CascadeTrack) {
-        if let Some(track) = self.inner.intents.write().unwrap().get_mut(&next.key()) {
+        if let Some(track) = self
+            .inner
+            .intents
+            .write()
+            .unwrap()
+            .get_mut(&next.key())
+            .filter(|track| track.same_revision(next))
+        {
             track.subs_closed = next.subs_closed;
             track.attempts = next.attempts;
             track.next_attempt = next.next_attempt;
@@ -659,15 +668,26 @@ impl CascadeCoordinator {
         }
     }
 
-    fn update_idle(&self, stream: &str, dst: &str, idle_since: Option<Instant>) {
+    fn update_idle(&self, next: &CascadeTrack) {
         if let Some(track) = self
             .inner
             .intents
             .write()
             .unwrap()
-            .get_mut(&(stream.to_string(), dst.to_string()))
+            .get_mut(&next.key())
+            .filter(|track| track.same_revision(next))
         {
-            track.idle_since = idle_since;
+            track.idle_since = next.idle_since;
+        }
+    }
+
+    fn remove_local_if_current(&self, expected: &CascadeTrack) {
+        let mut intents = self.inner.intents.write().unwrap();
+        if intents
+            .get(&expected.key())
+            .is_some_and(|track| track.same_revision(expected))
+        {
+            intents.remove(&expected.key());
         }
     }
 
@@ -682,13 +702,13 @@ impl CascadeCoordinator {
             .remove_cascade_intent_if_unmodified(
                 &track.stream,
                 &track.dst,
-                track.synced_updated_at,
+                track.synced_generation.as_deref(),
                 require_not_persistent,
             )
             .await
         {
             Ok(true) => {
-                self.inner.intents.write().unwrap().remove(&track.key());
+                self.remove_local_if_current(track);
                 true
             }
             Ok(false) => {
@@ -703,11 +723,9 @@ impl CascadeCoordinator {
                         fresh.source_node,
                         fresh.destination_node,
                         fresh.persistent,
-                        fresh.updated_at,
+                        fresh.generation,
                     ),
-                    Ok(None) => {
-                        self.inner.intents.write().unwrap().remove(&track.key());
-                    }
+                    Ok(None) => self.remove_local_if_current(track),
                     Err(error) => error!(?error, "failed to re-sync concurrent cascade intent"),
                 }
                 false
@@ -769,6 +787,81 @@ impl CascadeCoordinator {
         }
     }
 
+    fn hop_health(
+        &self,
+        mode: &CascadeMode,
+        src: &NodeHandle,
+        dst: &NodeHandle,
+        stream: &str,
+    ) -> (bool, bool) {
+        let online_streams = self.inner.registry.online_streams_by_node();
+        let has_viewers = has_active_viewers(&online_streams, &dst.alias, stream);
+        let destination_stream = online_streams
+            .get(&dst.alias)
+            .and_then(|streams| streams.iter().find(|info| info.id == stream));
+        let connected_publishers: Vec<_> = destination_stream
+            .into_iter()
+            .flat_map(|info| info.publish.sessions.iter())
+            .filter(|session| session.state == RTCPeerConnectionState::Connected)
+            .collect();
+        let map_server: HashMap<String, NodeHandle> = self
+            .inner
+            .registry
+            .nodes()
+            .into_iter()
+            .map(|node| (node.alias.clone(), node))
+            .collect();
+        let map_url_server = self.inner.registry.nodes_by_origin_url();
+
+        let healthy = match mode {
+            CascadeMode::Pull => connected_publishers.iter().any(|publish| {
+                publish
+                    .cascade
+                    .as_ref()
+                    .and_then(|cascade| cascade.source_url.as_deref())
+                    .and_then(|url| resolve_cascade_target(url, &map_server, &map_url_server))
+                    .is_some_and(|(source, source_stream, _)| {
+                        source.alias == src.alias && source_stream == stream
+                    })
+            }),
+            CascadeMode::Push => {
+                let publisher_ids: HashSet<&str> = connected_publishers
+                    .iter()
+                    .map(|publish| publish.id.as_str())
+                    .collect();
+                online_streams
+                    .get(&src.alias)
+                    .and_then(|streams| streams.iter().find(|info| info.id == stream))
+                    .into_iter()
+                    .flat_map(|info| info.subscribe.sessions.iter())
+                    .filter(|session| session.state == RTCPeerConnectionState::Connected)
+                    .any(|session| {
+                        let Some(cascade) = session.cascade.as_ref() else {
+                            return false;
+                        };
+                        let is_current_hop = cascade
+                            .target_url
+                            .as_deref()
+                            .and_then(|url| {
+                                resolve_cascade_target(url, &map_server, &map_url_server)
+                            })
+                            .is_some_and(|(destination, target_stream, form)| {
+                                destination.alias == dst.alias
+                                    && target_stream == stream
+                                    && form == CascadeUrlForm::Pinned
+                            });
+                        is_current_hop
+                            && cascade
+                                .session_url
+                                .as_deref()
+                                .and_then(hop_session_id)
+                                .is_some_and(|id| publisher_ids.contains(id.as_str()))
+                    })
+            }
+        };
+        (healthy, has_viewers)
+    }
+
     async fn supervise_intent(&self, track: &mut CascadeTrack) -> IntentOutcome {
         let (Some(src), Some(dst)) = (
             self.inner.registry.node(&track.src),
@@ -783,24 +876,8 @@ impl CascadeCoordinator {
             return IntentOutcome::Dropped;
         };
 
-        let (healthy, has_viewers) = self
-            .inner
-            .registry
-            .online_node_streams(&dst.alias)
-            .and_then(|streams| streams.into_iter().find(|s| s.id == track.stream))
-            .map(|s| {
-                (
-                    s.publish
-                        .sessions
-                        .iter()
-                        .any(|p| p.state == RTCPeerConnectionState::Connected),
-                    s.subscribe
-                        .sessions
-                        .iter()
-                        .any(|x| x.state != RTCPeerConnectionState::Closed),
-                )
-            })
-            .unwrap_or((false, false));
+        let (healthy, has_viewers) =
+            self.hop_health(&self.inner.config.cascade.mode, &src, &dst, &track.stream);
 
         if healthy {
             track.attempts = 0;
@@ -837,7 +914,7 @@ impl CascadeCoordinator {
         // Re-check durable intent right before issuing a hop so a peer replica
         // cannot re-create a cascade deleted within the last sync interval.
         let mut src = src;
-        if track.synced_updated_at.is_some() {
+        if track.synced_generation.is_some() {
             match self
                 .inner
                 .cluster
@@ -857,7 +934,7 @@ impl CascadeCoordinator {
                         src = next_src;
                     }
                     track.persistent = fresh.persistent;
-                    track.synced_updated_at = Some(fresh.updated_at);
+                    track.synced_generation = Some(fresh.generation);
                     if track.was_healthy && !has_viewers && !track.persistent {
                         return IntentOutcome::Keep;
                     }
@@ -992,7 +1069,7 @@ impl CascadeCoordinator {
                         .await;
                 }
             } else {
-                self.update_idle(&track.stream, &track.dst, track.idle_since);
+                self.update_idle(&track);
             }
         }
 
@@ -1033,7 +1110,7 @@ impl CascadeCoordinator {
                             shared.source_node.clone(),
                             shared.destination_node,
                             shared.persistent,
-                            shared.updated_at,
+                            shared.generation,
                         );
                         if shared.source_node == *alias {
                             continue;
@@ -1045,7 +1122,7 @@ impl CascadeCoordinator {
                             dst = %dst.alias,
                             "adopt untracked push cascade"
                         );
-                        if let Ok(updated_at) = self
+                        if let Ok(generation) = self
                             .inner
                             .cluster
                             .put_cascade_intent(&stream, alias, &dst.alias, None)
@@ -1053,7 +1130,7 @@ impl CascadeCoordinator {
                         {
                             let mut track =
                                 CascadeTrack::new(stream, alias.clone(), dst.alias.clone())
-                                    .with_shared(false, updated_at);
+                                    .with_shared(false, generation);
                             track.subs_closed = true;
                             track.was_healthy = true;
                             self.inner
@@ -1114,7 +1191,7 @@ impl CascadeCoordinator {
                             shared.source_node.clone(),
                             shared.destination_node,
                             shared.persistent,
-                            shared.updated_at,
+                            shared.generation,
                         );
                         if shared.source_node == src.alias {
                             continue;
@@ -1128,7 +1205,7 @@ impl CascadeCoordinator {
                             dst = %alias,
                             "adopt untracked pull cascade"
                         );
-                        if let Ok(updated_at) = self
+                        if let Ok(generation) = self
                             .inner
                             .cluster
                             .put_cascade_intent(&stream, &src.alias, alias, None)
@@ -1136,7 +1213,7 @@ impl CascadeCoordinator {
                         {
                             let mut track =
                                 CascadeTrack::new(stream, src.alias.clone(), alias.clone())
-                                    .with_shared(false, updated_at);
+                                    .with_shared(false, generation);
                             track.subs_closed = true;
                             track.was_healthy = true;
                             self.inner
@@ -1472,7 +1549,7 @@ pub(crate) fn resolve_cascade_target(
     let url = Url::parse(target_url).ok()?;
     let segments: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
     match segments.as_slice() {
-        ["api", "whip", alias, stream] => {
+        [.., "api", "whip", alias, stream] => {
             let alias = api::path::decode_segment(alias)?;
             let stream = api::path::decode_segment(stream)?.into_owned();
             map_server
@@ -1480,20 +1557,35 @@ pub(crate) fn resolve_cascade_target(
                 .cloned()
                 .map(|node| (node, stream, CascadeUrlForm::Pinned))
         }
-        ["whip", stream] | ["whep", stream] => {
-            let stream = api::path::decode_segment(stream)?.into_owned();
-            let addr = format!(
-                "{}://{}:{}",
-                url.scheme(),
-                url.host_str()?,
-                url.port_or_known_default()?
-            );
-            map_url_server
-                .get(&addr)
-                .cloned()
-                .map(|node| (node, stream, CascadeUrlForm::Direct))
+        _ => {
+            let (prefix_len, node) = map_url_server
+                .iter()
+                .filter_map(|(base, node)| {
+                    let base_url = Url::parse(base).ok()?;
+                    if base_url.scheme() != url.scheme()
+                        || base_url.host_str() != url.host_str()
+                        || base_url.port_or_known_default() != url.port_or_known_default()
+                    {
+                        return None;
+                    }
+                    let base_segments: Vec<&str> = base_url
+                        .path_segments()?
+                        .filter(|segment| !segment.is_empty())
+                        .collect();
+                    if segments.len() != base_segments.len() + 2
+                        || segments.get(..base_segments.len())? != base_segments.as_slice()
+                    {
+                        return None;
+                    }
+                    Some((base_segments.len(), node.clone()))
+                })
+                .max_by_key(|(prefix_len, _)| *prefix_len)?;
+            if !matches!(segments[prefix_len], "whip" | "whep") {
+                return None;
+            }
+            let stream = api::path::decode_segment(segments[prefix_len + 1])?.into_owned();
+            Some((node, stream, CascadeUrlForm::Direct))
         }
-        _ => None,
     }
 }
 
@@ -1562,6 +1654,38 @@ mod tests {
         assert_eq!(target.alias, "cloud");
         assert_eq!(stream, "%63am1");
         assert_eq!(form, CascadeUrlForm::Pinned);
+
+        let prefixed = format!(
+            "http://127.0.0.1:8890/liveman{}",
+            api::path::whip_with_node("%63am1", "cloud")
+        );
+        let (target, stream, form) =
+            resolve_cascade_target(&prefixed, &map_server, &map_url_server).unwrap();
+        assert_eq!(target.alias, "cloud");
+        assert_eq!(stream, "%63am1");
+        assert_eq!(form, CascadeUrlForm::Pinned);
+
+        let direct = resolve_cascade_target(
+            "http://127.0.0.1:7782/whep/%2563am1",
+            &map_server,
+            &map_url_server,
+        )
+        .unwrap();
+        assert_eq!(direct.0.alias, "cloud");
+        assert_eq!(direct.1, "%63am1");
+        assert_eq!(direct.2, CascadeUrlForm::Direct);
+
+        let prefixed_node = node("prefixed", "http://127.0.0.1:7782/live777", 1);
+        let prefixed_url = HashMap::from([(prefixed_node.url.clone(), prefixed_node)]);
+        let direct = resolve_cascade_target(
+            "http://127.0.0.1:7782/live777/whep/%2563am1",
+            &HashMap::new(),
+            &prefixed_url,
+        )
+        .unwrap();
+        assert_eq!(direct.0.alias, "prefixed");
+        assert_eq!(direct.1, "%63am1");
+        assert_eq!(direct.2, CascadeUrlForm::Direct);
 
         let utf8 = node("edge 0", "http://127.0.0.1:7782", 1);
         let utf8_server = HashMap::from([("edge 0".into(), utf8.clone())]);
@@ -1642,6 +1766,182 @@ mod tests {
         assert_eq!(claims.id, "room-1");
         assert_eq!(claims.mode, 2);
         assert_eq!(claims.sub.as_deref(), Some("liveman-cascade:room-1"));
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn stale_supervisor_results_cannot_delete_or_overwrite_new_generation() {
+        let mut config = Config::default();
+        config.database.url = "sqlite::memory:".into();
+        config.database.max_connections = 1;
+        let db = crate::service::database::DatabaseService::new(&config.database)
+            .await
+            .unwrap();
+        let cluster = ClusterState::new(db.connection.clone());
+        let coordinator = CascadeCoordinator::new(
+            config,
+            NodeRegistry::new(),
+            NodeClient::new(reqwest::Client::new(), reqwest::Client::new()),
+            cluster.clone(),
+        );
+        let generation = cluster
+            .put_cascade_intent("room", "new-src", "dst", None)
+            .await
+            .unwrap();
+        let current = CascadeTrack::new("room".into(), "new-src".into(), "dst".into())
+            .with_shared(false, generation.clone());
+        coordinator
+            .inner
+            .intents
+            .write()
+            .unwrap()
+            .insert(current.key(), current);
+
+        let mut stale = CascadeTrack::new("room".into(), "old-src".into(), "dst".into())
+            .with_shared(false, "stale-generation".into());
+        stale.subs_closed = true;
+        stale.was_healthy = true;
+        stale.attempts = 4;
+        stale.idle_since = Some(Instant::now() - Duration::from_secs(60));
+        coordinator.update_supervisor_progress(&stale);
+        coordinator.update_idle(&stale);
+
+        let current = coordinator.get_intent("room", "dst").unwrap();
+        assert_eq!(current.src, "new-src");
+        assert_eq!(
+            current.synced_generation.as_deref(),
+            Some(generation.as_str())
+        );
+        assert!(!current.subs_closed);
+        assert!(!current.was_healthy);
+        assert_eq!(current.attempts, 0);
+        assert!(current.idle_since.is_none());
+
+        assert!(!coordinator.remove_shared_if_unmodified(&stale, false).await);
+        assert!(
+            cluster
+                .cascade_intent("room", "dst")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let current = coordinator.get_intent("room", "dst").unwrap();
+        assert_eq!(current.src, "new-src");
+        assert_eq!(
+            current.synced_generation.as_deref(),
+            Some(generation.as_str())
+        );
+        assert!(!current.subs_closed);
+        assert!(!current.was_healthy);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn push_health_does_not_use_previous_source_hop() {
+        let session =
+            |id: &str, cascade: Option<api::response::CascadeInfo>| api::response::Session {
+                id: id.into(),
+                created_at: 1,
+                leave_at: 0,
+                state: RTCPeerConnectionState::Connected,
+                cascade,
+                has_data_channel: false,
+                stats: Default::default(),
+            };
+        let stream = |publish: Vec<api::response::Session>,
+                      subscribe: Vec<api::response::Session>| Stream {
+            id: "room".into(),
+            created_at: 1,
+            publish: api::response::PubSub {
+                leave_at: 0,
+                sessions: publish,
+            },
+            subscribe: api::response::PubSub {
+                leave_at: 0,
+                sessions: subscribe,
+            },
+            codecs: vec![],
+            provisioned: false,
+            on_demand: false,
+            stats: Default::default(),
+            stats_scope: Default::default(),
+            cables: vec![],
+        };
+
+        let registry = NodeRegistry::new();
+        for (alias, url) in [
+            ("old-src", "http://127.0.0.1:7780"),
+            ("new-src", "http://127.0.0.1:7781"),
+            ("dst", "http://127.0.0.1:7782"),
+        ] {
+            registry.upsert_node(
+                alias.into(),
+                crate::node::NodeSpec {
+                    token: String::new(),
+                    kind: NodeKind::Static,
+                    url: url.into(),
+                    mode: UpdateMode::Sse,
+                    pub_max: None,
+                    sub_max: Some(10),
+                },
+            );
+            registry.set_online(alias, true, None);
+        }
+        let old_hop = api::response::CascadeInfo {
+            source_url: None,
+            target_url: Some("http://liveman.test/liveman/api/whip/dst/room".into()),
+            session_url: Some("http://liveman.test/liveman/session/room/pub-old".into()),
+        };
+        registry
+            .apply_snapshot(
+                "old-src",
+                vec![stream(vec![], vec![session("old-hop", Some(old_hop))])],
+            )
+            .unwrap();
+        registry
+            .apply_snapshot(
+                "new-src",
+                vec![stream(vec![], vec![session("direct-viewer", None)])],
+            )
+            .unwrap();
+        registry
+            .apply_snapshot("dst", vec![stream(vec![session("pub-old", None)], vec![])])
+            .unwrap();
+
+        let mut config = Config::default();
+        config.database.url = "sqlite::memory:".into();
+        config.cascade.mode = CascadeMode::Push;
+        config.cascade.close_other_sub = true;
+        let db = crate::service::database::DatabaseService::new(&config.database)
+            .await
+            .unwrap();
+        let coordinator = CascadeCoordinator::new(
+            config,
+            registry.clone(),
+            NodeClient::new(reqwest::Client::new(), reqwest::Client::new()),
+            ClusterState::new(db.connection.clone()),
+        );
+        let old_src = registry.node("old-src").unwrap();
+        let new_src = registry.node("new-src").unwrap();
+        let dst = registry.node("dst").unwrap();
+        assert!(
+            coordinator
+                .hop_health(&CascadeMode::Push, &old_src, &dst, "room")
+                .0
+        );
+        assert!(
+            !coordinator
+                .hop_health(&CascadeMode::Push, &new_src, &dst, "room")
+                .0
+        );
+
+        let mut track = CascadeTrack::new("room".into(), "new-src".into(), "dst".into())
+            .with_shared(false, "generation".into());
+        track.next_attempt = Instant::now() + Duration::from_secs(60);
+        let outcome = coordinator.supervise_intent(&mut track).await;
+        assert!(matches!(outcome, IntentOutcome::Keep));
+        assert!(!track.subs_closed);
+        assert!(!track.was_healthy);
     }
 
     #[cfg(feature = "sqlite")]

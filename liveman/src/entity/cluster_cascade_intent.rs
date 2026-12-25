@@ -9,7 +9,7 @@ pub struct Model {
     pub destination_node: String,
     pub source_node: String,
     pub persistent: bool,
-    pub updated_at: i64,
+    pub generation: String,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

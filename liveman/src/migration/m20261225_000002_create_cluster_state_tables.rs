@@ -104,8 +104,8 @@ impl MigrationTrait for Migration {
                             .default(false),
                     )
                     .col(
-                        ColumnDef::new(CascadeIntents::UpdatedAt)
-                            .big_integer()
+                        ColumnDef::new(CascadeIntents::Generation)
+                            .string()
                             .not_null(),
                     )
                     .primary_key(
@@ -231,7 +231,7 @@ enum CascadeIntents {
     DestinationNode,
     SourceNode,
     Persistent,
-    UpdatedAt,
+    Generation,
 }
 
 #[derive(Iden)]
