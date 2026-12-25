@@ -291,10 +291,13 @@ impl WhepSource {
             livetwo::whep::WhepPeerOptions {
                 ice_servers: ctx.net.ice_servers.clone(),
                 ice_addrs: ctx.net.ice_addrs.clone(),
+                ice_external_ips: ctx.net.ice_external_ips.clone(),
+                ice_external_ip_type: ctx.net.ice_external_ip_type,
                 // Pure pull: no need to join the upstream's WHEP control group.
                 control_channel: false,
                 cable_label: String::new(),
                 setup_timeout: None,
+                progress: None,
             },
             None,
             None,

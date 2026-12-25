@@ -25,7 +25,7 @@ ARG LIVE777_VERSION
 # capture/encoder features need system FFmpeg/libcamera dev libraries that are
 # not available in this slim builder image.
 RUN cargo build --release --bin=live777 --bin=liveman \
-    --features source-all,webui,net4mqtt,recorder,cascade,whepwright,target-whip,target-rtp,target-rtsp,rtsp
+    --features source-all,webui,net4mqtt,recorder,cascade,whepwright,target-whip,target-rtp,target-rtsp,rtsp,postgres
 
 FROM debian:trixie-slim
 

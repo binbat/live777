@@ -63,7 +63,6 @@ bench = false
 [[bin]]
 name = "livewrk"
 path = "src/bin/livewrk.rs"
-test = false
 bench = false
 
 [[bin]]
@@ -161,7 +160,7 @@ wayland-protocols = { version = "0.32", features = ["client"] }
 
 [dependencies]
 liveion = { path = "liveion", default-features = false }
-liveman = { path = "liveman" }
+liveman = { path = "liveman", default-features = false }
 livetwo = { path = "livetwo", features = ["multicast"] }
 net4mqtt = { path = "libs/net4mqtt" }
 signal = { path = "libs/signal" }
@@ -188,11 +187,16 @@ toml = "1.0"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [features]
-# Default keeps /metrics available as it has always been; build with
-# --no-default-features to compile the counters out to no-ops.
-default = ["metrics"]
+# Default keeps /metrics and liveman's SQLite backend available out of the box;
+# build with --no-default-features to compile metrics out to no-ops and select
+# liveman database backends explicitly.
+default = ["metrics", "sqlite"]
 # Prometheus /metrics endpoint and its forwarding-path counters.
 metrics = ["liveion/metrics"]
+# SQLite database backend for liveman (default).
+sqlite = ["liveman/sqlite"]
+# PostgreSQL database backend for liveman (opt-in; enabled in release builds and Docker images).
+postgres = ["liveman/postgres"]
 # Durable per-session usage metering, TURN usage collection and credential
 # issuance, and the operator /api/usage feeds (see docs/guide/usage.md).
 usage = ["liveion/usage", "liveman/usage"]
@@ -201,24 +205,24 @@ cascade = ["liveion/cascade"]
 webui = ["liveion/webui", "liveman/webui"]
 net4mqtt = ["liveion/net4mqtt", "liveman/net4mqtt"]
 recorder = ["liveion/recorder", "liveman/recorder"]
-source-sdp = ["liveion/source-sdp"]
-source-rtsp = ["liveion/source-rtsp"]
-source-whep = ["liveion/source-whep"]
+source-sdp = ["source", "liveion/source-sdp"]
+source-rtsp = ["source", "liveion/source-rtsp"]
+source-whep = ["source", "liveion/source-whep"]
 source-all = ["source-sdp", "source-rtsp", "source-whep"]
 # Wayland compositor source (Linux-only; not part of source-all)
-source-wayland = ["liveion/source-wayland"]
+source-wayland = ["source", "liveion/source-wayland"]
 # Static output targets: base feature shared by all target-* kinds
 target = ["liveion/target"]
 # Static WHIP push targets (declarative cascade-push)
-target-whip = ["liveion/target-whip"]
+target-whip = ["target", "cascade", "liveion/target-whip"]
 # Static RTP/UDP multicast (or unicast) output targets
-target-rtp = ["liveion/target-rtp"]
+target-rtp = ["target", "liveion/target-rtp"]
 # Static RTSP client-push output targets
-target-rtsp = ["liveion/target-rtsp"]
-rtsp = ["liveion/rtsp"]
+target-rtsp = ["target", "liveion/target-rtsp"]
+rtsp = ["source", "liveion/rtsp"]
 
 # Native source infrastructure (required by all capture-/encoder-* features)
-native-source = ["liveion/native-source"]
+native-source = ["source", "liveion/native-source"]
 
 # Capture backends
 capture-libcamera = ["liveion/capture-libcamera", "native-source"]

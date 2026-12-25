@@ -801,6 +801,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn meter_configuration_accepts_valid_provider_setups() {
         let conn = sea_orm::Database::connect("sqlite::memory:").await.unwrap();

@@ -16,10 +16,10 @@
 //! All nodes run in-process on ephemeral ports; every client goes through
 //! liveman, and ground truth is read from the nodes' own `/api/streams/`.
 
-#[cfg(feature = "cascade")]
+#[cfg(all(feature = "cascade", feature = "sqlite"))]
 mod common;
 
-#[cfg(feature = "cascade")]
+#[cfg(all(feature = "cascade", feature = "sqlite"))]
 mod cascade_cluster {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::sync::{Arc, Once};

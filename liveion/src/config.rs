@@ -134,6 +134,23 @@ pub struct WebRtc {
     /// srflx/relay candidates, or if a peer requires a full-ICE server.
     #[serde(default = "default_webrtc_ice_lite")]
     pub ice_lite: bool,
+    /// External 1:1 NAT IP mappings (e.g. cloud EIPs) passed to
+    /// `SettingEngineBuilder::with_nat_1to1_ips`, formatted as
+    /// `<external-ip>` or `<external-ip>/<local-ip>`. Applies to server-side
+    /// WHIP/WHEP sessions, outgoing cascade legs, and configured `whep://`
+    /// sources. In `"host"`
+    /// mode matching local addresses (including loopback and other interfaces
+    /// under wildcard `<external-ip>`) are replaced everywhere, so peers on an
+    /// internal network must hairpin via NAT; prefer `<external-ip>/<local-ip>`
+    /// or `"srflx"` for mixed internal/external reachability.
+    #[serde(default)]
+    pub ice_external_ips: Vec<String>,
+    /// ICE candidate type emitted for `ice_external_ips` (`"host"` or `"srflx"`).
+    /// Defaults to `"host"` (works with `ice_lite = true`, maps UDP and passive
+    /// ICE-TCP). `"srflx"` keeps local `typ host` and appends UDP `typ srflx`,
+    /// requiring `ice_lite = false` and an enabled UDP ICE transport.
+    #[serde(default)]
+    pub ice_external_ip_type: api::webrtc::IceExternalIpType,
 }
 
 fn default_webrtc_ice_addrs() -> Vec<String> {
@@ -149,6 +166,8 @@ impl Default for WebRtc {
         Self {
             ice_addrs: default_webrtc_ice_addrs(),
             ice_lite: default_webrtc_ice_lite(),
+            ice_external_ips: Vec::new(),
+            ice_external_ip_type: api::webrtc::IceExternalIpType::default(),
         }
     }
 }
@@ -802,6 +821,71 @@ mod webrtc_tests {
         let cfg: Config = toml::from_str("[webrtc]\nice_lite = false\n").unwrap();
         assert!(!cfg.webrtc.ice_lite);
     }
+
+    #[test]
+    fn webrtc_ice_external_ips_defaults_and_validation() {
+        let defaults: Config = toml::from_str("").unwrap();
+        assert!(defaults.webrtc.ice_external_ips.is_empty());
+        assert_eq!(
+            defaults.webrtc.ice_external_ip_type,
+            api::webrtc::IceExternalIpType::Host
+        );
+        defaults.validate().unwrap();
+
+        let host_lite: Config = toml::from_str(
+            r#"
+            [webrtc]
+            ice_external_ips = ["139.155.152.145"]
+            "#,
+        )
+        .unwrap();
+        assert!(host_lite.webrtc.ice_lite);
+        assert_eq!(
+            host_lite.webrtc.ice_external_ip_type,
+            api::webrtc::IceExternalIpType::Host
+        );
+        host_lite.validate().unwrap();
+
+        let srflx_full_ice: Config = toml::from_str(
+            r#"
+            [webrtc]
+            ice_lite = false
+            ice_external_ips = ["139.155.152.145"]
+            ice_external_ip_type = "srflx"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            srflx_full_ice.webrtc.ice_external_ip_type,
+            api::webrtc::IceExternalIpType::Srflx
+        );
+        srflx_full_ice.validate().unwrap();
+
+        let srflx_with_lite: Config = toml::from_str(
+            r#"
+            [webrtc]
+            ice_lite = true
+            ice_external_ips = ["139.155.152.145"]
+            ice_external_ip_type = "srflx"
+            "#,
+        )
+        .unwrap();
+        let err = srflx_with_lite.validate().unwrap_err().to_string();
+        assert!(err.contains("ice_lite = false"), "unexpected error: {err}");
+
+        let srflx_tcp_only: Config = toml::from_str(
+            r#"
+            [webrtc]
+            ice_lite = false
+            ice_addrs = ["tcp://0.0.0.0:8189"]
+            ice_external_ips = ["139.155.152.145"]
+            ice_external_ip_type = "srflx"
+            "#,
+        )
+        .unwrap();
+        let err = srflx_tcp_only.validate().unwrap_err().to_string();
+        assert!(err.contains("udp://"), "unexpected error: {err}");
+    }
 }
 
 #[cfg(test)]
@@ -871,6 +955,28 @@ impl Config {
 
         api::webrtc::validate_webrtc_ice_addrs(&self.webrtc.ice_addrs)
             .map_err(|e| anyhow::anyhow!("webrtc.ice_addrs error: {e}"))?;
+
+        let external_ips =
+            api::webrtc::normalize_webrtc_ice_external_ips(&self.webrtc.ice_external_ips)
+                .map_err(|e| anyhow::anyhow!("webrtc.ice_external_ips error: {e}"))?;
+        if !external_ips.is_empty()
+            && self.webrtc.ice_external_ip_type == api::webrtc::IceExternalIpType::Srflx
+        {
+            if self.webrtc.ice_lite {
+                anyhow::bail!(
+                    "webrtc.ice_external_ip_type = \"srflx\" requires webrtc.ice_lite = false \
+                     (ICE Lite agents gather host candidates only)"
+                );
+            }
+            if !api::webrtc::webrtc_ice_addrs_has_udp(&self.webrtc.ice_addrs)
+                .map_err(|e| anyhow::anyhow!("webrtc.ice_addrs error: {e}"))?
+            {
+                anyhow::bail!(
+                    "webrtc.ice_external_ip_type = \"srflx\" requires at least one udp:// address \
+                     in webrtc.ice_addrs (srflx 1:1 NAT mapping applies to UDP candidates only)"
+                );
+            }
+        }
 
         for ice_server in self.ice_servers.iter() {
             ice_server

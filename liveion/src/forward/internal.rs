@@ -22,6 +22,7 @@ use rtc::peer_connection::configuration::interceptor_registry::{
     configure_twcc_receiver_only, configure_twcc_sender_only,
 };
 use rtc::peer_connection::configuration::media_engine::{MIME_TYPE_OPUS, MIME_TYPE_VP8};
+use rtc::peer_connection::transport::RTCIceCandidateType;
 use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
 };
@@ -1160,6 +1161,14 @@ impl PeerForwardInternal {
         }
         if !network_types.is_empty() {
             builder = builder.with_network_types(network_types);
+        }
+        // Intentionally applies to both server-facing and outgoing cascade legs.
+        if !self.ice.ice_external_ips.is_empty() {
+            let candidate_type = match self.ice.ice_external_ip_type {
+                api::webrtc::IceExternalIpType::Host => RTCIceCandidateType::Host,
+                api::webrtc::IceExternalIpType::Srflx => RTCIceCandidateType::Srflx,
+            };
+            builder = builder.with_nat_1to1_ips(self.ice.ice_external_ips.clone(), candidate_type);
         }
         builder.build()
     }

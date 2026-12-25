@@ -132,6 +132,8 @@ just build                                     # web + Rust release
 | Feature | Purpose |
 |---|---|
 | `metrics` | Prometheus `/metrics` endpoint + forwarding counters (default feature; disable with `--no-default-features` to compile counters out to no-ops) |
+| `sqlite` | SQLite database backend for `liveman` (default feature) |
+| `postgres` | PostgreSQL database backend for `liveman` (opt-in; enabled in release builds and Docker images) |
 | `usage` | durable per-session media usage metering and operator `/api/usage` feeds; on liveion inactive unless `[usage].database` is set, on liveman always active via `database.url` (see docs/guide/usage.md) |
 | `webui` | embed static WebUI assets |
 | `cascade` | cluster cascading via `libwish` |
@@ -154,7 +156,7 @@ just build                                     # web + Rust release
 | `whepwright` | Playwright-based browser WHEP test harness |
 
 Native capture/encoder features require Linux. On macOS/Windows CI the project
-builds with `source-all,webui,net4mqtt,recorder,cascade,whepwright,target-whip,target-rtp,target-rtsp,usage`
+builds with `source-all,webui,net4mqtt,recorder,cascade,whepwright,target-whip,target-rtp,target-rtsp,usage,postgres`
 instead of `--all-features`.
 
 ### Cross-Compilation
@@ -249,6 +251,25 @@ clients via Link headers).
   sources and cascade peers derive ephemeral `:0` binds per protocol so they
   never collide with a server mux or with other hops between the same nodes.
 
+`[webrtc] ice_external_ips` (`<external-ip>` or `<external-ip>/<local-ip>`,
+without mixing wildcard and explicit mappings within the same IP family) and
+`[webrtc] ice_external_ip_type` configure 1:1 NAT candidate mapping via `rtc`'s
+native `SettingEngineBuilder::with_nat_1to1_ips` (no SDP rewriting): `"host"`
+(default) replaces matching `typ host` candidates across UDP and passive
+ICE-TCP (works with `ice_lite = true`), while `"srflx"` keeps local `typ host`
+and appends UDP `typ srflx` candidates (requires `ice_lite = false` and UDP in
+`ice_addrs`).
+
+The mapping applies to `IceDirection::Server` (WHIP/WHEP listener sessions),
+`IceDirection::Outgoing` (`prepare_outgoing_publish` WHIP push /
+`prepare_outgoing_subscribe` WHEP pull cascade legs), and configured `whep://`
+sources through `WhepPeerOptions`. In `"host"` mode the
+replacement applies to every matching local IP (including `127.0.0.1` and
+other interfaces under wildcard `<external-ip>`), so internal cascade peers or
+loopback clients must hairpin via NAT unless `<external-ip>/<local-ip>` narrows
+the mapping or `"srflx"` keeps local `typ host` candidates alongside the mapped
+ones.
+
 ## Code Organization
 
 - Rust crate source lives in `src/` or `<crate>/src/`.
@@ -306,7 +327,7 @@ FFmpeg, sockets, or browsers are forced serial (`serial-integration` group).
 ```bash
 # full workspace with coverage, matching the CI feature set
 cargo llvm-cov nextest --profile ci --workspace \
-  --features source-all,webui,net4mqtt,recorder,cascade,rsmpeg,whepwright,rtsp,target-whip,target-rtp,target-rtsp,usage \
+  --features source-all,webui,net4mqtt,recorder,cascade,rsmpeg,whepwright,rtsp,target-whip,target-rtp,target-rtsp,usage,postgres \
   --lcov --output-path lcov.info
 
 # without coverage
@@ -349,6 +370,10 @@ Notes:
   on `liveion` configs and pass loopback addresses to `livetwo` peer options
   (or `--ice-addr udp://127.0.0.1:0` on client tools) to force loopback ICE
   candidates.
+- The source-side and target-side static UDP cable cases in `tests/channel.rs`
+  require the `source` and `target` features respectively (enabled directly or
+  via `source-*`/`source-all` and `target-*`). Default-feature runs skip those
+  cases cleanly; CI feature-set runs include them.
 - Playwright browser tests: `pnpm exec playwright install --with-deps
   chromium` and `export PLAYWRIGHT_BROWSERS_PATH=$PWD/.playwright`.
 - mediamtx interop tests (`whep_mediamtx_pull_*`, `rtsp_push_mediamtx_*`,
@@ -379,8 +404,11 @@ Notes:
   (`--use-auth-secret`) and Cloudflare TURN via `libs/iceserver`.
 - Recording storage supports local filesystem and S3/S3-compatible backends via
   OpenDAL; credentials belong in config files or environment, never in source.
-- `liveman` database URL can be set via `DATABASE_URL`; default is SQLite
-  (`sqlite://./liveman.db?mode=rwc`).
+- `liveman` supports SQLite (`sqlite`, default) and PostgreSQL (`postgres`);
+  database URL can be set via `LIVEMAN__DATABASE__URL` (legacy `DATABASE_URL`
+  is default-only; default is `sqlite://./liveman.db?mode=rwc`). PostgreSQL
+  startup migrations are serialized with `pg_advisory_xact_lock`, and database
+  URL credentials are redacted in logs and connection errors.
 
 ## Deployment & Packaging
 

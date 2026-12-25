@@ -747,6 +747,7 @@ async fn test_record_rotation_preserves_track_selection() {
     peer.close().await.expect("close publish peer");
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn test_record_liveman_forwards_track_selection_status_and_errors() {
     let (node_addr, _dir) = start_recorder_liveion().await;
@@ -876,6 +877,7 @@ async fn test_record_liveman_forwards_track_selection_status_and_errors() {
     peer.close().await.expect("close publish peer");
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn test_record_liveman_rotation_preserves_track_selection() {
     let (node_addr, dir) = start_recorder_liveion_with(|cfg| {

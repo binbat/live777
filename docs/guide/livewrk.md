@@ -67,7 +67,7 @@ Both subcommands share these options:
 | `-t`, `--token` | none | Bearer token for authentication |
 | `--sessions` | `100` | Number of concurrent sessions |
 | `--ramp-ms` | `10` | Milliseconds between spawning each session (ramp-up) |
-| `--duration` | `60` | Overall run duration in seconds; sessions stop afterwards |
+| `--duration` | `60` | Observation duration in seconds after all sessions are spawned; sessions stop afterwards |
 | `--output` | `human` | Report format: `human` or `json` |
 | `--min-connected` | `0` | Minimum connected sessions required for success |
 | `--min-packets` | `0` | Minimum aggregate packets required for success |
@@ -101,6 +101,7 @@ The `whip` subcommand publishes synthetic test patterns generated in-process
 |--------|---------|-------------|
 | `--verify-window` | none | Enable rotating decode verification (seconds per window) |
 | `--verify-tolerant` | `false` | Report verification failures without failing the whole run |
+| `--control-channel` | `false` | Negotiate a DataChannel/SCTP control channel for each subscriber session |
 | `--ice-server` | none | ICE server for gathering, repeatable; format `<url>[,<username>[,<credential>]]`. Defaults to none — host candidates only (WHIP/WHEP endpoints advertise their own ICE servers via Link headers) |
 
 ### Rotating decode verification
@@ -121,13 +122,17 @@ At the end of a run `livewrk` prints a summary:
 ══════════════════════════════════════════════
   whep loadtest results
   Sessions: 100 total, 100 connected, 0 failed, 0 cancelled, 0 aborted
+  Stages: 100 peer, 100 SDP, 100 ICE, 100 first packet
   Packets: 152340, bytes: 52428800 (52.43 MB)
   Avg connected duration: 58.9s
 ══════════════════════════════════════════════
 ```
 
 Media write errors and RTCP feedback (NACK/PLI) are shown when non-zero;
-`whip` runs report sent packets, `whep` runs received ones.
+`whip` runs report sent packets, `whep` runs received ones. The `Stages:`
+breakdown line (and the `sessions_peer_created`, `sessions_sdp_exchanged`,
+`sessions_ice_connected`, and `sessions_first_packet` JSON counters) are
+WHEP-only and omitted from `whip` reports.
 
 With `--output json`, stdout contains only one JSON report and logs go to
 stderr. The report has the following top-level fields (the same fields
@@ -137,6 +142,10 @@ are emitted for successful and failed runs):
 {
   "stats": {
     "sessions_total": 2,
+    "sessions_peer_created": 2,
+    "sessions_sdp_exchanged": 2,
+    "sessions_ice_connected": 2,
+    "sessions_first_packet": 2,
     "sessions_connected": 2,
     "sessions_failed": 0,
     "sessions_cancelled": 0,

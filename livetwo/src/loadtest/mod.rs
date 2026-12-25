@@ -1,6 +1,7 @@
 //! Generic load-test orchestration: spawn N protocol-conversion sessions with
-//! a ramp-up interval, optionally bounded by a duration, and aggregate their
-//! metrics. Used by the `livewrk` binary; not part of the test suite.
+//! a ramp-up interval, then optionally observe them for a duration, and
+//! aggregate their metrics. Used by the `livewrk` binary; not part of the
+//! test suite.
 
 pub mod acceptance;
 pub mod whep;
@@ -31,7 +32,8 @@ pub struct LoadtestConfig {
     pub session_count: usize,
     /// Delay between spawning each session (ramp-up).
     pub spawn_interval: Duration,
-    /// Overall run duration; sessions are cancelled after it elapses.
+    /// Observation duration after all sessions have been spawned; sessions
+    /// are cancelled after it elapses.
     /// `None` runs until every session completes or the token is cancelled.
     pub duration: Option<Duration>,
 }
@@ -61,6 +63,14 @@ pub struct SessionMetrics {
 #[derive(Debug, Default, Clone, serde::Serialize)]
 pub struct LoadtestStats {
     pub sessions_total: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sessions_peer_created: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sessions_sdp_exchanged: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sessions_ice_connected: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sessions_first_packet: Option<u64>,
     pub sessions_connected: u64,
     pub sessions_failed: u64,
     /// Sessions cancelled before they established a connection.
@@ -77,10 +87,11 @@ pub struct LoadtestStats {
 }
 
 /// Spawn `config.session_count` sessions with a ramp-up interval between
-/// spawns. When `config.duration` is set, the run is cancelled after it
-/// elapses (sessions are expected to honor the cancellation token and return
-/// their metrics); otherwise it runs until every session completes or the
-/// token is cancelled.
+/// spawns. When `config.duration` is set, the observation timer starts after
+/// ramp-up and the run is cancelled after it elapses. Sessions are expected
+/// to honor the cancellation token and return their metrics. Without a
+/// duration, the run continues until every session completes or the token is
+/// cancelled.
 ///
 /// Side effect: the passed-in token is cancelled by this function when
 /// `config.duration` elapses; pass a child token if the caller's token must
@@ -108,31 +119,9 @@ where
     let mut join_set = JoinSet::new();
     let mut spawned = 0usize;
     let mut aborted = 0u64;
-    // A pathologically large duration would overflow `Instant + Duration`
-    // and panic; fall back to no deadline (run until externally cancelled).
-    let mut deadline = config.duration.and_then(|d| {
-        tokio::time::Instant::now().checked_add(d).or_else(|| {
-            warn!(
-                duration = ?d,
-                "loadtest duration overflows the instant clock, running without a deadline"
-            );
-            None
-        })
-    });
 
     for i in 0..config.session_count {
         if ct.is_cancelled() {
-            break;
-        }
-        if let Some(d) = deadline
-            && tokio::time::Instant::now() >= d
-        {
-            info!(
-                duration = ?config.duration,
-                "loadtest duration reached during ramp-up, cancelling sessions"
-            );
-            ct.cancel();
-            deadline = None;
             break;
         }
 
@@ -176,20 +165,28 @@ where
             tokio::select! {
                 _ = ct.cancelled() => break,
                 _ = tokio::time::sleep(config.spawn_interval) => {}
-                _ = sleep_until_opt(deadline) => {
-                    info!(
-                        duration = ?config.duration,
-                        "loadtest duration reached during ramp-up, cancelling sessions"
-                    );
-                    ct.cancel();
-                    deadline = None;
-                    break;
-                }
             }
         }
     }
 
-    // Join sessions as they finish, racing against the overall duration.
+    // The observation window begins only once the ramp has completed.
+    // A pathologically large duration would overflow `Instant + Duration`;
+    // fall back to no deadline (run until externally cancelled).
+    let mut deadline = if ct.is_cancelled() {
+        None
+    } else {
+        config.duration.and_then(|d| {
+            tokio::time::Instant::now().checked_add(d).or_else(|| {
+                warn!(
+                    duration = ?d,
+                    "loadtest duration overflows the instant clock, running without a deadline"
+                );
+                None
+            })
+        })
+    };
+
+    // Join sessions as they finish, racing against the observation deadline.
     // Cancellation — external or duration — propagates to the sessions
     // through their child tokens; anything still running after DRAIN_GRACE is
     // aborted so a stuck session cannot hang the run. When every session ends
@@ -243,6 +240,10 @@ where
     let m = metrics.lock().await;
     let stats = LoadtestStats {
         sessions_total: spawned,
+        sessions_peer_created: None,
+        sessions_sdp_exchanged: None,
+        sessions_ice_connected: None,
+        sessions_first_packet: None,
         sessions_connected: connected.load(Ordering::Relaxed),
         sessions_failed: failed.load(Ordering::Relaxed),
         sessions_cancelled: cancelled.load(Ordering::Relaxed),
@@ -282,15 +283,16 @@ async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn duration_limits_ramp_up() {
+    #[tokio::test(start_paused = true)]
+    async fn every_ramped_session_gets_the_full_observation_window() {
         let config = LoadtestConfig {
-            session_count: 5,
+            session_count: 3,
             spawn_interval: Duration::from_millis(50),
             duration: Some(Duration::from_millis(70)),
         };
         let ct = CancellationToken::new();
         let session_ct = ct.clone();
+        let started = tokio::time::Instant::now();
 
         let stats = run_sessions(&config, ct, move |_| {
             let session_ct = session_ct.clone();
@@ -309,11 +311,42 @@ mod tests {
         .await
         .unwrap();
 
+        assert_eq!(stats.sessions_total, 3);
+        assert_eq!(stats.sessions_connected, 3);
+        assert!(tokio::time::Instant::now() - started >= Duration::from_millis(170));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn external_cancel_stops_ramp_up() {
+        let config = LoadtestConfig {
+            session_count: 5,
+            spawn_interval: Duration::from_millis(50),
+            duration: Some(Duration::from_secs(10)),
+        };
+        let ct = CancellationToken::new();
+        let cancel_task_ct = ct.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(70)).await;
+            cancel_task_ct.cancel();
+        });
+        let session_ct = ct.clone();
+
+        let stats = run_sessions(&config, ct, move |_| {
+            let session_ct = session_ct.clone();
+            async move {
+                session_ct.cancelled().await;
+                (SessionMetrics::default(), Ok(SessionOutcome::Cancelled))
+            }
+        })
+        .await
+        .unwrap();
+
         assert!(stats.sessions_total > 0);
         assert!(
             stats.sessions_total < config.session_count,
-            "duration should stop ramp-up before all sessions spawn: {stats:?}"
+            "external cancel should stop ramp-up before all sessions spawn: {stats:?}"
         );
+        assert_eq!(stats.sessions_cancelled, stats.sessions_total as u64);
     }
 
     #[tokio::test]
