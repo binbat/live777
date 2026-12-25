@@ -7,3 +7,6 @@ pub(crate) mod cascade;
 
 #[cfg(feature = "source")]
 pub mod source;
+
+#[cfg(feature = "target")]
+pub(crate) mod target;

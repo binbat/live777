@@ -8,64 +8,18 @@
 //! mirroring dynamic cascade pushes. Static (config-owned) targets are
 //! listed alongside runtime ones but cannot be removed through the API.
 
-use axum::Router;
-
-#[cfg(any(
-    feature = "target-whip",
-    feature = "target-rtp",
-    feature = "target-rtsp"
-))]
 use axum::Json;
-#[cfg(any(
-    feature = "target-whip",
-    feature = "target-rtp",
-    feature = "target-rtsp"
-))]
+use axum::Router;
 use axum::extract::{Path, Query, State};
-#[cfg(any(
-    feature = "target-whip",
-    feature = "target-rtp",
-    feature = "target-rtsp"
-))]
 use axum::routing::{get, post};
-#[cfg(any(
-    feature = "target-whip",
-    feature = "target-rtp",
-    feature = "target-rtsp"
-))]
 use serde::{Deserialize, Serialize};
-#[cfg(any(
-    feature = "target-whip",
-    feature = "target-rtp",
-    feature = "target-rtsp"
-))]
 use tracing::info;
 
 use crate::AppState;
-#[cfg(any(
-    feature = "target-whip",
-    feature = "target-rtp",
-    feature = "target-rtsp"
-))]
 use crate::error::AppError;
-#[cfg(any(
-    feature = "target-whip",
-    feature = "target-rtp",
-    feature = "target-rtsp"
-))]
 use crate::result::Result;
-#[cfg(any(
-    feature = "target-whip",
-    feature = "target-rtp",
-    feature = "target-rtsp"
-))]
-use crate::target::{StartTargetError, TargetOrigin};
+use crate::stream::target::{RemoveTargetError, StartTargetError, TargetOrigin, redact_target_url};
 
-#[cfg(any(
-    feature = "target-whip",
-    feature = "target-rtp",
-    feature = "target-rtsp"
-))]
 #[derive(Debug, Serialize)]
 pub struct TargetResponse {
     pub stream: String,
@@ -83,16 +37,11 @@ pub struct TargetResponse {
     pub sdp_file: Option<String>,
 }
 
-#[cfg(any(
-    feature = "target-whip",
-    feature = "target-rtp",
-    feature = "target-rtsp"
-))]
 impl TargetResponse {
     fn new(stream: String, config: crate::config::TargetConfig, origin: TargetOrigin) -> Self {
         Self {
             stream,
-            url: crate::target::redact_target_url(&config.url),
+            url: redact_target_url(&config.url),
             origin: origin.as_str().to_string(),
             multicast_interface: config.multicast_interface,
             ttl: config.ttl,
@@ -102,32 +51,17 @@ impl TargetResponse {
     }
 }
 
-#[cfg(any(
-    feature = "target-whip",
-    feature = "target-rtp",
-    feature = "target-rtsp"
-))]
 #[derive(Debug, Serialize)]
 pub struct TargetListResponse {
     pub targets: Vec<TargetResponse>,
 }
 
-#[cfg(any(
-    feature = "target-whip",
-    feature = "target-rtp",
-    feature = "target-rtsp"
-))]
 #[derive(Debug, Deserialize)]
 pub struct DeleteTargetQuery {
     /// The target's URL, exactly as it was registered.
     pub url: String,
 }
 
-#[cfg(any(
-    feature = "target-whip",
-    feature = "target-rtp",
-    feature = "target-rtsp"
-))]
 pub fn route() -> Router<AppState> {
     Router::new()
         .route("/api/targets", get(list_targets))
@@ -139,42 +73,25 @@ pub fn route() -> Router<AppState> {
         )
 }
 
-#[cfg(not(any(
-    feature = "target-whip",
-    feature = "target-rtp",
-    feature = "target-rtsp"
-)))]
-pub fn route() -> Router<AppState> {
-    Router::new()
-}
-
-#[cfg(any(
-    feature = "target-whip",
-    feature = "target-rtp",
-    feature = "target-rtsp"
-))]
 async fn list_targets(State(state): State<AppState>) -> Json<TargetListResponse> {
     let targets = state
         .stream_manager
-        .list_targets()
+        .target_manager
+        .list()
         .into_iter()
         .map(|(stream, config, origin)| TargetResponse::new(stream, config, origin))
         .collect();
     Json(TargetListResponse { targets })
 }
 
-#[cfg(any(
-    feature = "target-whip",
-    feature = "target-rtp",
-    feature = "target-rtsp"
-))]
 async fn list_stream_targets(
     State(state): State<AppState>,
     Path(stream): Path<String>,
 ) -> Json<TargetListResponse> {
     let targets = state
         .stream_manager
-        .list_targets()
+        .target_manager
+        .list()
         .into_iter()
         .filter(|(s, _, _)| s == &stream)
         .map(|(stream, config, origin)| TargetResponse::new(stream, config, origin))
@@ -184,11 +101,6 @@ async fn list_stream_targets(
 
 /// Add a runtime target to a stream. The body is a target entry in the same
 /// shape as `[[stream.<name>.targets]]` config.
-#[cfg(any(
-    feature = "target-whip",
-    feature = "target-rtp",
-    feature = "target-rtsp"
-))]
 async fn create_target(
     State(state): State<AppState>,
     Path(stream): Path<String>,
@@ -197,10 +109,13 @@ async fn create_target(
     info!(
         "Creating runtime target for stream {} towards {}",
         stream,
-        crate::target::redact_target_url(&target.url)
+        redact_target_url(&target.url)
     );
 
-    crate::target::start_runtime_target(&state.stream_manager, stream.clone(), target.clone())
+    state
+        .stream_manager
+        .target_manager
+        .start_runtime(&state.stream_manager, stream.clone(), target.clone())
         .await
         .map_err(|e| match e {
             StartTargetError::StreamNotFound(stream) => {
@@ -221,42 +136,35 @@ async fn create_target(
 
 /// Remove a runtime target by URL. Config-owned targets are rejected: they
 /// are managed by the config file.
-#[cfg(any(
-    feature = "target-whip",
-    feature = "target-rtp",
-    feature = "target-rtsp"
-))]
 async fn delete_target(
     State(state): State<AppState>,
     Path(stream): Path<String>,
     Query(query): Query<DeleteTargetQuery>,
 ) -> Result<Json<TargetResponse>> {
-    let entry = state
+    let config = state
         .stream_manager
-        .remove_runtime_target(&stream, &query.url)
+        .target_manager
+        .remove_runtime(&stream, &query.url)
         .map_err(|e| match e {
-            crate::target::RemoveTargetError::NotFound => AppError::target_not_found(format!(
+            RemoveTargetError::NotFound => AppError::target_not_found(format!(
                 "no target registered for stream {stream}: {}",
-                crate::target::redact_target_url(&query.url)
+                redact_target_url(&query.url)
             )),
-            crate::target::RemoveTargetError::ConfigOwned => AppError::StreamProvisioned(
-                format!(
-                    "stream {stream} target {} is declared in the config file and cannot be removed through the API",
-                    crate::target::redact_target_url(&query.url)
-                ),
-            ),
+            RemoveTargetError::ConfigOwned => AppError::StreamProvisioned(format!(
+                "stream {stream} target {} is declared in the config file and cannot be removed through the API",
+                redact_target_url(&query.url)
+            )),
         })?;
 
     info!(
         "Removing runtime target of stream {} towards {}",
         stream,
-        crate::target::redact_target_url(&query.url)
+        redact_target_url(&query.url)
     );
-    entry.cancel.cancel();
 
     Ok(Json(TargetResponse::new(
         stream,
-        entry.config,
+        config,
         TargetOrigin::Runtime,
     )))
 }

@@ -15,6 +15,7 @@ pub mod whip;
 #[cfg(feature = "source")]
 pub mod source;
 
+#[cfg(feature = "target")]
 pub mod target;
 
 #[derive(Clone)]

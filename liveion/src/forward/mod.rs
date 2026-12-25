@@ -396,29 +396,18 @@ impl PeerForward {
         self.internal.sample_stats().await
     }
 
-    /// Register a direct-tap consumer's media counter (its virtual
-    /// subscriber id); see [`PeerForwardInternal::add_tap_stats`].
-    #[cfg_attr(
-        not(any(feature = "target-rtp", feature = "target-rtsp")),
-        allow(dead_code)
-    )]
-    pub(crate) fn add_tap_stats(&self, id: String, stats: Arc<stats::MediaStats>) {
-        self.internal.add_tap_stats(id, stats);
+    /// Register a direct-tap consumer's media counter; see
+    /// [`PeerForwardInternal::add_tap_stats`].
+    #[cfg(any(feature = "target-rtp", feature = "target-rtsp"))]
+    pub(crate) fn add_tap_stats(&self, stats: Arc<stats::MediaStats>) {
+        self.internal.add_tap_stats(stats);
     }
 
     /// Detach a direct-tap consumer, folding its un-sampled tail; see
     /// [`PeerForwardInternal::remove_tap_stats`].
-    #[cfg_attr(
-        not(any(
-            feature = "rtsp",
-            feature = "recorder",
-            feature = "target-rtp",
-            feature = "target-rtsp"
-        )),
-        allow(dead_code)
-    )]
-    pub(crate) async fn remove_tap_stats(&self, id: &str) {
-        self.internal.remove_tap_stats(id).await;
+    #[cfg(any(feature = "target-rtp", feature = "target-rtsp"))]
+    pub(crate) async fn remove_tap_stats(&self, expected: &Arc<stats::MediaStats>) {
+        self.internal.remove_tap_stats(expected).await;
     }
 
     pub(crate) fn strategy(&self) -> &api::strategy::Strategy {
@@ -789,12 +778,13 @@ impl PeerForward {
     #[cfg(any(feature = "target-rtp", feature = "target-rtsp"))]
     pub(crate) async fn wait_for_publish_tracks(
         &self,
+        cancel: &tokio_util::sync::CancellationToken,
     ) -> anyhow::Result<Vec<track::PublishTrackRemote>> {
         self.wait_for_publish_tracks_with_expected(
             std::time::Duration::from_secs(30),
             None,
             None,
-            None,
+            Some(cancel),
         )
         .await
     }

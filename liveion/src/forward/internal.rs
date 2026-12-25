@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -977,10 +976,11 @@ pub(crate) struct PeerForwardInternal {
     stats_publish: MediaStats,
     stats_subscribe: MediaStats,
     /// Media counters of direct-tap consumers (output targets, RTSP pull
-    /// clients) that bypass subscribe sessions (live777#474), keyed by their
-    /// virtual-subscriber id so detach folds the un-sampled tail exactly
-    /// once. std Mutex: every op is O(1) and never held across an await.
-    tap_stats: std::sync::Mutex<HashMap<String, Arc<MediaStats>>>,
+    /// clients) that bypass subscribe sessions (live777#474). Stored as
+    /// per-instance entries so overlapping same-URL supervisors never clobber
+    /// each other's counter; detach matches by `Arc::ptr_eq` and folds the
+    /// un-sampled tail exactly once. std Mutex: never held across an await.
+    tap_stats: std::sync::Mutex<Vec<Arc<MediaStats>>>,
     /// Effective strategy for this stream (global strategy merged with any
     /// per-stream override).
     pub(crate) strategy: api::strategy::Strategy,
@@ -1038,7 +1038,7 @@ impl PeerForwardInternal {
             last_publish_profile: RwLock::new(None),
             stats_publish: MediaStats::new(),
             stats_subscribe: MediaStats::new(),
-            tap_stats: std::sync::Mutex::new(HashMap::new()),
+            tap_stats: std::sync::Mutex::new(Vec::new()),
             strategy,
         }
     }
@@ -1318,7 +1318,7 @@ impl PeerForwardInternal {
             .tap_stats
             .lock()
             .expect("tap stats lock poisoned")
-            .values()
+            .iter()
         {
             let (bytes, packets) = stats.unsampled();
             subscribe.bytes += bytes;
@@ -1406,7 +1406,7 @@ impl PeerForwardInternal {
         // sessions; their counters ride the same outbound totals.
         {
             let taps = self.tap_stats.lock().expect("tap stats lock poisoned");
-            for stats in taps.values() {
+            for stats in taps.iter() {
                 let sample = stats.sample();
                 result.deltas.outbound += sample.bytes;
                 out_packets += sample.packets;
@@ -1448,7 +1448,7 @@ impl PeerForwardInternal {
             .tap_stats
             .lock()
             .expect("tap stats lock poisoned")
-            .values()
+            .iter()
             .map(|stats| stats.snapshot().bitrate)
             .sum();
         self.stats_subscribe
@@ -1470,37 +1470,30 @@ impl PeerForwardInternal {
         }
     }
 
-    /// Register a direct-tap consumer's counter (keyed by its virtual
-    /// subscriber id). The tick's `sample_stats` folds its deltas into the
-    /// stream's outbound totals like any subscriber's.
-    #[cfg_attr(
-        not(any(feature = "target-rtp", feature = "target-rtsp")),
-        allow(dead_code)
-    )]
-    pub(crate) fn add_tap_stats(&self, id: String, stats: Arc<MediaStats>) {
-        self.tap_stats
-            .lock()
-            .expect("tap stats lock poisoned")
-            .insert(id, stats);
+    /// Register a direct-tap consumer's counter. Re-registering the same
+    /// `Arc` instance is a no-op; distinct instances (e.g. overlapping
+    /// same-URL supervisors) coexist without clobbering each other. The tick's
+    /// `sample_stats` folds deltas into the stream's outbound totals like any
+    /// subscriber's.
+    #[cfg(any(feature = "target-rtp", feature = "target-rtsp"))]
+    pub(crate) fn add_tap_stats(&self, stats: Arc<MediaStats>) {
+        let mut taps = self.tap_stats.lock().expect("tap stats lock poisoned");
+        if !taps.iter().any(|existing| Arc::ptr_eq(existing, &stats)) {
+            taps.push(stats);
+        }
     }
 
-    /// Detach a direct-tap consumer: fold its un-sampled tail (exactly once)
-    /// and refresh the aggregate subscribe bitrate.
-    #[cfg_attr(
-        not(any(
-            feature = "rtsp",
-            feature = "recorder",
-            feature = "target-rtp",
-            feature = "target-rtsp"
-        )),
-        allow(dead_code)
-    )]
-    pub(crate) async fn remove_tap_stats(&self, id: &str) {
-        let stats = self
-            .tap_stats
-            .lock()
-            .expect("tap stats lock poisoned")
-            .remove(id);
+    /// Detach a direct-tap consumer matching the registered `MediaStats`
+    /// instance, fold its un-sampled tail exactly once, and refresh the
+    /// aggregate subscribe bitrate.
+    #[cfg(any(feature = "target-rtp", feature = "target-rtsp"))]
+    pub(crate) async fn remove_tap_stats(&self, expected: &Arc<MediaStats>) {
+        let stats = {
+            let mut taps = self.tap_stats.lock().expect("tap stats lock poisoned");
+            taps.iter()
+                .position(|stats| Arc::ptr_eq(stats, expected))
+                .map(|pos| taps.swap_remove(pos))
+        };
         if let Some(stats) = stats {
             self.fold_tap_final(&stats);
             self.refresh_subscribe_bitrate().await;
@@ -1681,7 +1674,7 @@ impl PeerForwardInternal {
         // react to StreamDeleted asynchronously — the counters must not be
         // lost, nor folded twice when they finally detach).
         let taps = std::mem::take(&mut *self.tap_stats.lock().expect("tap stats lock poisoned"));
-        for stats in taps.into_values() {
+        for stats in taps {
             self.fold_tap_final(&stats);
         }
 

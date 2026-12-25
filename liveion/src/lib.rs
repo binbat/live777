@@ -34,7 +34,14 @@ mod forward;
 mod hook;
 mod r#macro;
 mod metrics;
-#[cfg(any(feature = "source-rtsp", feature = "source-whep", feature = "target"))]
+#[cfg(any(
+    test,
+    feature = "source-rtsp",
+    feature = "source-whep",
+    feature = "target-whip",
+    feature = "target-rtp",
+    feature = "target-rtsp"
+))]
 mod reconnect;
 mod result;
 mod route;
@@ -43,12 +50,6 @@ mod rtsp_codec;
 #[cfg(feature = "rtsp")]
 mod rtsp_server;
 mod stream;
-#[cfg(feature = "target")]
-mod target;
-#[cfg(feature = "target-rtp")]
-mod target_rtp;
-#[cfg(feature = "target-rtsp")]
-mod target_rtsp;
 #[cfg(feature = "usage")]
 mod usage;
 
@@ -112,7 +113,10 @@ where
     // sender). Must run after provision_streams: the first attempt needs
     // the stream to exist.
     #[cfg(feature = "target")]
-    crate::target::init(app_state.stream_manager.clone());
+    app_state
+        .stream_manager
+        .target_manager
+        .init_static(&app_state.stream_manager);
     let app = Router::new().merge(
         whip::route()
             .merge(whep::route())
@@ -130,7 +134,16 @@ where
             })
             .merge(crate::route::stream::route())
             .merge(crate::route::recorder::route())
-            .merge(crate::route::target::route())
+            .merge({
+                #[cfg(feature = "target")]
+                {
+                    crate::route::target::route()
+                }
+                #[cfg(not(feature = "target"))]
+                {
+                    Router::new()
+                }
+            })
             .merge({
                 #[cfg(feature = "source")]
                 {
@@ -368,6 +381,8 @@ where
 
     #[cfg(feature = "usage")]
     let usage_manager = app_state.stream_manager.clone();
+    #[cfg(feature = "target")]
+    let target_manager_ref = app_state.stream_manager.clone();
     #[cfg(feature = "cascade")]
     let cascade_manager_ref = app_state.stream_manager.clone();
     #[cfg(feature = "source")]
@@ -381,6 +396,8 @@ where
             if let Some(usage) = &usage_manager.usage {
                 usage.shutdown().await;
             }
+            #[cfg(feature = "target")]
+            target_manager_ref.target_manager.shutdown().await;
             #[cfg(feature = "cascade")]
             cascade_manager_ref.cascade_manager.shutdown().await;
             cancel.cancel();

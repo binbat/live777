@@ -1,6 +1,6 @@
 config.toml
 stream.sdp
-target
+/target
 assets
 
 input.sdp

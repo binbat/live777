@@ -1358,12 +1358,12 @@ impl TargetConfig {
                          are only valid with an rtp:// target"
                     );
                 }
-                crate::target::validate_target_url(url)
+                crate::stream::target::whip::validate_whip_target_url(url)
             }
             #[cfg(feature = "target-rtp")]
-            "rtp" => crate::target_rtp::validate_rtp_target(self),
+            "rtp" => crate::stream::target::rtp::validate_rtp_target(self),
             #[cfg(feature = "target-rtsp")]
-            "rtsp" => crate::target_rtsp::validate_rtsp_target(self),
+            "rtsp" => crate::stream::target::rtsp::validate_rtsp_target(self),
             _ => anyhow::bail!("unsupported target url scheme: {url}"),
         }
     }
