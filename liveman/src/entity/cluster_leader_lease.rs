@@ -7,7 +7,6 @@ pub struct Model {
     pub role: String,
     pub holder_id: String,
     pub lease_until: i64,
-    pub updated_at: i64,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

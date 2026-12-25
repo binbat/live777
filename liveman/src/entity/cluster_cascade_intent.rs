@@ -8,8 +8,8 @@ pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub destination_node: String,
     pub source_node: String,
-    pub recording_required: bool,
-    pub updated_at: i64,
+    pub persistent: bool,
+    pub generation: String,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

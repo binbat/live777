@@ -116,13 +116,65 @@ For Example:
 ]
 ```
 
-### Cluster state lifecycle snapshot
+### Stream nodes (SSE)
 
-`GET` `/api/cluster-state`
+`GET` `/api/sse/nodes`
 
-Response: [200] `application/json`
+Response: [200] `text/event-stream`
 
-Returns aggregate counts and cleanup telemetry for replicated Liveman state (`sessionRouteCount`, `cascadeIntentCount`, `oldestSessionRouteUpdatedAtMs`, `oldestSessionRouteAgeMs`, `lastCleanupStartedAtMs`, `lastSuccessAtMs`, `lastRoutesDeleted`, `cleanupSkippedTotal`, `cleanupFailuresTotal`). No session IDs or stream names are exposed.
+Sends the same JSON array payload as `GET /api/nodes/` on connect and re-sends it whenever node presence, online status, cached `info`, or policy overrides change (with a 3 s idle poll cadence for `poll`-mode nodes). Identical consecutive payloads are suppressed, and graceful shutdown terminates open streams cleanly.
+
+### Node capacity policy (and draining)
+
+`GET` `/api/nodes/{alias}/policy` — returns the effective policy `{ "pubMax": number | null, "subMax": number | null }` (`null` means unlimited).
+
+`PUT` `/api/nodes/{alias}/policy`
+
+Request:
+
+```json
+{ "pubMax": 0, "subMax": 0 }
+```
+
+Response: [200] `application/json` — the updated effective policy. Unknown aliases return `422` plain text (`requested media node does not exist`). Setting `pubMax = 0, subMax = 0` drains the node across replicas for unpinned new publishes, `POST /api/streams/{stream}`, new unpinned viewers (which automatically cascade out when another online node has `subMax > 0`), and automatic cascade targets without interrupting existing sessions or explicitly pinned requests. With PostgreSQL (`--features postgres`), overrides are shared across all Liveman replicas and survive restarts; with file-backed SQLite, they survive single-instance restarts.
+
+`DELETE` `/api/nodes/{alias}/policy` — clears the persisted runtime override and restores the node's configured `[[nodes]]` / `[[node_rules]]` `(pub_max, sub_max)` policy across replicas.
+
+## Explicit Node Pinning
+
+Callers can pin requests via `POST /whip/{stream}?nodes={alias}`, `POST /whep/{stream}?nodes={alias}`, and `POST /api/streams/{stream}?nodes={alias}`, or directly via `POST /api/whip/{alias}/{stream}` and `POST /api/whep/{alias}/{stream}`. Liveman routes strictly to the requested node(s) without silently falling back or cascading to an unrequested node, and persists returned session routes in the shared database (`liveman_session_routes`) so `PATCH`/`POST`/`DELETE /session/{stream}/{session}` (and `/layer`, which never evicts the session route on `DELETE`) work across replicas and restarts. Errors are returned as `text/plain`:
+
+- `422 Unprocessable Entity` (`requested media node does not exist`): unknown alias (or none of `?nodes=` match a configured node)
+- `502 Bad Gateway` (`requested media node is unhealthy` / `upstream node request failed`): pinned node is offline, upstream call failed, or upstream 2xx response lacked a valid `Location`
+- `503 Service Unavailable` (`no available node`): matching online nodes have no remaining `pub_max` / `sub_max` capacity (including when all nodes are drained via `pubMax = 0, subMax = 0`)
+- `404 Not Found` (`resource not exists`): stream or session route does not exist
+
+## Multi-Destination Cascade Intents
+
+Liveman tracks desired cascade hops by `(stream, destination)` in `liveman_cascade_intents`, allowing draining destinations and multiple explicit fan-out targets to coexist without colliding.
+
+### Create or update a cascade intent
+
+`PUT` `/api/cascades/{stream}/{destination}`
+
+Request:
+
+```json
+{
+  "sourceNode": "edge-0",
+  "persistent": true
+}
+```
+
+- `persistent` (optional boolean): when `true`, keeps the hop alive even with zero active viewers instead of letting the idle reaper tear it down.
+- Stream-scoped JWTs require management scope (`x`) matching `{stream}`.
+- Returns `204 No Content`, or plain-text `400` (`sourceNode == destination`), `422` (unknown node), or `502` (offline node).
+
+### Delete a cascade intent
+
+`DELETE` `/api/cascades/{stream}/{destination}`
+
+Removes the explicit intent and tears down the hop immediately when the destination node has no active or pending viewers. When viewers are still attached on the destination node, it downgrades `persistent` to `false` so current viewers are not interrupted and the idle reaper reclaims the hop once they leave. Requires management scope (`x`) matching `{stream}`. Returns `204 No Content` (idempotent if no intent exists), or plain-text `422` for an unknown destination node.
 
 ## Source
 

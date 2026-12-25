@@ -10,9 +10,7 @@ use crate::{AppState, error::AppError, result::Result};
 
 /// Alias-pinned proxy for liveion's runtime source management API
 /// (`/api/sources/...`): every route rewrites to the same path on the named
-/// node and forwards with the node's bearer token injected
-/// (`proxy::request_proxy`). Cluster clients manage per-node sources
-/// through liveman only — nodes never need to be exposed directly.
+/// node and forwards with the node's bearer token injected.
 pub fn route() -> Router<AppState> {
     Router::new()
         .route("/api/sources/{alias}", get(list_sources))
@@ -36,20 +34,17 @@ pub fn route() -> Router<AppState> {
 async fn proxy_sources(
     state: AppState,
     alias: &str,
-    path: &str,
+    path: String,
     mut req: Request,
 ) -> Result<Response> {
-    // Keep the original query string, and fail with a 4xx instead of
-    // panicking on percent-decoded names that don't form a valid URI.
     let path = match req.uri().query() {
         Some(query) => format!("{path}?{query}"),
-        None => path.to_string(),
+        None => path,
     };
-    *req.uri_mut() = Uri::try_from(path).map_err(|_| AppError::RequestProxyError)?;
-    match state.storage.get_map_server().get(alias).cloned() {
-        Some(server) => super::proxy::request_proxy(state, req, &server).await,
-        None => Err(AppError::NoAvailableNode),
-    }
+    *req.uri_mut() =
+        Uri::try_from(path).map_err(|_| AppError::BadRequest("invalid path".to_string()))?;
+    let node = state.nodes.node(alias).ok_or(AppError::NoAvailableNode)?;
+    state.node_client.proxy_http(&node, req).await
 }
 
 async fn list_sources(
@@ -57,7 +52,7 @@ async fn list_sources(
     Path(alias): Path<String>,
     req: Request,
 ) -> Result<Response> {
-    proxy_sources(state, &alias, "/api/sources", req).await
+    proxy_sources(state, &alias, "/api/sources".to_string(), req).await
 }
 
 async fn create_source(
@@ -65,17 +60,16 @@ async fn create_source(
     Path((alias, stream)): Path<(String, String)>,
     req: Request,
 ) -> Result<Response> {
+    let encoded = api::path::encode_segment(&stream).to_string();
     let res = proxy_sources(
         state.clone(),
         &alias,
-        &format!("/api/sources/{stream}"),
+        format!("/api/sources/{encoded}"),
         req,
     )
     .await?;
-    // A node with a running source hosts the stream: register the mapping
-    // eagerly so WHEP routing sees it before the next node snapshot.
     if res.status().is_success() {
-        state.storage.stream_put(stream, alias).await?;
+        state.nodes.register_eager_stream(&alias, &stream);
     }
     Ok(res)
 }
@@ -85,7 +79,8 @@ async fn get_source_info(
     Path((alias, stream)): Path<(String, String)>,
     req: Request,
 ) -> Result<Response> {
-    proxy_sources(state, &alias, &format!("/api/sources/{stream}"), req).await
+    let encoded = api::path::encode_segment(&stream).to_string();
+    proxy_sources(state, &alias, format!("/api/sources/{encoded}"), req).await
 }
 
 async fn delete_source(
@@ -93,17 +88,16 @@ async fn delete_source(
     Path((alias, stream)): Path<(String, String)>,
     req: Request,
 ) -> Result<Response> {
+    let encoded = api::path::encode_segment(&stream).to_string();
     let res = proxy_sources(
         state.clone(),
         &alias,
-        &format!("/api/sources/{stream}"),
+        format!("/api/sources/{encoded}"),
         req,
     )
     .await?;
-    // Mirror create_source's eager registration so WHEP routing stops
-    // pointing at this node before the next node snapshot.
     if res.status().is_success() {
-        state.storage.stream_remove(&stream, &alias).await?;
+        state.nodes.remove_eager_stream(&alias, &stream);
     }
     Ok(res)
 }
@@ -113,7 +107,8 @@ async fn get_source_state(
     Path((alias, stream)): Path<(String, String)>,
     req: Request,
 ) -> Result<Response> {
-    proxy_sources(state, &alias, &format!("/api/sources/{stream}/state"), req).await
+    let encoded = api::path::encode_segment(&stream).to_string();
+    proxy_sources(state, &alias, format!("/api/sources/{encoded}/state"), req).await
 }
 
 async fn get_source_bitrate(
@@ -121,10 +116,11 @@ async fn get_source_bitrate(
     Path((alias, stream)): Path<(String, String)>,
     req: Request,
 ) -> Result<Response> {
+    let encoded = api::path::encode_segment(&stream).to_string();
     proxy_sources(
         state,
         &alias,
-        &format!("/api/sources/{stream}/bitrate"),
+        format!("/api/sources/{encoded}/bitrate"),
         req,
     )
     .await
@@ -135,7 +131,8 @@ async fn get_source_tier(
     Path((alias, stream)): Path<(String, String)>,
     req: Request,
 ) -> Result<Response> {
-    proxy_sources(state, &alias, &format!("/api/sources/{stream}/tier"), req).await
+    let encoded = api::path::encode_segment(&stream).to_string();
+    proxy_sources(state, &alias, format!("/api/sources/{encoded}/tier"), req).await
 }
 
 async fn apply_source_tier(
@@ -143,5 +140,6 @@ async fn apply_source_tier(
     Path((alias, stream)): Path<(String, String)>,
     req: Request,
 ) -> Result<Response> {
-    proxy_sources(state, &alias, &format!("/api/sources/{stream}/tier"), req).await
+    let encoded = api::path::encode_segment(&stream).to_string();
+    proxy_sources(state, &alias, format!("/api/sources/{encoded}/tier"), req).await
 }

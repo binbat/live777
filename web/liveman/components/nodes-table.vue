@@ -3,22 +3,53 @@ import { computed, ref, useTemplateRef, watch } from "vue";
 import { ArrowPathIcon, ChevronDownIcon, ChevronUpIcon, InformationCircleIcon } from "@heroicons/vue/24/outline";
 
 import { useToken } from "@/shared/context";
-import { useRefreshTimer } from "@/shared/hooks/use-refresh-timer";
+import { useStreamSSE } from "@/shared/hooks/use-stream-sse";
 
-import { type Node, getNodes } from "../api";
+import { type Node, NODES_SSE_URL, getNodes, parseNodesSSE } from "../api";
 import NodeInfoDialog, { type INodeInfoDialog } from "./dialog-node-info.vue";
 
-const { data: nodes, isRefreshing, updateData, toggleTimer } = useRefreshTimer<Node[]>(
-    [],
-    () => getNodes().catch(() => []),
-);
 const token = useToken();
-
-// refresh when the token changes; immediate matches the original Preact
-// effect, which also ran once on mount (initial fetch)
-watch(token, () => {
-    void updateData();
-}, { immediate: true });
+const sseEnabled = ref(true);
+const sse = useStreamSSE<Node[]>(
+    {
+        url: NODES_SSE_URL,
+        token,
+        parse: parseNodesSSE,
+        enabled: sseEnabled,
+    },
+    [],
+);
+const nodes = sse.data;
+const isRefreshing = sseEnabled;
+const connectionStatus = computed(() => {
+    if (!sseEnabled.value) {
+        return "disconnected";
+    }
+    if (sse.error.value) {
+        return "error";
+    }
+    if (sse.connected.value) {
+        return "connected";
+    }
+    if (sse.reconnecting.value) {
+        return "reconnecting";
+    }
+    return "connecting";
+});
+const toggleTimer = () => {
+    sseEnabled.value = !sseEnabled.value;
+};
+const updateData = () => {
+    if (sseEnabled.value) {
+        sse.reconnect();
+    } else {
+        void getNodes()
+            .then(list => {
+                sse.data.value = list;
+            })
+            .catch(() => {});
+    }
+};
 
 function nodeUrl(alias: string): string {
     const urlObject = new URL(location.href);
@@ -89,6 +120,17 @@ const nodeInfoDialog = useTemplateRef<INodeInfoDialog>("nodeInfoDialog");
     <div class="flex flex-wrap items-center gap-x-2 gap-y-1 px-4 py-2">
         <span class="font-bold text-lg">Nodes</span>
         <div aria-label="Badge" class="badge badge-ghost font-bold mr-auto">{{ nodes.length }}</div>
+        <span
+            :title="`SSE ${connectionStatus}`"
+            class="inline-block size-2 rounded-full"
+            :class="{
+                'bg-success': connectionStatus === 'connected',
+                'bg-warning animate-pulse': connectionStatus === 'connecting',
+                'bg-base-300 animate-pulse': connectionStatus === 'reconnecting',
+                'bg-error': connectionStatus === 'error',
+                'bg-base-300': connectionStatus === 'disconnected',
+            }"
+        />
         <button class="btn btn-sm btn-ghost gap-2" @click="toggleTimer">
             Auto Refresh
             <input type="checkbox" class="checkbox checkbox-xs" :checked="isRefreshing" />

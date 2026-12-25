@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::convert::Infallible;
 use std::time::Duration;
 
@@ -10,181 +10,50 @@ use axum::{
         sse::{Event, KeepAlive},
     },
 };
-// https://docs.rs/axum/latest/axum/extract/struct.Query.html
-// For handling multiple values for the same query parameter, in a ?foo=1&foo=2&foo=3 fashion, use axum_extra::extract::Query instead.
 use axum_extra::extract::Query;
-use http::{StatusCode, header};
+use http::StatusCode;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::{trace, warn};
 
 use api::response::Stream;
 
+use crate::node::client::DeleteStreamOutcome;
 use crate::{AppState, error::AppError, result::Result};
 
 use super::proxy::QueryExtract;
 
-fn get_map_server_stream(map_info: HashMap<String, Vec<Stream>>) -> HashMap<String, Stream> {
-    let mut map_server_stream = HashMap::new();
-    for (alias, streams) in map_info.iter() {
-        for stream in streams.iter() {
-            map_server_stream.insert(format!("{}:{}", alias, stream.id), stream.clone());
-        }
-    }
-    map_server_stream
-}
-
-/// Media statistics merge across nodes serving the same stream. The merged
-/// value is node-level work across the cluster, not cluster edge traffic:
-/// cascade hops are counted as work on each relay node.
-fn merge_stats(a: &api::response::Stats, b: &api::response::Stats) -> api::response::Stats {
-    api::response::Stats {
-        bytes: a.bytes + b.bytes,
-        packets: a.packets + b.packets,
-        bitrate: a.bitrate + b.bitrate,
-    }
-}
-
-pub async fn index(
-    State(mut state): State<AppState>,
-    Query(query_extract): Query<QueryExtract>,
-) -> Result<Json<Vec<api::response::Stream>>> {
-    Ok(Json(merged_streams(&mut state, &query_extract.nodes).await))
-}
-
-/// How long the SSE loop sleeps between storage reads when no change
-/// notification arrived. The read itself drives the throttled lazy poll of
-/// poll-mode nodes (`Storage::update`), so this cadence keeps poll-mode
-/// snapshots flowing while a dashboard is connected; SSE-mode nodes push
-/// their updates through the change watch as they arrive.
 const SSE_IDLE_INTERVAL: Duration = Duration::from_secs(3);
 
-/// The cluster-wide streams view behind `GET /api/streams/` and the SSE
-/// stream: per-node snapshots merged by stream id, optionally restricted to
-/// the given node aliases. The output order is deterministic (per-stream
-/// node aliases merged in alias order, streams sorted by id, sessions by
-/// id) so the SSE payload dedup compares a stable serialization.
-async fn merged_streams(state: &mut AppState, nodes: &[String]) -> Vec<Stream> {
-    let map_server_stream = get_map_server_stream(state.storage.info_raw_all().await.unwrap());
-
-    let streams = state.storage.stream_all().await;
-    let mut result_streams: HashMap<String, Stream> = HashMap::new();
-    for (stream_id, mut servers) in streams.into_iter() {
-        servers.sort();
-        for server_alias in servers.iter() {
-            if !nodes.is_empty() && !nodes.contains(server_alias) {
-                continue;
-            }
-            let alias = format!("{server_alias}:{stream_id}");
-            match map_server_stream.get(&alias) {
-                Some(s) => {
-                    let new_stream = match result_streams.get(&stream_id) {
-                        Some(vv) => {
-                            let v = vv.clone();
-                            api::response::Stream {
-                                id: s.id.clone(),
-                                created_at: if s.created_at < v.created_at {
-                                    s.created_at
-                                } else {
-                                    v.created_at
-                                },
-                                publish: api::response::PubSub {
-                                    leave_at: {
-                                        if s.publish.leave_at == 0 || v.publish.leave_at == 0 {
-                                            0
-                                        } else if s.publish.leave_at > v.publish.leave_at {
-                                            s.publish.leave_at
-                                        } else {
-                                            v.publish.leave_at
-                                        }
-                                    },
-                                    sessions: {
-                                        let mut arr = s.publish.sessions.clone();
-                                        arr.extend(v.publish.sessions);
-                                        arr
-                                    },
-                                },
-                                subscribe: api::response::PubSub {
-                                    leave_at: {
-                                        if s.subscribe.leave_at == 0 || v.subscribe.leave_at == 0 {
-                                            0
-                                        } else if s.subscribe.leave_at > v.subscribe.leave_at {
-                                            s.subscribe.leave_at
-                                        } else {
-                                            v.subscribe.leave_at
-                                        }
-                                    },
-                                    sessions: {
-                                        let mut arr = s.subscribe.sessions.clone();
-                                        arr.extend(v.subscribe.sessions);
-                                        arr
-                                    },
-                                },
-                                codecs: vec![],
-                                // Config flags: true if true on any node.
-                                provisioned: s.provisioned || v.provisioned,
-                                on_demand: s.on_demand || v.on_demand,
-                                stats: api::response::StreamStats {
-                                    publish: merge_stats(&s.stats.publish, &v.stats.publish),
-                                    subscribe: merge_stats(&s.stats.subscribe, &v.stats.subscribe),
-                                },
-                                stats_scope: api::response::StatsScope::ClusterNodeWork,
-                                // Cable declarations are config-level and
-                                // identical on every node; keep either side's.
-                                cables: if s.cables.is_empty() {
-                                    v.cables.clone()
-                                } else {
-                                    s.cables.clone()
-                                },
-                            }
-                        }
-                        None => {
-                            let mut stream = s.clone();
-                            stream.stats_scope = api::response::StatsScope::Node;
-                            stream
-                        }
-                    };
-                    result_streams.insert(stream_id.clone(), new_stream);
-                }
-                None => continue,
-            }
-        }
-    }
-
-    let mut result: Vec<Stream> = result_streams.into_values().collect();
-    result.sort_by(|a, b| a.id.cmp(&b.id));
-    for stream in &mut result {
-        stream.publish.sessions.sort_by(|a, b| a.id.cmp(&b.id));
-        stream.subscribe.sessions.sort_by(|a, b| a.id.cmp(&b.id));
-    }
-    result
+pub async fn index(
+    State(state): State<AppState>,
+    Query(query): Query<QueryExtract>,
+) -> Result<Json<Vec<Stream>>> {
+    state.nodes.ensure_poll_fresh(&state.node_client).await;
+    Ok(Json(state.nodes.merged_streams(&query.nodes)))
 }
 
 /// Browser-facing counterpart of liveion's `/api/sse/streams`: pushes the
-/// merged cluster view (the same payload `index` serves) to dashboards.
-/// Sends an initial snapshot immediately, then re-reads storage on every
-/// change notification and on the idle cadence; identical consecutive
-/// payloads are suppressed like liveion's.
+/// merged cluster view to dashboards, coalescing mutations via `watch`.
 pub async fn sse(
-    State(mut state): State<AppState>,
-    Query(query_extract): Query<QueryExtract>,
+    State(state): State<AppState>,
+    Query(query): Query<QueryExtract>,
 ) -> Result<Sse<impl tokio_stream::Stream<Item = std::result::Result<Event, Infallible>>>> {
     let (send, recv) = tokio::sync::mpsc::channel(16);
-    let mut change_recv = state.storage.change_subscribe();
+    let mut change_recv = state.nodes.change_subscribe();
     let cancel = state.cancel.clone();
     tokio::spawn(async move {
         let mut last_payload: Option<String> = None;
 
         async fn send_snapshot(
-            state: &mut AppState,
+            state: &AppState,
             nodes: &[String],
             last_payload: &mut Option<String>,
             send: &tokio::sync::mpsc::Sender<Vec<Stream>>,
         ) -> bool {
-            let streams = merged_streams(state, nodes).await;
+            state.nodes.ensure_poll_fresh(&state.node_client).await;
+            let streams = state.nodes.merged_streams(nodes);
             let Ok(payload) = serde_json::to_string(&streams) else {
-                // Plain-data structs cannot realistically fail to serialize;
-                // keep the stream alive if they ever do.
                 return true;
             };
             if last_payload.as_deref() == Some(payload.as_str()) {
@@ -195,27 +64,21 @@ pub async fn sse(
             send.send(streams).await.is_ok()
         }
 
-        // Send an initial snapshot so the client has current state immediately.
-        if !send_snapshot(&mut state, &query_extract.nodes, &mut last_payload, &send).await {
+        if !send_snapshot(&state, &query.nodes, &mut last_payload, &send).await {
             return;
         }
 
         loop {
             tokio::select! {
-                // Storage mutation: `watch` is level-triggered, so a burst
-                // of snapshot applies coalesces into one wakeup, and a
-                // closed channel ends the loop.
                 result = change_recv.changed() => {
                     if result.is_err() {
                         break;
                     }
                 }
                 _ = tokio::time::sleep(SSE_IDLE_INTERVAL) => {}
-                // End the stream on shutdown: a never-ending response
-                // would otherwise hold graceful shutdown open.
                 _ = cancel.cancelled() => break,
             }
-            if !send_snapshot(&mut state, &query_extract.nodes, &mut last_payload, &send).await {
+            if !send_snapshot(&state, &query.nodes, &mut last_payload, &send).await {
                 break;
             }
         }
@@ -226,85 +89,638 @@ pub async fn sse(
 }
 
 pub async fn show(
-    State(mut state): State<AppState>,
+    State(state): State<AppState>,
     Path(stream_id): Path<String>,
-) -> Result<Json<HashMap<String, api::response::Stream>>> {
-    let mut result_streams: HashMap<String, Stream> = HashMap::new();
-    let map_server_stream = get_map_server_stream(state.storage.info_raw_all().await.unwrap());
-
-    let servers = state.storage.get_cluster();
-    for server in servers.into_iter() {
-        if let Some(stream) = map_server_stream.get(&format!("{}:{}", server.alias, stream_id)) {
-            result_streams.insert(server.alias, stream.clone());
-        }
-    }
-
-    Ok(Json(result_streams))
+) -> Result<Json<HashMap<String, Stream>>> {
+    state.nodes.ensure_poll_fresh(&state.node_client).await;
+    Ok(Json(state.nodes.stream_by_node(&stream_id, &[])))
 }
 
 pub async fn create(
-    State(mut state): State<AppState>,
+    State(state): State<AppState>,
     Path(stream_id): Path<String>,
-    Query(query_extract): Query<QueryExtract>,
-) -> crate::result::Result<Response<String>> {
-    let mut has = false;
-    let map_server_stream = get_map_server_stream(state.storage.info_raw_all().await.unwrap());
-
-    let servers = state.storage.get_cluster();
-
-    let server = if !query_extract.nodes.is_empty() {
-        servers
-            .iter()
-            .find(|s| query_extract.nodes.contains(&s.alias))
-            .ok_or(AppError::NoAvailableNode)?
-            .clone()
-    } else {
-        servers.first().ok_or(AppError::NoAvailableNode)?.clone()
-    };
-
-    for srv in servers.iter() {
-        if let Some(stream) = map_server_stream.get(&format!("{}:{}", srv.alias, stream_id)) {
-            warn!("stream: {:?} already exists", stream);
-            has = true;
-            break;
-        }
-    }
-
-    if has {
-        Err(AppError::ResourceAlreadyExists)
-    } else {
-        let client = reqwest::Client::new();
-        client
-            .post(format!("{}{}", server.url, api::path::streams(&stream_id)))
-            .header(header::AUTHORIZATION, format!("Bearer {}", server.token))
-            .send()
-            .await?;
-
-        Ok(Response::builder()
-            .status(StatusCode::NO_CONTENT)
-            .body("".to_string())?)
-    }
+    Query(query): Query<QueryExtract>,
+) -> Result<Response<String>> {
+    let target = state
+        .router
+        .select_create_stream_node(&stream_id, &query.nodes)
+        .await?;
+    state.node_client.create_stream(&target, &stream_id).await?;
+    state.nodes.register_eager_stream(&target.alias, &stream_id);
+    Ok(Response::builder()
+        .status(StatusCode::NO_CONTENT)
+        .body(String::new())?)
 }
 
 pub async fn destroy(
-    State(mut state): State<AppState>,
+    State(state): State<AppState>,
     Path(stream_id): Path<String>,
-) -> crate::result::Result<Response<String>> {
-    let map_server_stream = get_map_server_stream(state.storage.info_raw_all().await.unwrap());
-
-    let servers = state.storage.get_cluster();
-    for server in servers.into_iter() {
-        if let Some(stream) = map_server_stream.get(&format!("{}:{}", server.alias, stream_id)) {
-            let client = reqwest::Client::new();
-            client
-                .delete(format!("{}{}", server.url, api::path::streams(&stream.id)))
-                .header(header::AUTHORIZATION, format!("Bearer {}", server.token))
-                .send()
-                .await?;
+) -> Result<Response<String>> {
+    let previous_intents = state.cascade.intents_for_stream(&stream_id).await?;
+    // Prevent the supervisor from recreating hops while node deletion is in
+    // progress. Failed operations restore only intents whose source node was
+    // not successfully deleted and whose destination node still exists.
+    state.cascade.remove_all_for_stream(&stream_id).await?;
+    let mut deleted_aliases = BTreeSet::new();
+    let outcome = async {
+        state.nodes.ensure_poll_fresh(&state.node_client).await;
+        let mut aliases = BTreeSet::new();
+        aliases.extend(state.nodes.known_stream_aliases(&stream_id));
+        aliases.extend(state.cluster.session_nodes_for_stream(&stream_id).await?);
+        for saved in &previous_intents {
+            aliases.insert(saved.record.source_node.clone());
+            aliases.insert(saved.record.destination_node.clone());
         }
+
+        let mut conflict: Option<(StatusCode, String)> = None;
+        let mut proxy_failed = false;
+        for alias in aliases {
+            let Some(node) = state.nodes.node(&alias) else {
+                deleted_aliases.insert(alias.clone());
+                state
+                    .cluster
+                    .remove_sessions_for_stream_on_node(&stream_id, &alias)
+                    .await?;
+                state.nodes.remove_stream(&alias, &stream_id);
+                state
+                    .nodes
+                    .remove_pending_subs_for_node_stream(&alias, &stream_id);
+                continue;
+            };
+            if !node.online {
+                proxy_failed = true;
+                continue;
+            }
+            match state.node_client.delete_stream(&node, &stream_id).await {
+                Ok(DeleteStreamOutcome::Deleted) => {
+                    deleted_aliases.insert(alias.clone());
+                    state
+                        .cluster
+                        .remove_sessions_for_stream_on_node(&stream_id, &alias)
+                        .await?;
+                    state.nodes.remove_stream(&alias, &stream_id);
+                    state
+                        .nodes
+                        .remove_pending_subs_for_node_stream(&alias, &stream_id);
+                }
+                Ok(DeleteStreamOutcome::Conflict(body)) => {
+                    if conflict.is_none() {
+                        conflict = Some((StatusCode::CONFLICT, body));
+                    }
+                }
+                Err(error) => {
+                    warn!(alias = %alias, stream = %stream_id, ?error, "failed to delete stream on node");
+                    proxy_failed = true;
+                }
+            }
+        }
+        Ok::<_, AppError>((conflict, proxy_failed))
+    }
+    .await;
+
+    let filter_restorable = |intents: Vec<crate::cascade::SavedCascadeIntent>| {
+        intents
+            .into_iter()
+            .filter(|saved| {
+                !deleted_aliases.contains(&saved.record.source_node)
+                    && state.nodes.node(&saved.record.destination_node).is_some()
+            })
+            .collect()
+    };
+
+    let (conflict, proxy_failed) = match outcome {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            let records = filter_restorable(previous_intents);
+            if let Err(restore_err) = state.cascade.restore_intents(records).await {
+                warn!(
+                    ?restore_err,
+                    stream = %stream_id,
+                    "failed to restore cascade intents after stream destroy error"
+                );
+            }
+            return Err(error);
+        }
+    };
+    if conflict.is_some() || proxy_failed {
+        let records = filter_restorable(previous_intents);
+        state.cascade.restore_intents(records).await?;
+    }
+
+    if let Some((status, body)) = conflict {
+        let message = if body.is_empty() {
+            "stream is provisioned".to_string()
+        } else {
+            body
+        };
+        return Err(AppError::UpstreamError(status, message));
+    }
+    if proxy_failed {
+        return Err(AppError::RequestProxyError);
     }
 
     Ok(Response::builder()
         .status(StatusCode::NO_CONTENT)
-        .body("".to_string())?)
+        .body(String::new())?)
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+mod tests {
+    use super::*;
+    use crate::node::{NodeKind, NodeRegistry, NodeSpec, client::NodeClient};
+    use crate::service::{cluster_state::ClusterState, database::DatabaseService};
+
+    fn test_node(url: String) -> NodeSpec {
+        NodeSpec {
+            token: "node-token".into(),
+            kind: NodeKind::Static,
+            url,
+            mode: crate::config::UpdateMode::Sse,
+            pub_max: None,
+            sub_max: None,
+        }
+    }
+
+    async fn test_state(
+        nodes: NodeRegistry,
+        cluster: ClusterState,
+        database: DatabaseService,
+    ) -> AppState {
+        let mut config = crate::config::Config::default();
+        config.database.url = "sqlite::memory:".into();
+        let node_client = NodeClient::new(reqwest::Client::new(), reqwest::Client::new());
+        let cascade = crate::cascade::CascadeCoordinator::new(
+            config.clone(),
+            nodes.clone(),
+            node_client.clone(),
+            cluster.clone(),
+        );
+        let router = crate::router::SessionRouter::new(
+            config.clone(),
+            nodes.clone(),
+            node_client.clone(),
+            cluster.clone(),
+            cascade.clone(),
+        );
+        #[cfg(feature = "usage")]
+        let usage = crate::usage::Meter::open(&config.usage, database.connection.clone())
+            .await
+            .unwrap();
+        AppState {
+            #[cfg(feature = "usage")]
+            usage,
+            config,
+            nodes,
+            node_client,
+            cascade,
+            router,
+            database,
+            cluster,
+            cancel: tokio_util::sync::CancellationToken::new(),
+            #[cfg(feature = "recorder")]
+            file_storage: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn destroy_restores_intents_on_conflict_and_removes_snapshot_hosts() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let prov_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let prov_addr = prov_listener.local_addr().unwrap();
+        let prov_server = tokio::spawn(async move {
+            axum::serve(
+                prov_listener,
+                axum::Router::new().route(
+                    "/api/streams/room",
+                    axum::routing::delete(|| async {
+                        (StatusCode::CONFLICT, "stream is provisioned")
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+
+        let eager_deleted = Arc::new(AtomicUsize::new(0));
+        let eager_deleted_handler = eager_deleted.clone();
+        let eager_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let eager_addr = eager_listener.local_addr().unwrap();
+        let eager_server = tokio::spawn(async move {
+            axum::serve(
+                eager_listener,
+                axum::Router::new().route(
+                    "/api/streams/room",
+                    axum::routing::delete(move || {
+                        let deleted = eager_deleted_handler.clone();
+                        async move {
+                            deleted.fetch_add(1, Ordering::SeqCst);
+                            StatusCode::NO_CONTENT
+                        }
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+
+        let db_cfg = crate::config::Database {
+            url: "sqlite::memory:".into(),
+            max_connections: 1,
+            ..Default::default()
+        };
+        let database = DatabaseService::new(&db_cfg).await.unwrap();
+        let cluster = ClusterState::new(database.connection.clone());
+        cluster
+            .put_session("/session/room/p1", "prov", "room")
+            .await
+            .unwrap();
+        cluster
+            .put_session("/session/room/e1", "eager", "room")
+            .await
+            .unwrap();
+        cluster
+            .put_session("/session/room/o1", "offline", "room")
+            .await
+            .unwrap();
+
+        let nodes = NodeRegistry::new();
+        for (alias, url, online) in [
+            ("prov", format!("http://{prov_addr}"), true),
+            ("eager", format!("http://{eager_addr}"), true),
+            ("offline", "http://127.0.0.1:9".into(), false),
+        ] {
+            nodes.upsert_node(alias.into(), test_node(url));
+            nodes.set_online(alias, online, None);
+        }
+        let room = Stream {
+            id: "room".into(),
+            created_at: 1,
+            publish: api::response::PubSub {
+                leave_at: 0,
+                sessions: vec![],
+            },
+            subscribe: api::response::PubSub {
+                leave_at: 0,
+                sessions: vec![],
+            },
+            codecs: vec![],
+            provisioned: true,
+            on_demand: false,
+            stats: Default::default(),
+            stats_scope: Default::default(),
+            cables: vec![],
+        };
+        nodes.apply_snapshot("prov", vec![room.clone()]).unwrap();
+        nodes.apply_snapshot("eager", vec![room.clone()]).unwrap();
+        nodes.apply_snapshot("offline", vec![room]).unwrap();
+        nodes.register_eager_stream("eager", "room");
+        nodes.register_pending_sub("/session/room/p1".into(), "prov", "room");
+        nodes.register_pending_sub("/session/room/e1".into(), "eager", "room");
+
+        let state = test_state(nodes.clone(), cluster.clone(), database).await;
+        state
+            .cascade
+            .put_explicit_intent("room".into(), "prov".into(), "eager".into(), Some(false))
+            .await
+            .unwrap();
+        let err = destroy(State(state), Path("room".into()))
+            .await
+            .unwrap_err();
+        prov_server.abort();
+        eager_server.abort();
+
+        assert!(matches!(
+            err,
+            AppError::UpstreamError(StatusCode::CONFLICT, _)
+        ));
+        assert_eq!(eager_deleted.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            cluster
+                .session_node_readonly("/session/room/p1")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("prov")
+        );
+        assert_eq!(nodes.pending_sub_count("prov", "room"), 1);
+        assert!(
+            cluster
+                .session_node_readonly("/session/room/e1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            cluster
+                .session_node_readonly("/session/room/o1")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("offline")
+        );
+        assert!(
+            cluster
+                .cascade_intent("room", "eager")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(nodes.pending_sub_count("eager", "room"), 0);
+        let hosts: Vec<String> = nodes
+            .stream_hosts("room")
+            .into_iter()
+            .map(|h| h.alias)
+            .collect();
+        assert_eq!(hosts, vec!["prov"]);
+    }
+
+    #[tokio::test]
+    async fn destroy_offline_node_returns_error_and_preserves_retry_state() {
+        let db_cfg = crate::config::Database {
+            url: "sqlite::memory:".into(),
+            max_connections: 1,
+            ..Default::default()
+        };
+        let database = DatabaseService::new(&db_cfg).await.unwrap();
+        let cluster = ClusterState::new(database.connection.clone());
+        cluster
+            .put_session("/session/room/o1", "offline", "room")
+            .await
+            .unwrap();
+
+        let nodes = NodeRegistry::new();
+        nodes.upsert_node("offline".into(), test_node("http://127.0.0.1:9".into()));
+        nodes.set_online("offline", false, None);
+        nodes
+            .apply_snapshot(
+                "offline",
+                vec![Stream {
+                    id: "room".into(),
+                    created_at: 1,
+                    publish: api::response::PubSub {
+                        leave_at: 0,
+                        sessions: vec![],
+                    },
+                    subscribe: api::response::PubSub {
+                        leave_at: 0,
+                        sessions: vec![],
+                    },
+                    codecs: vec![],
+                    provisioned: false,
+                    on_demand: false,
+                    stats: Default::default(),
+                    stats_scope: Default::default(),
+                    cables: vec![],
+                }],
+            )
+            .unwrap();
+        nodes.register_pending_sub("/session/room/o1".into(), "offline", "room");
+
+        let state = test_state(nodes.clone(), cluster.clone(), database).await;
+        let err = destroy(State(state), Path("room".into()))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, AppError::RequestProxyError));
+        assert_eq!(
+            cluster
+                .session_node_readonly("/session/room/o1")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("offline")
+        );
+        assert_eq!(nodes.pending_sub_count("offline", "room"), 1);
+        nodes.set_online("offline", true, None);
+        let hosts: Vec<String> = nodes
+            .stream_hosts("room")
+            .into_iter()
+            .map(|node| node.alias)
+            .collect();
+        assert_eq!(hosts, vec!["offline"]);
+    }
+
+    #[tokio::test]
+    async fn destroy_offline_snapshot_without_session_routes_and_deleted_source_drops_zombie_intent()
+     {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let edge_deleted = Arc::new(AtomicUsize::new(0));
+        let edge_deleted_handler = edge_deleted.clone();
+        let edge_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let edge_addr = edge_listener.local_addr().unwrap();
+        let edge_server = tokio::spawn(async move {
+            axum::serve(
+                edge_listener,
+                axum::Router::new().route(
+                    "/api/streams/{stream}",
+                    axum::routing::delete(move || {
+                        let count = edge_deleted_handler.clone();
+                        async move {
+                            count.fetch_add(1, Ordering::SeqCst);
+                            StatusCode::NO_CONTENT
+                        }
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+
+        let db_cfg = crate::config::Database {
+            url: "sqlite::memory:".into(),
+            max_connections: 1,
+            ..Default::default()
+        };
+        let database = DatabaseService::new(&db_cfg).await.unwrap();
+        let cluster = ClusterState::new(database.connection.clone());
+
+        let nodes = NodeRegistry::new();
+        nodes.upsert_node("edge".into(), test_node(format!("http://{edge_addr}")));
+        nodes.set_online("edge", true, None);
+        nodes.upsert_node("offline".into(), test_node("http://127.0.0.1:9".into()));
+        nodes.set_online("offline", true, None);
+
+        let room = Stream {
+            id: "room".into(),
+            created_at: 1,
+            publish: api::response::PubSub {
+                leave_at: 0,
+                sessions: vec![],
+            },
+            subscribe: api::response::PubSub {
+                leave_at: 0,
+                sessions: vec![],
+            },
+            codecs: vec![],
+            provisioned: false,
+            on_demand: false,
+            stats: Default::default(),
+            stats_scope: Default::default(),
+            cables: vec![],
+        };
+        // Neither node has any row in `liveman_session_routes`.
+        nodes.apply_snapshot("edge", vec![room.clone()]).unwrap();
+        nodes.apply_snapshot("offline", vec![room]).unwrap();
+
+        let state = test_state(nodes.clone(), cluster.clone(), database).await;
+        state
+            .cascade
+            .put_explicit_intent("room".into(), "edge".into(), "offline".into(), Some(true))
+            .await
+            .unwrap();
+        nodes.set_online("offline", false, None);
+
+        let err = destroy(State(state.clone()), Path("room".into()))
+            .await
+            .unwrap_err();
+        edge_server.abort();
+
+        assert!(matches!(err, AppError::RequestProxyError));
+        assert_eq!(edge_deleted.load(Ordering::SeqCst), 1);
+        assert_eq!(nodes.known_stream_aliases("room"), vec!["offline"]);
+        // Source node succeeded with 204, so the recording-required intent must
+        // NOT be restored as a zombie cascade.
+        assert!(
+            cluster
+                .cascade_intent("room", "offline")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            state
+                .cascade
+                .intents_for_stream("room")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn create_enforces_query_node_errors_online_capacity_and_eager_duplicates() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let created = Arc::new(AtomicUsize::new(0));
+        let created_handler = created.clone();
+        let online_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let online_addr = online_listener.local_addr().unwrap();
+        let online_server = tokio::spawn(async move {
+            axum::serve(
+                online_listener,
+                axum::Router::new().route(
+                    "/api/streams/{stream}",
+                    axum::routing::post(move || {
+                        let count = created_handler.clone();
+                        async move {
+                            count.fetch_add(1, Ordering::SeqCst);
+                            StatusCode::NO_CONTENT
+                        }
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+
+        let db_cfg = crate::config::Database {
+            url: "sqlite::memory:".into(),
+            max_connections: 1,
+            ..Default::default()
+        };
+        let database = DatabaseService::new(&db_cfg).await.unwrap();
+        let cluster = ClusterState::new(database.connection.clone());
+        let nodes = NodeRegistry::new();
+        nodes.upsert_node("a-offline".into(), test_node("http://127.0.0.1:9".into()));
+        nodes.set_online("a-offline", false, None);
+        nodes.upsert_node(
+            "b-online".into(),
+            test_node(format!("http://{online_addr}")),
+        );
+        nodes.set_online("b-online", true, None);
+        let state = test_state(nodes, cluster.clone(), database).await;
+
+        let unknown = create(
+            State(state.clone()),
+            Path("room".into()),
+            Query(QueryExtract {
+                nodes: vec!["ghost".into()],
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(unknown, AppError::UnknownNode));
+
+        let offline = create(
+            State(state.clone()),
+            Path("room".into()),
+            Query(QueryExtract {
+                nodes: vec!["a-offline".into()],
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(offline, AppError::NodeUnhealthy));
+
+        let mixed = create(
+            State(state.clone()),
+            Path("room".into()),
+            Query(QueryExtract {
+                nodes: vec!["a-offline".into(), "b-online".into()],
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(mixed.status(), StatusCode::NO_CONTENT);
+        assert_eq!(created.load(Ordering::SeqCst), 1);
+
+        let duplicate = create(
+            State(state.clone()),
+            Path("room".into()),
+            Query(QueryExtract {
+                nodes: vec!["b-online".into()],
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(duplicate, AppError::ResourceAlreadyExists));
+
+        cluster
+            .set_node_policy("b-online", Some(0), Some(0))
+            .await
+            .unwrap();
+        let drained_pinned = create(
+            State(state.clone()),
+            Path("room-2".into()),
+            Query(QueryExtract {
+                nodes: vec!["b-online".into()],
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(drained_pinned, AppError::NoAvailableNode));
+
+        let drained_unpinned = create(
+            State(state),
+            Path("room-2".into()),
+            Query(QueryExtract { nodes: vec![] }),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(drained_unpinned, AppError::NoAvailableNode));
+        assert_eq!(created.load(Ordering::SeqCst), 1);
+
+        online_server.abort();
+    }
 }

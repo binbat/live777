@@ -1,4 +1,4 @@
-use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
+use std::{collections::HashMap, future::Future, time::Duration};
 
 use auth::{AuthState, access::access_middleware, validate_middleware};
 use axum::{Router, extract::Request, middleware, response::IntoResponse, routing::post};
@@ -9,9 +9,12 @@ use tower_http::trace::TraceLayer;
 use tracing::{error, info, info_span};
 
 use crate::admin::{authorize, token};
+use crate::cascade::CascadeCoordinator;
 use crate::config::{Config, UpdateMode};
+use crate::node::client::NodeClient;
+use crate::node::{NodeKind, NodeRegistry, NodeSpec};
+use crate::router::SessionRouter;
 use crate::service::{cluster_state::ClusterState, database::DatabaseService};
-use crate::store::{Node, NodeKind, Storage};
 
 #[cfg(feature = "webui")]
 #[derive(rust_embed::RustEmbed)]
@@ -19,15 +22,16 @@ use crate::store::{Node, NodeKind, Storage};
 struct Assets;
 
 mod admin;
+mod cascade;
 pub mod config;
 pub mod entity;
 mod error;
 pub mod migration;
+mod node;
 mod result;
 mod route;
+mod router;
 pub mod service;
-mod sse;
-mod store;
 mod tick;
 #[cfg(feature = "usage")]
 pub mod usage;
@@ -39,327 +43,129 @@ where
 {
     info!("Server listening on {}", listener.local_addr().unwrap());
 
-    // Initialize database connection (recordings index)
     let database_service = DatabaseService::new(&cfg.database)
         .await
         .expect("Failed to initialize database connection");
 
-    // Initialize file storage operator if recorder feature is enabled
     #[cfg(feature = "recorder")]
-    let file_storage = if cfg!(feature = "recorder") {
-        match storage::init_operator(&cfg.recorder.storage).await {
-            Ok(operator) => {
-                info!("File storage initialized successfully");
-                Some(operator)
-            }
-            Err(e) => {
-                error!(
-                    "Failed to initialize file storage: {}, continuing without file storage",
-                    e
-                );
-                None
-            }
+    let file_storage = match storage::init_operator(&cfg.recorder.storage).await {
+        Ok(operator) => {
+            info!("File storage initialized successfully");
+            Some(operator)
         }
-    } else {
-        None
+        Err(e) => {
+            error!(
+                "Failed to initialize file storage: {}, continuing without file storage",
+                e
+            );
+            None
+        }
     };
 
-    // Everything on `client_req` is a short request/response exchange
-    // (WHIP/WHEP proxying, session and cascade calls); SSE builds its own
-    // client in sse.rs. Bound it anyway so a node that accepts TCP but
-    // stalls cannot wedge the caller (notably the cascade supervisor).
     let client_req = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(30));
-    let client_mem = reqwest::Client::builder()
+    let client_probe = reqwest::Client::builder()
         .connect_timeout(Duration::from_millis(500))
         .timeout(Duration::from_millis(1000));
 
     #[cfg(feature = "net4mqtt")]
-    let (client_req, client_mem) = if let Some(proxy) = match cfg.net4mqtt.clone() {
-        Some(c) => {
-            // References: https://github.com/seanmonstar/reqwest/issues/899
-            let target = reqwest::Url::parse(&format!("socks5h://{}", c.listen)).unwrap();
-            Some(reqwest::Proxy::custom(move |url| match url.host_str() {
-                Some(host) => {
-                    if host.ends_with(c.domain.as_str()) {
-                        Some(target.clone())
-                    } else {
-                        None
-                    }
-                }
-                None => None,
-            }))
-        }
-        None => None,
-    } {
+    let (client_req, client_probe) = if let Some(proxy) = cfg.net4mqtt.clone().map(|c| {
+        let target = reqwest::Url::parse(&format!("socks5h://{}", c.listen)).unwrap();
+        reqwest::Proxy::custom(move |url| {
+            url.host_str()
+                .is_some_and(|host| host.ends_with(c.domain.as_str()))
+                .then(|| target.clone())
+        })
+    }) {
         info!("net4mqtt proxy: {:?}", proxy);
-        (client_req.proxy(proxy.clone()), client_mem.proxy(proxy))
+        (client_req.proxy(proxy.clone()), client_probe.proxy(proxy))
     } else {
-        (client_req, client_mem)
+        (client_req, client_probe)
     };
 
-    let store = Storage::new(client_mem.build().unwrap());
-    let cluster = ClusterState::new(database_service.get_connection().clone())
-        .with_session_route_ttl_secs(cfg.cluster_state.session_route_ttl_secs);
+    let node_client = NodeClient::new(client_req.build().unwrap(), client_probe.build().unwrap());
+    let nodes = NodeRegistry::new();
+    let cluster = ClusterState::new(database_service.get_connection().clone());
     let cancel = CancellationToken::new();
-    let nodes = store.get_map_nodes_mut();
-    for v in cfg.nodes.clone() {
-        let mut node = Node::new(v.token.clone(), NodeKind::Static, v.url.clone(), v.mode);
-        node.sub_max = v.sub_max.or_else(|| cfg.node_sub_max(&v.alias));
-        nodes.write().unwrap().insert(v.alias.clone(), node);
 
+    for v in cfg.nodes.clone() {
+        nodes.upsert_node(
+            v.alias.clone(),
+            NodeSpec {
+                token: v.token.clone(),
+                kind: NodeKind::Static,
+                url: v.url.clone(),
+                mode: v.mode,
+                pub_max: v.pub_max.or_else(|| cfg.node_pub_max(&v.alias)),
+                sub_max: v.sub_max.or_else(|| cfg.node_sub_max(&v.alias)),
+            },
+        );
         if v.mode == UpdateMode::Sse {
-            tokio::spawn(crate::sse::subscribe_streams(
+            node::collector::spawn_sse_subscriber(
+                v.alias,
                 v.url,
                 v.token,
-                v.alias,
-                store.clone(),
+                nodes.clone(),
                 cancel.clone(),
-            ));
+            );
         }
     }
+    sync_node_policies(&cluster, &nodes).await;
+
+    node::collector::spawn_poll_loop(nodes.clone(), node_client.clone(), cancel.clone());
+    node::collector::spawn_info_loop(nodes.clone(), node_client.clone(), cancel.clone());
 
     #[cfg(feature = "net4mqtt")]
-    {
-        if let Some(mut c) = cfg.net4mqtt.clone() {
-            c.validate();
-            let (sender, mut receiver) =
-                tokio::sync::mpsc::channel::<(String, String, Vec<u8>)>(10);
-            let (x_sender, mut x_receiver) =
-                tokio::sync::mpsc::unbounded_channel::<(String, String, Vec<u8>)>();
+    node::collector::spawn_net4mqtt_collectors(
+        &cfg,
+        cluster.clone(),
+        nodes.clone(),
+        cancel.clone(),
+    );
 
-            let domain = c.domain.clone();
-            let cancel_net4mqtt = cancel.clone();
-
-            std::thread::spawn(move || {
-                tokio::runtime::Runtime::new()
-                    .unwrap()
-                    .block_on(async move {
-                        loop {
-                            if cancel_net4mqtt.is_cancelled() {
-                                return;
-                            }
-                            let listener = TcpListener::bind(c.listen).await.unwrap();
-                            let alias = c.alias.clone();
-                            tokio::select! {
-                                _ = cancel_net4mqtt.cancelled() => {
-                                    tracing::info!("net4mqtt local_socks shutting down");
-                                    return;
-                                }
-                                result = net4mqtt::proxy::local_socks(
-                                    &c.mqtt_url,
-                                    listener,
-                                    ("-", &alias),
-                                    Some(c.domain.clone()),
-                                    Some(net4mqtt::proxy::VDataConfig {
-                                        receiver: Some(sender.clone()),
-                                        ..Default::default()
-                                    }),
-                                    Some(net4mqtt::proxy::XDataConfig {
-                                        sender: Some(x_sender.clone()),
-                                        receiver: None,
-                                    }),
-                                    false,
-                                ) => {
-                                    match result {
-                                        Ok(_) => tracing::warn!(
-                                            "net4mqtt service is end, restart net4mqtt service"
-                                        ),
-                                        Err(e) => error!("net4mqtt error: {:?}", e),
-                                    }
-                                }
-                            }
-                            tokio::select! {
-                                _ = cancel_net4mqtt.cancelled() => {
-                                    tracing::info!("net4mqtt local_socks shutting down");
-                                    return;
-                                }
-                                _ = tokio::time::sleep(tokio::time::Duration::from_secs(1)) => {}
-                            }
-                        }
-                    });
-            });
-
-            let cancel_discovery = cancel.clone();
-            let discovery_nodes = cfg.nodes.clone();
-            let discovery_rules = crate::config::compile_node_rules(&cfg.node_rules);
-            std::thread::spawn(move || {
-                let dns = net4mqtt::kxdns::Kxdns::new(domain);
-                tokio::runtime::Runtime::new()
-                    .unwrap()
-                    .block_on(async move {
-                        loop {
-                            tokio::select! {
-                                _ = cancel_discovery.cancelled() => {
-                                    tracing::info!("net4mqtt discovery shutting down");
-                                    return;
-                                }
-                                msg = receiver.recv() => {
-                                    match msg {
-                                        Some((agent_id, _local_id, data)) => {
-                                            if data.len() > 5 {
-                                                // Discovery presence is the
-                                                // liveness signal for
-                                                // net4mqtt nodes; policy
-                                                // comes from [[nodes]] /
-                                                // [[node_rules]] by alias.
-                                                let mut node = Node::new(
-                                                    "".to_string(),
-                                                    NodeKind::Net4mqtt,
-                                                    format!("http://{}", dns.registry(&agent_id)),
-                                                    UpdateMode::default(),
-                                                );
-                                                node.online = true;
-                                                node.sub_max = crate::config::resolve_sub_max_compiled(
-                                                    &discovery_nodes,
-                                                    &discovery_rules,
-                                                    &agent_id,
-                                                );
-                                                nodes.write().unwrap().insert(agent_id.clone(), node);
-                                            } else {
-                                                nodes.write().unwrap().remove(&agent_id);
-                                            }
-                                        }
-                                        None => {
-                                            error!("net4mqtt discovery receiver channel closed");
-                                            return;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    })
-            });
-
-            let store_xdata = store.clone();
-            let cancel_xdata = cancel.clone();
-            tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        _ = cancel_xdata.cancelled() => {
-                            tracing::info!("net4mqtt xdata handler shutting down");
-                            return;
-                        }
-                        msg = x_receiver.recv() => {
-                            match msg {
-                                Some((alias, key, data)) => {
-                                    if key.as_str() != "streams" {
-                                        continue;
-                                    }
-                                    match serde_json::from_slice::<Vec<api::response::Stream>>(&data) {
-                                        Ok(streams) => {
-                                            if let Err(e) =
-                                                store_xdata.update_snapshot(&alias, streams).await
-                                            {
-                                                tracing::warn!(
-                                                    alias,
-                                                    error = ?e,
-                                                    "failed to update storage from net4mqtt"
-                                                );
-                                            }
-                                        }
-                                        Err(err) => {
-                                            tracing::warn!(?err, "failed to decode net4mqtt streams")
-                                        }
-                                    }
-                                }
-                                None => {
-                                    error!("net4mqtt xdata receiver channel closed");
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                }
-            });
-        }
-    }
+    let cascade = CascadeCoordinator::new(
+        cfg.clone(),
+        nodes.clone(),
+        node_client.clone(),
+        cluster.clone(),
+    );
+    let router = SessionRouter::new(
+        cfg.clone(),
+        nodes.clone(),
+        node_client.clone(),
+        cluster.clone(),
+        cascade.clone(),
+    );
 
     #[cfg(feature = "usage")]
     let usage = usage::Meter::open(&cfg.usage, database_service.get_connection().clone())
         .await
         .expect("failed to open the usage journal");
+
     let app_state = AppState {
         #[cfg(feature = "usage")]
         usage,
         config: cfg.clone(),
-        client: client_req.build().unwrap(),
-        storage: store,
+        nodes,
+        node_client,
+        cascade: cascade.clone(),
+        router: router.clone(),
         database: database_service,
         cluster: cluster.clone(),
         cancel: cancel.clone(),
-        whep_locks: Arc::new(std::sync::RwLock::new(HashMap::new())),
         #[cfg(feature = "recorder")]
         file_storage,
     };
 
-    {
-        let cluster = cluster.clone();
-        let cancel = cancel.clone();
-        let lifecycle = cfg.cluster_state.clone();
-        tokio::spawn(async move {
-            let mut interval =
-                tokio::time::interval(Duration::from_secs(lifecycle.cleanup_interval_secs));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            // Allow startup state sync before the first sweep.
-            interval.tick().await;
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return,
-                    _ = interval.tick() => {
-                        let now = match cluster.db_now_millis().await {
-                            Ok(now) => now,
-                            Err(error) => {
-                                cluster.record_cleanup_failure();
-                                error!(
-                                    ?error,
-                                    "failed to read database clock for cluster state cleanup"
-                                );
-                                continue;
-                            }
-                        };
-                        let ttl_ms = lifecycle
-                            .session_route_ttl_secs
-                            .saturating_mul(1000)
-                            .min(i64::MAX as u64) as i64;
-                        let route_cutoff = now.saturating_sub(ttl_ms);
-                        match cluster
-                            .cleanup_expired_before(route_cutoff, lifecycle.cleanup_batch_size)
-                            .await
-                        {
-                            Ok(stats) if stats.skipped => {
-                                tracing::debug!(
-                                    "cluster state cleanup skipped; another replica owns the sweep"
-                                );
-                            }
-                            Ok(stats) if stats.routes_deleted > 0 => {
-                                tracing::info!(
-                                    routes_deleted = stats.routes_deleted,
-                                    "cluster state cleanup completed"
-                                );
-                            }
-                            Ok(_) => {
-                                tracing::debug!(
-                                    "cluster state cleanup completed; no expired routes"
-                                );
-                            }
-                            Err(error) => {
-                                cluster.record_cleanup_failure();
-                                error!(?error, "cluster state cleanup failed");
-                            }
-                        }
-                    }
-                }
-            }
-        });
-    }
+    router.spawn_maintenance_loops(cancel.clone());
+    cascade.spawn_loops(cancel.clone());
 
     #[cfg(feature = "usage")]
     let usage_leader_task = Some(usage::spawn(app_state.clone()));
     #[cfg(not(feature = "usage"))]
     let usage_leader_task: Option<tokio::task::JoinHandle<()>> = None;
+
     let app = Router::new()
         .merge(
             route::proxy::route()
@@ -380,9 +186,7 @@ where
                     validate_middleware,
                 )),
         )
-        // Registered before the CORS layer: `Router::layer` only applies to
-        // routes that already exist, so anything added after it would get no
-        // CORS handling at all (preflight OPTIONS would hit a 405).
+        // Registered before CORS so preflight OPTIONS receives CORS headers.
         .route("/api/login", post(authorize))
         .layer(cfg.http.cors.layer())
         .with_state(app_state.clone())
@@ -405,21 +209,13 @@ where
         )
         .fallback(static_handler);
 
-    tokio::spawn(tick::cascade_check(app_state.clone()));
-
-    tokio::spawn(tick::node_info_check(app_state.clone()));
-
-    tokio::spawn(route::cascade::cascade_supervisor(app_state.clone()));
-
     let recorder_leader_task = if cfg.auto_record.enabled || cfg.record_sync.enabled {
-        let lease_ttl_ms = (cfg.cluster_state.leader_lease_ttl_secs.saturating_mul(1000))
-            .min(i64::MAX as u64) as i64;
         let state = app_state.clone();
         let handle = tokio::spawn(crate::service::cluster_state::run_leader_lease_loop(
             app_state.cluster.clone(),
             app_state.cancel.clone(),
             crate::service::cluster_state::RECORDER_LEADER_ROLE,
-            lease_ttl_ms,
+            crate::service::cluster_state::LEADER_LEASE_TTL_MS,
             move |recorder_leader| {
                 let check_handle = tokio::spawn(tick::auto_record_check(
                     state.clone(),
@@ -483,35 +279,30 @@ async fn static_handler(_: Uri) -> impl IntoResponse {
     (StatusCode::NOT_FOUND, "feature webui not enable")
 }
 
+pub(crate) async fn sync_node_policies(cluster: &ClusterState, nodes: &NodeRegistry) {
+    match cluster.node_policies().await {
+        Ok(policies) => nodes.apply_policies(
+            policies
+                .into_iter()
+                .map(|(alias, (pub_max, sub_max))| (alias, node::NodePolicy { pub_max, sub_max }))
+                .collect::<HashMap<_, _>>(),
+        ),
+        Err(error) => tracing::warn!(?error, "failed to sync node policies"),
+    }
+}
+
 #[derive(Clone)]
 struct AppState {
     #[cfg(feature = "usage")]
     usage: usage::Meter,
     config: Config,
-    client: reqwest::Client,
-    storage: Storage,
+    nodes: NodeRegistry,
+    node_client: NodeClient,
+    cascade: CascadeCoordinator,
+    router: SessionRouter,
     database: DatabaseService,
     cluster: ClusterState,
-    /// Shutdown signal shared with long-lived per-request tasks (the
-    /// dashboard SSE loop), so graceful shutdown is not held open by a
-    /// streaming response that never ends on its own.
     cancel: CancellationToken,
-    /// Per-stream WHEP admission locks: the capacity check and the session
-    /// creation it justifies must be one critical section, or two
-    /// concurrent viewers can both pass a `sub_max = 1` check before either
-    /// session exists in any snapshot.
-    whep_locks: Arc<std::sync::RwLock<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     #[cfg(feature = "recorder")]
     file_storage: Option<opendal::Operator>,
-}
-
-impl AppState {
-    fn whep_lock(&self, stream: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.whep_locks
-            .write()
-            .unwrap()
-            .entry(stream.to_string())
-            .or_default()
-            .clone()
-    }
 }

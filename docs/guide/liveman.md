@@ -43,21 +43,6 @@ connect_timeout = 30
 
 Liveman persists shared HA state in the configured database (node policies, session routes, cascade intents, leader leases, and durable `record_sync` cursors). Multiple replicas coordinate singleton background workers (`recorder` for `auto_record_check` / `auto_record_rotate` / `record_sync`, and `usage` for node/TURN collection) using database-backed leader leases (`liveman_leader_leases`). On graceful shutdown, the active replica drains its workers before releasing the lease so standbys take over without overlap.
 
-```toml
-[cluster_state]
-# Retention window for replicated session routes in seconds (Default: 604800 = 7d)
-session_route_ttl_secs = 604800
-
-# Interval between expired session-route cleanup sweeps in seconds (Default: 60)
-cleanup_interval_secs = 60
-
-# Maximum expired rows deleted per cleanup sweep (Default: 500)
-cleanup_batch_size = 500
-
-# Leader lease TTL for singleton background workers in seconds (Default: 30)
-leader_lease_ttl_secs = 30
-```
-
 ## Recording Index and Storage
 
 The recording system stores the index (date-based manifest location) in the database while keeping the actual media files in the configured storage backend (filesystem or S3).
@@ -214,8 +199,11 @@ Static nodes take an optional `sub_max` (absent = unlimited):
 alias = "edge-0"
 token = "live777"
 url = "http://127.0.0.1:7777"
+# Per-node active published/provisioned stream capacity for WHIP routing and
+# POST /api/streams/{stream} placement (0 = no new unpinned publishes; absent = unlimited)
+# pub_max = 100
 # Per-stream subscriber capacity for WHEP routing and cascade target
-# selection (absent = unlimited)
+# selection (0 = no new viewers; absent = unlimited)
 sub_max = 1
 ```
 

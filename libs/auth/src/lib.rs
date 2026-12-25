@@ -38,6 +38,16 @@ impl AuthPrincipal {
         }
     }
 
+    pub fn to_storage_key(&self) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(self.0.len() * 2);
+        for byte in self.0 {
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+        out
+    }
+
     fn hash_with_domain(domain: &[u8], value: &[u8]) -> Self {
         let mut ctx = Context::new(&SHA256);
         ctx.update(domain);
@@ -167,5 +177,23 @@ mod tests {
         assert_eq!(p1, AuthPrincipal::from_token("tok-1"));
         assert_eq!(p2, AuthPrincipal::from_token("tok-2"));
         assert_ne!(p1, p2);
+    }
+
+    #[test]
+    fn principal_storage_key_is_deterministic_hex_and_domain_separated() {
+        let from_sub = AuthPrincipal::from_subject("viewer-a").to_storage_key();
+        let from_tok = AuthPrincipal::from_token("viewer-a").to_storage_key();
+
+        assert_eq!(from_sub.len(), 64);
+        assert_eq!(
+            from_sub,
+            AuthPrincipal::from_subject("viewer-a").to_storage_key()
+        );
+        assert!(
+            from_sub
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+        assert_ne!(from_sub, from_tok);
     }
 }

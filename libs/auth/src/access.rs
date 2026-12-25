@@ -74,6 +74,20 @@ fn session_path_matches(path: &str, id: &str, layer: bool) -> bool {
         && decoded_segment(stream).is_some_and(|stream| stream.as_ref() == id)
 }
 
+fn cascade_intent_path_matches(path: &str, id: &str) -> bool {
+    let Some((stream, destination)) = path
+        .strip_prefix("/api/cascades/")
+        .and_then(|rest| rest.split_once('/'))
+    else {
+        return false;
+    };
+    !stream.is_empty()
+        && !destination.is_empty()
+        && !destination.contains('/')
+        && decoded_segment(destination).is_some()
+        && decoded_segment(stream).is_some_and(|stream| stream.as_ref() == id)
+}
+
 fn cable_path_matches(path: &str, id: &str) -> bool {
     let Some((stream, label)) = path
         .strip_prefix("/api/streams/")
@@ -164,6 +178,9 @@ fn allowed(claims: &Claims, method: &Method, path: &str) -> bool {
             matches!(*method, Method::GET | Method::POST | Method::DELETE) && (access.r || access.x)
         }
         (id, &Method::POST, path) if stream_path_matches(path, "/api/cascade/", id) => {
+            Access::from(claims.mode).x
+        }
+        (id, &Method::PUT | &Method::DELETE, path) if cascade_intent_path_matches(path, id) => {
             Access::from(claims.mode).x
         }
         // Cable messages: both directions need the `x` scope. POST
@@ -568,5 +585,65 @@ mod tests {
             "/whep/%2563am1"
         ));
         assert!(!allowed(&claims("%FF", R), &Method::POST, "/whep/%FF"));
+    }
+
+    #[test]
+    fn cascade_intent_routes_require_management_scope_and_matching_stream() {
+        const R: u8 = 4;
+        const W: u8 = 2;
+        const X: u8 = 1;
+
+        assert!(allowed(
+            &claims("room 1", X),
+            &Method::PUT,
+            "/api/cascades/room%201/edge%200"
+        ));
+        assert!(allowed(
+            &claims("room 1", X),
+            &Method::DELETE,
+            "/api/cascades/room%201/edge%200"
+        ));
+        for mode in [R, W, 0] {
+            assert!(!allowed(
+                &claims("room", mode),
+                &Method::PUT,
+                "/api/cascades/room/edge0"
+            ));
+            assert!(!allowed(
+                &claims("room", mode),
+                &Method::DELETE,
+                "/api/cascades/room/edge0"
+            ));
+        }
+        assert!(!allowed(
+            &claims("room", X),
+            &Method::PUT,
+            "/api/cascades/other/edge0"
+        ));
+        assert!(!allowed(
+            &claims("room", X),
+            &Method::DELETE,
+            "/api/cascades/other/edge0"
+        ));
+        assert!(!allowed(
+            &claims("room", X),
+            &Method::PUT,
+            "/api/cascades/room/"
+        ));
+        assert!(!allowed(
+            &claims("room", X),
+            &Method::PUT,
+            "/api/cascades/room/edge0/extra"
+        ));
+        assert!(!allowed(
+            &claims("room", X),
+            &Method::DELETE,
+            "/api/cascades/room/edge0/recording"
+        ));
+        assert!(allowed(
+            &claims("*", X),
+            &Method::PUT,
+            "/api/cascades/other/edge0"
+        ));
     }
 }

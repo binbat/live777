@@ -17,12 +17,8 @@ impl MigrationTrait for Migration {
                             .not_null()
                             .primary_key(),
                     )
-                    .col(ColumnDef::new(NodePolicies::Accepting).boolean().not_null())
-                    .col(
-                        ColumnDef::new(NodePolicies::UpdatedAt)
-                            .big_integer()
-                            .not_null(),
-                    )
+                    .col(ColumnDef::new(NodePolicies::PubMax).integer().null())
+                    .col(ColumnDef::new(NodePolicies::SubMax).integer().null())
                     .to_owned(),
             )
             .await?;
@@ -102,14 +98,14 @@ impl MigrationTrait for Migration {
                             .not_null(),
                     )
                     .col(
-                        ColumnDef::new(CascadeIntents::RecordingRequired)
+                        ColumnDef::new(CascadeIntents::Persistent)
                             .boolean()
                             .not_null()
                             .default(false),
                     )
                     .col(
-                        ColumnDef::new(CascadeIntents::UpdatedAt)
-                            .big_integer()
+                        ColumnDef::new(CascadeIntents::Generation)
+                            .string()
                             .not_null(),
                     )
                     .primary_key(
@@ -138,11 +134,6 @@ impl MigrationTrait for Migration {
                             .big_integer()
                             .not_null(),
                     )
-                    .col(
-                        ColumnDef::new(LeaderLeases::UpdatedAt)
-                            .big_integer()
-                            .not_null(),
-                    )
                     .to_owned(),
             )
             .await?;
@@ -160,11 +151,6 @@ impl MigrationTrait for Migration {
                     )
                     .col(
                         ColumnDef::new(RecordSyncCursors::LastTs)
-                            .big_integer()
-                            .not_null(),
-                    )
-                    .col(
-                        ColumnDef::new(RecordSyncCursors::UpdatedAt)
                             .big_integer()
                             .not_null(),
                     )
@@ -222,8 +208,8 @@ enum NodePolicies {
     #[iden = "liveman_node_policies"]
     Table,
     Alias,
-    Accepting,
-    UpdatedAt,
+    PubMax,
+    SubMax,
 }
 
 #[derive(Iden)]
@@ -244,8 +230,8 @@ enum CascadeIntents {
     Stream,
     DestinationNode,
     SourceNode,
-    RecordingRequired,
-    UpdatedAt,
+    Persistent,
+    Generation,
 }
 
 #[derive(Iden)]
@@ -255,7 +241,6 @@ enum LeaderLeases {
     Role,
     HolderId,
     LeaseUntil,
-    UpdatedAt,
 }
 
 #[derive(Iden)]
@@ -264,5 +249,4 @@ enum RecordSyncCursors {
     Table,
     NodeAlias,
     LastTs,
-    UpdatedAt,
 }

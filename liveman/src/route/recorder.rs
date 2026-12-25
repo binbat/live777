@@ -6,6 +6,7 @@ use axum::{
     routing::{get, post},
 };
 use axum_extra::extract::Query;
+#[cfg(feature = "recorder")]
 use http::header;
 
 use crate::{AppState, result::Result};
@@ -143,12 +144,11 @@ struct StartRecordResponse {
 }
 
 async fn start_record(
-    State(mut state): State<AppState>,
+    State(state): State<AppState>,
     Path(stream): Path<String>,
     Query(q): Query<StartRecordQuery>,
     body: Option<Json<api::recorder::StartRecordRequest>>,
 ) -> Result<Json<StartRecordResponse>> {
-    // Preserve caller-supplied fields (audio, video, base_dir, and future additions).
     let mut req_body = body.map(|Json(req)| req).unwrap_or_default();
     if !req_body.audio && !req_body.video {
         return Err(crate::error::AppError::BadRequest(
@@ -156,16 +156,14 @@ async fn start_record(
         ));
     }
 
-    // Choose target server
-    let streams = state.storage.stream_all().await;
-    let servers = state.storage.get_cluster();
-    let target_server = if let Some(alias) = q.node.clone() {
-        servers.into_iter().find(|s| s.alias == alias)
-    } else if let Some(nodes) = streams.get(&stream) {
-        let alias = nodes.first().cloned();
-        alias.and_then(|a| state.storage.get_map_server().get(&a).cloned())
+    state.nodes.ensure_poll_fresh(&state.node_client).await;
+    let hosts = state.nodes.online_stream_host_map();
+    let target_server = if let Some(alias) = q.node.as_deref() {
+        state.nodes.node(alias)
+    } else if let Some(nodes) = hosts.get(&stream) {
+        nodes.first().and_then(|alias| state.nodes.node(alias))
     } else {
-        servers.first().cloned()
+        state.nodes.nodes().into_iter().next()
     };
 
     let server = target_server.ok_or(crate::error::AppError::NoAvailableNode)?;
@@ -178,25 +176,16 @@ async fn start_record(
         }
     }
 
-    let url = format!("{}{}", server.url, api::path::record(&stream));
-    let resp = state
-        .client
-        .post(url)
-        .header(header::AUTHORIZATION, format!("Bearer {}", server.token))
-        .json(&req_body)
-        .send()
-        .await?;
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let message = resp
-            .text()
-            .await
-            .ok()
-            .filter(|text| !text.trim().is_empty())
-            .unwrap_or_else(|| format!("record start failed: {status}"));
-        return Err(crate::error::AppError::UpstreamError(status, message));
-    }
+    let response = match state
+        .node_client
+        .start_record(&server, &stream, &req_body)
+        .await?
+    {
+        Ok(v) => v,
+        Err((status, message)) => {
+            return Err(crate::error::AppError::UpstreamError(status, message));
+        }
+    };
 
     let fallback_mpd_path = if let Some(prefix) = &req_body.base_dir {
         format!("{prefix}/manifest.mpd")
@@ -209,7 +198,7 @@ async fn start_record(
     let mut audio = req_body.audio;
     let mut video = req_body.video;
 
-    if let Ok(v) = resp.json::<api::recorder::StartRecordResponse>().await {
+    if let Some(v) = response {
         if !v.mpd_path.is_empty() {
             mpd_path = v.mpd_path;
         }
@@ -249,28 +238,15 @@ async fn start_record(
 }
 
 async fn get_record_status(
-    State(mut state): State<AppState>,
+    State(state): State<AppState>,
     Path(stream): Path<String>,
 ) -> Result<Json<api::recorder::RecordStatusResponse>> {
-    let streams = state.storage.stream_all().await;
-    let map_server = state.storage.get_map_server();
-    if let Some(nodes) = streams.get(&stream) {
-        for alias in nodes {
-            if let Some(server) = map_server.get(alias) {
-                let url = format!("{}{}", server.url, api::path::record(&stream));
-                if let Ok(resp) = state
-                    .client
-                    .get(url)
-                    .header(header::AUTHORIZATION, format!("Bearer {}", server.token))
-                    .send()
-                    .await
-                    && let Ok(node_status) =
-                        resp.json::<api::recorder::RecordStatusResponse>().await
-                    && node_status.recording
-                {
-                    return Ok(Json(node_status));
-                }
-            }
+    state.nodes.ensure_poll_fresh(&state.node_client).await;
+    for node in state.nodes.stream_hosts(&stream) {
+        if let Ok(Some(node_status)) = state.node_client.get_record_status(&node, &stream).await
+            && node_status.recording
+        {
+            return Ok(Json(node_status));
         }
     }
     Ok(Json(api::recorder::RecordStatusResponse {
@@ -281,48 +257,27 @@ async fn get_record_status(
 }
 
 async fn stop_record(
-    State(mut state): State<AppState>,
+    State(state): State<AppState>,
     Path(stream): Path<String>,
 ) -> Result<Json<serde_json::Value>> {
-    let streams = state.storage.stream_all().await;
-    let map_server = state.storage.get_map_server();
+    state.nodes.ensure_poll_fresh(&state.node_client).await;
     let mut any_stopped = false;
-    if let Some(nodes) = streams.get(&stream) {
-        for alias in nodes {
-            if let Some(server) = map_server.get(alias) {
-                // check status first
-                let record_url = format!("{}{}", server.url, api::path::record(&stream));
-                let is_recording = match state
-                    .client
-                    .get(record_url.as_str())
-                    .header(header::AUTHORIZATION, format!("Bearer {}", server.token))
-                    .send()
-                    .await
-                {
-                    Ok(resp) => {
-                        if resp.status().is_success() {
-                            resp.json::<api::recorder::RecordStatusResponse>()
-                                .await
-                                .map(|s| s.recording)
-                                .unwrap_or(false)
-                        } else {
-                            false
-                        }
-                    }
-                    Err(_) => false,
-                };
-                if is_recording
-                    && let Ok(resp) = state
-                        .client
-                        .delete(record_url)
-                        .header(header::AUTHORIZATION, format!("Bearer {}", server.token))
-                        .send()
-                        .await
-                    && resp.status().is_success()
-                {
-                    any_stopped = true;
-                }
-            }
+    for node in state.nodes.stream_hosts(&stream) {
+        let is_recording = state
+            .node_client
+            .get_record_status(&node, &stream)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|s| s.recording);
+        if is_recording
+            && state
+                .node_client
+                .stop_record(&node, &stream)
+                .await
+                .unwrap_or(false)
+        {
+            any_stopped = true;
         }
     }
     Ok(Json(serde_json::json!({ "stopped": any_stopped })))

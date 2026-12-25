@@ -115,13 +115,65 @@ Response: [200]
 ]
 ```
 
-### 集群状态生命周期快照
+### 节点列表实时推送（SSE）
 
-`GET` `/api/cluster-state`
+`GET` `/api/sse/nodes`
 
-Response: [200] `application/json`
+响应: [200] `text/event-stream`
 
-返回 Liveman 共享状态的聚合计数与清理遥测信息（`sessionRouteCount`、`cascadeIntentCount`、`oldestSessionRouteUpdatedAtMs`、`oldestSessionRouteAgeMs`、`lastCleanupStartedAtMs`、`lastSuccessAtMs`、`lastRoutesDeleted`、`cleanupSkippedTotal`、`cleanupFailuresTotal`），不暴露任何会话 ID 或流名称。
+建立连接时发送与 `GET /api/nodes/` 相同的 JSON 数组快照，并在节点上下线、发现/移除、缓存的 `info` 或策略覆盖发生变化时立即重推（同时以 3 s 周期驱动 `poll` 节点惰性刷新）；连续相同的负载会被去重抑制，优雅停机时会立即关闭连接。
+
+### 节点容量策略（含排空与恢复）
+
+`GET` `/api/nodes/{alias}/policy` — 返回节点当前生效的策略 `{ "pubMax": number | null, "subMax": number | null }`（`null` 表示不限制）。
+
+`PUT` `/api/nodes/{alias}/policy`
+
+请求体:
+
+```json
+{ "pubMax": 0, "subMax": 0 }
+```
+
+响应: [200] `application/json` — 更新后的生效策略。未知节点别名返回 `422` 纯文本（`requested media node does not exist`）。设为 `pubMax = 0, subMax = 0` 即对节点执行排空：拦截未绑定的新推流、`POST /api/streams/{stream}`、新观众订阅（若其他在线节点 `subMax > 0` 则自动级联过去）和自动级联目标选择，同时绝不中断已有会话或显式绑定请求。使用 PostgreSQL（`--features postgres`）时，覆盖策略在所有 Liveman 副本间共享并在重启后保留；使用文件型 SQLite 时，在单实例重启后保留。
+
+`DELETE` `/api/nodes/{alias}/policy` — 清除数据库中的运行时覆盖策略，恢复 `[[nodes]]` / `[[node_rules]]` 配置的 `(pub_max, sub_max)`。
+
+## 显式节点绑定
+
+调用方可通过 `POST /whip/{stream}?nodes={alias}`、`POST /whep/{stream}?nodes={alias}` 与 `POST /api/streams/{stream}?nodes={alias}`，或直接通过 `POST /api/whip/{alias}/{stream}` 与 `POST /api/whep/{alias}/{stream}` 严格绑定目标节点。Liveman 仅在指定的节点内路由，绝不会静默回退或级联到未指定的节点，并将返回的会话路由持久化到共享数据库（`liveman_session_routes`），使 `PATCH`/`POST`/`DELETE /session/{stream}/{session}`（以及 `DELETE /layer` 不移除会话路由）可跨副本、跨重启工作。错误响应均为 `text/plain`：
+
+- `422 Unprocessable Entity`（`requested media node does not exist`）：未知节点别名（或 `?nodes=` 中没有任何节点存在）
+- `502 Bad Gateway`（`requested media node is unhealthy` / `upstream node request failed`）：绑定节点离线、上游请求失败或上游 2xx 响应缺少有效 `Location`
+- `503 Service Unavailable`（`no available node`）：匹配的在线节点无剩余 `pub_max` / `sub_max` 容量（含所有节点被设为 `pubMax = 0, subMax = 0` 排空）
+- `404 Not Found`（`resource not exists`）：流或会话路由不存在
+
+## 多目标级联意图
+
+Liveman 在 `liveman_cascade_intents` 中按 `(stream, destination)` 管理级联目标，使排空中的旧节点与多个显式扇出目标能够安全并存。
+
+### 创建或更新级联意图
+
+`PUT` `/api/cascades/{stream}/{destination}`
+
+请求体:
+
+```json
+{
+  "sourceNode": "edge-0",
+  "persistent": true
+}
+```
+
+- `persistent`（可选布尔值）：设为 `true` 时，即使目标节点当前没有观众，空闲回收器也不会拆除该跳点。
+- 流级 JWT 需要与 `{stream}` 匹配的管理权限（`x`）。
+- 响应 `204 No Content`；参数非法（`sourceNode == destination`）返回 `400`，未知节点返回 `422`，离线节点返回 `502`。
+
+### 删除级联意图
+
+`DELETE` `/api/cascades/{stream}/{destination}`
+
+当目标节点当前无活跃或待确认观众时，立即删除该意图并拆除对应级联跳点；若目标节点仍有观众，则仅将 `persistent` 降为 `false`，避免中断现有观众，待观众离开后由空闲回收器自然回收。流级 JWT 需要与 `{stream}` 匹配的管理权限（`x`）。响应 `204 No Content`（意图不存在时幂等返回 `204`），未知目标节点返回 `422`。
 
 ## Source
 

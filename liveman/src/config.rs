@@ -38,10 +38,6 @@ pub struct Config {
     #[serde(default)]
     pub database: Database,
 
-    /// Lifecycle policy for replicated Liveman routing and leader lease state.
-    #[serde(default)]
-    pub cluster_state: ClusterState,
-
     #[serde(default)]
     pub playback: Playback,
 
@@ -78,45 +74,6 @@ impl std::fmt::Debug for Database {
             .field("connect_timeout", &self.connect_timeout)
             .finish()
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ClusterState {
-    #[serde(default = "default_session_route_ttl_secs")]
-    pub session_route_ttl_secs: u64,
-    #[serde(default = "default_cluster_cleanup_interval_secs")]
-    pub cleanup_interval_secs: u64,
-    #[serde(default = "default_cluster_cleanup_batch_size")]
-    pub cleanup_batch_size: u64,
-    #[serde(default = "default_leader_lease_ttl_secs")]
-    pub leader_lease_ttl_secs: u64,
-}
-
-impl Default for ClusterState {
-    fn default() -> Self {
-        Self {
-            session_route_ttl_secs: default_session_route_ttl_secs(),
-            cleanup_interval_secs: default_cluster_cleanup_interval_secs(),
-            cleanup_batch_size: default_cluster_cleanup_batch_size(),
-            leader_lease_ttl_secs: default_leader_lease_ttl_secs(),
-        }
-    }
-}
-
-fn default_session_route_ttl_secs() -> u64 {
-    7 * 24 * 60 * 60
-}
-
-fn default_cluster_cleanup_interval_secs() -> u64 {
-    60
-}
-
-fn default_cluster_cleanup_batch_size() -> u64 {
-    500
-}
-
-fn default_leader_lease_ttl_secs() -> u64 {
-    30
 }
 
 impl Default for Database {
@@ -159,6 +116,11 @@ pub struct Node {
     pub url: String,
     #[serde(default)]
     pub mode: UpdateMode,
+    /// Per-node active published/provisioned stream capacity used by WHIP
+    /// routing and `POST /api/streams/{stream}` placement. `None` means
+    /// unlimited; `0` prevents new unpinned publishes (relay-only / drained).
+    #[serde(default)]
+    pub pub_max: Option<u16>,
     /// Per-stream subscriber capacity used by WHEP routing and cascade
     /// target selection. `None` (or an absent entry) means unlimited.
     /// This is a liveman-side scheduling policy: liveion does not enforce
@@ -168,12 +130,14 @@ pub struct Node {
 }
 
 /// Policy rule applied to nodes whose alias matches `pattern` (glob) and
-/// that carry no explicit `[[nodes]] sub_max` — primarily dynamically
+/// that carry no explicit `[[nodes]]` limit — primarily dynamically
 /// discovered (net4mqtt) nodes. First match wins.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NodeRule {
     /// Glob matched against the node alias, e.g. `edge-*`.
     pub pattern: String,
+    #[serde(default)]
+    pub pub_max: Option<u16>,
     #[serde(default)]
     pub sub_max: Option<u16>,
 }
@@ -266,6 +230,17 @@ pub struct Http {
     pub cors: api::cors::Cors,
     #[serde(default)]
     pub public: String,
+}
+
+impl Http {
+    /// Mount path prefix from `http.public` (e.g. `"/liveman"` for
+    /// `"https://ice.example:10443/liveman/"`), or `""` when mounted at `/`.
+    pub fn public_path_prefix(&self) -> String {
+        url::Url::parse(&self.public)
+            .ok()
+            .map(|parsed| parsed.path().trim_end_matches('/').to_string())
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -435,23 +410,11 @@ impl Config {
         if self.http.public.is_empty() {
             self.http.public = format!("http://{}", self.http.listen);
         }
+        let parsed_public = url::Url::parse(&self.http.public)
+            .map_err(|e| anyhow::anyhow!("invalid http.public URL {:?}: {e}", self.http.public))?;
         anyhow::ensure!(
-            self.cluster_state.session_route_ttl_secs > 0
-                && self.cluster_state.session_route_ttl_secs <= 315_360_000,
-            "cluster_state.session_route_ttl_secs must be between 1 and 315360000"
-        );
-        anyhow::ensure!(
-            self.cluster_state.cleanup_interval_secs > 0,
-            "cluster_state.cleanup_interval_secs must be greater than zero"
-        );
-        anyhow::ensure!(
-            self.cluster_state.cleanup_batch_size > 0,
-            "cluster_state.cleanup_batch_size must be greater than zero"
-        );
-        anyhow::ensure!(
-            self.cluster_state.leader_lease_ttl_secs > 0
-                && self.cluster_state.leader_lease_ttl_secs <= 86_400,
-            "cluster_state.leader_lease_ttl_secs must be between 1 and 86400"
+            matches!(parsed_public.scheme(), "http" | "https"),
+            "http.public must use http or https scheme"
         );
         anyhow::ensure!(
             self.cascade.check_tick_time.0 > 0,
@@ -484,6 +447,13 @@ impl Config {
         Ok(())
     }
 
+    /// Resolve a node's publisher/stream capacity: an explicit `[[nodes]]`
+    /// entry's `pub_max` wins; otherwise the first matching `[[node_rules]]`
+    /// glob. `None` means unlimited.
+    pub fn node_pub_max(&self, alias: &str) -> Option<u16> {
+        resolve_pub_max(&self.nodes, &self.node_rules, alias)
+    }
+
     /// Resolve a node's per-stream subscriber capacity: an explicit
     /// `[[nodes]]` entry's `sub_max` wins; otherwise the first matching
     /// `[[node_rules]]` glob. `None` means unlimited.
@@ -497,31 +467,53 @@ impl Config {
 /// here; `Config::validate` rejects them earlier, so this is defense in
 /// depth.
 #[cfg(feature = "net4mqtt")]
-pub(crate) fn compile_node_rules(rules: &[NodeRule]) -> Vec<(glob::Pattern, Option<u16>)> {
+pub(crate) fn compile_node_rules(
+    rules: &[NodeRule],
+) -> Vec<(glob::Pattern, Option<u16>, Option<u16>)> {
     rules
         .iter()
-        .filter_map(|r| glob::Pattern::new(&r.pattern).ok().map(|p| (p, r.sub_max)))
+        .filter_map(|r| {
+            glob::Pattern::new(&r.pattern)
+                .ok()
+                .map(|p| (p, r.pub_max, r.sub_max))
+        })
         .collect()
 }
 
-/// `resolve_sub_max` with pre-compiled rules (first match wins).
+/// Resolve `(pub_max, sub_max)` with pre-compiled rules (first match wins).
 #[cfg(feature = "net4mqtt")]
-pub(crate) fn resolve_sub_max_compiled(
+pub(crate) fn resolve_node_capacity_compiled(
     nodes: &[Node],
-    rules: &[(glob::Pattern, Option<u16>)],
+    rules: &[(glob::Pattern, Option<u16>, Option<u16>)],
     alias: &str,
-) -> Option<u16> {
-    if let Some(sub_max) = nodes
+) -> (Option<u16>, Option<u16>) {
+    let explicit = nodes.iter().find(|n| n.alias == alias);
+    let matched = rules.iter().find(|(p, _, _)| p.matches(alias));
+    let pub_max = explicit
+        .and_then(|n| n.pub_max)
+        .or_else(|| matched.and_then(|(_, p, _)| *p));
+    let sub_max = explicit
+        .and_then(|n| n.sub_max)
+        .or_else(|| matched.and_then(|(_, _, s)| *s));
+    (pub_max, sub_max)
+}
+
+pub(crate) fn resolve_pub_max(nodes: &[Node], rules: &[NodeRule], alias: &str) -> Option<u16> {
+    if let Some(pub_max) = nodes
         .iter()
         .find(|n| n.alias == alias)
-        .and_then(|n| n.sub_max)
+        .and_then(|n| n.pub_max)
     {
-        return Some(sub_max);
+        return Some(pub_max);
     }
     rules
         .iter()
-        .find(|(p, _)| p.matches(alias))
-        .and_then(|(_, s)| *s)
+        .find(|rule| {
+            glob::Pattern::new(&rule.pattern)
+                .map(|p| p.matches(alias))
+                .unwrap_or(false)
+        })
+        .and_then(|rule| rule.pub_max)
 }
 
 pub(crate) fn resolve_sub_max(nodes: &[Node], rules: &[NodeRule], alias: &str) -> Option<u16> {
@@ -647,55 +639,6 @@ fn default_auto_record_max_seconds() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn cluster_state_defaults_and_validation() {
-        let cfg = ClusterState::default();
-        assert_eq!(cfg.session_route_ttl_secs, 604_800);
-        assert_eq!(cfg.cleanup_interval_secs, 60);
-        assert_eq!(cfg.cleanup_batch_size, 500);
-        assert_eq!(cfg.leader_lease_ttl_secs, 30);
-
-        let mut invalid = Config::default();
-        invalid.cluster_state.cleanup_batch_size = 0;
-        assert!(
-            invalid
-                .validate()
-                .unwrap_err()
-                .to_string()
-                .contains("cleanup_batch_size")
-        );
-
-        let mut invalid = Config::default();
-        invalid.cluster_state.session_route_ttl_secs = 0;
-        assert!(
-            invalid
-                .validate()
-                .unwrap_err()
-                .to_string()
-                .contains("session_route_ttl_secs")
-        );
-
-        let mut invalid = Config::default();
-        invalid.cluster_state.cleanup_interval_secs = 0;
-        assert!(
-            invalid
-                .validate()
-                .unwrap_err()
-                .to_string()
-                .contains("cleanup_interval_secs")
-        );
-
-        let mut invalid = Config::default();
-        invalid.cluster_state.leader_lease_ttl_secs = 0;
-        assert!(
-            invalid
-                .validate()
-                .unwrap_err()
-                .to_string()
-                .contains("leader_lease_ttl_secs")
-        );
-    }
 
     #[test]
     fn omitted_cascade_section_keeps_operational_timeouts_and_rejects_zero() {
@@ -859,5 +802,72 @@ mod tests {
         )
         .unwrap();
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn node_pub_max_and_rules_resolve_symmetrically_with_sub_max() {
+        let cfg: Config = toml::from_str(
+            r#"
+            [[nodes]]
+            alias = "relay-0"
+            url = "http://127.0.0.1:7777"
+            pub_max = 0
+            sub_max = 10
+
+            [[nodes]]
+            alias = "edge-explicit"
+            url = "http://127.0.0.1:7778"
+            pub_max = 4
+
+            [[node_rules]]
+            pattern = "edge-*"
+            pub_max = 2
+            sub_max = 1
+
+            [[node_rules]]
+            pattern = "*"
+            pub_max = 0
+            sub_max = 0
+        "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.node_pub_max("relay-0"), Some(0));
+        assert_eq!(cfg.node_sub_max("relay-0"), Some(10));
+        assert_eq!(cfg.node_pub_max("edge-explicit"), Some(4));
+        assert_eq!(cfg.node_sub_max("edge-explicit"), Some(1));
+        assert_eq!(cfg.node_pub_max("edge-1"), Some(2));
+        assert_eq!(cfg.node_sub_max("edge-1"), Some(1));
+        assert_eq!(cfg.node_pub_max("other"), Some(0));
+        assert_eq!(cfg.node_sub_max("other"), Some(0));
+    }
+
+    #[test]
+    fn http_public_path_prefix_and_validation() {
+        let mut default_cfg = Config::default();
+        default_cfg.validate().unwrap();
+        assert_eq!(default_cfg.http.public_path_prefix(), "");
+
+        let mut root_cfg = Config::default();
+        root_cfg.http.public = "https://liveman.example/".to_string();
+        root_cfg.validate().unwrap();
+        assert_eq!(root_cfg.http.public_path_prefix(), "");
+
+        let mut mounted_cfg = Config::default();
+        mounted_cfg.http.public = "https://ice.example:10443/liveman/".to_string();
+        mounted_cfg.validate().unwrap();
+        assert_eq!(mounted_cfg.http.public_path_prefix(), "/liveman");
+
+        let mut ipv6_cfg = Config::default();
+        ipv6_cfg.http.public = "http://[::1]:8888/edge/".to_string();
+        ipv6_cfg.validate().unwrap();
+        assert_eq!(ipv6_cfg.http.public_path_prefix(), "/edge");
+
+        let mut bad_url = Config::default();
+        bad_url.http.public = "not a url".to_string();
+        assert!(bad_url.validate().is_err());
+
+        let mut bad_scheme = Config::default();
+        bad_scheme.http.public = "ftp://liveman.example/".to_string();
+        assert!(bad_scheme.validate().is_err());
     }
 }
