@@ -68,7 +68,7 @@ ENV CARGO_NET_RETRY=10
 RUN LIBCLANG_PATH="$(dirname "$(find /usr/lib -name 'libclang*.so*' | sort | head -1)")" \
     cargo build --release \
     --bin=live777 --bin=liveman --bin=whipinto --bin=whepfrom --bin=whipsynth --bin=whepprobe \
-    --features source-all,webui,net4mqtt,recorder,cascade,whepwright,target-whip,target-rtp,target-rtsp,rtsp,rsmpeg
+    --features source-all,webui,net4mqtt,recorder,cascade,whepwright,target-whip,target-rtp,target-rtsp,rtsp,rsmpeg,postgres
 
 FROM common
 

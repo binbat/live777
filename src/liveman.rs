@@ -13,6 +13,8 @@ mod utils;
     "webui",
     "net4mqtt",
     "recorder",
+    "sqlite",
+    "postgres",
 ))]
 struct Args {
     /// Verbose mode [default: "warn", -v "info", -vv "debug", -vvv "trace"]

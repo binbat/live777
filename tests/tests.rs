@@ -296,6 +296,7 @@ async fn test_live777_env_config_nat_1to1() {
     }
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn test_liveman_env_config_binary() {
     let port = portpicker::pick_unused_port().unwrap();
@@ -529,6 +530,7 @@ async fn test_record_start_body_handling() {
     assert_eq!(http::StatusCode::UNSUPPORTED_MEDIA_TYPE, res.status());
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn test_liveman_nodes_carry_node_build_info() {
     // A liveion node behind a poll-mode liveman: the nodes API must carry
@@ -585,6 +587,7 @@ async fn test_liveman_nodes_carry_node_build_info() {
     assert!(!info.build_time.is_empty());
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn test_liveman_nodes_sse_delay() {
     // SSE-mode nodes have no streams poll to measure an RTT from; the SSE
@@ -639,6 +642,7 @@ async fn test_liveman_nodes_sse_delay() {
     }
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn test_liveman_streams_sse() {
     // liveman's dashboard SSE endpoint (`GET /api/sse/streams`, the
@@ -1152,7 +1156,7 @@ impl RawPublisher {
     /// Publish a single VP8 video track of synthetic RTP packets (the
     /// payload is never decoded, only forwarded and counted) to the `"-"`
     /// stream, returning once the peer is connected and media is flowing.
-    #[cfg(any(feature = "metrics", feature = "usage"))]
+    #[cfg(feature = "metrics")]
     async fn start(addr: &SocketAddr) -> Self {
         Self::start_authorized(addr, "").await
     }
@@ -1866,7 +1870,7 @@ async fn session_usage_survives_close_and_is_operator_only() {
     publisher.stop().await;
 }
 
-#[cfg(feature = "usage")]
+#[cfg(all(feature = "usage", feature = "sqlite"))]
 #[tokio::test]
 async fn liveman_collects_attributed_node_usage() {
     common::init_test_environment();
@@ -1953,7 +1957,7 @@ async fn liveman_collects_attributed_node_usage() {
     );
     publisher.stop().await;
 }
-#[cfg(feature = "usage")]
+#[cfg(all(feature = "usage", feature = "sqlite"))]
 #[tokio::test]
 async fn liveman_coturn_credentials_are_scoped_and_allocation_usage_is_imported() {
     let token = "turn-meter-test-token";

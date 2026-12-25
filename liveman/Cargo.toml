@@ -47,7 +47,6 @@ glob = "0.3"
 
 # Database dependencies
 sea-orm = { version = "1.1", features = [
-    "sqlx-sqlite",
     "runtime-tokio-rustls",
     "macros",
     "with-chrono",
@@ -59,6 +58,9 @@ sea-orm-migration = "1.0"
 opendal = { version = "0.55", optional = true }
 
 [features]
+default = ["sqlite"]
+sqlite = ["sea-orm/sqlx-sqlite"]
+postgres = ["sea-orm/sqlx-postgres"]
 webui = ["dep:rust-embed", "dep:mime_guess"]
 net4mqtt = ["dep:net4mqtt"]
 recorder = ["dep:storage", "dep:opendal"]

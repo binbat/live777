@@ -62,10 +62,28 @@ jobs:
           dbus-run-session -- sh -c 'pipewire & sleep 1; wireplumber & sleep 2; pw-cli create-node adapter "{ factory.name=support.null-audio-sink node.name=live777-ci-sink media.class=Audio/Sink object.linger=true }"; sleep infinity' &
           sleep 8
           pw-dump >/dev/null && echo "pipewire daemon is up"
+      - name: Start PostgreSQL for liveman tests
+        if: runner.os == 'Linux'
+        run: |
+          docker run -d --name liveman-test-pg \
+            -e POSTGRES_USER=live777 \
+            -e POSTGRES_PASSWORD=live777 \
+            -e POSTGRES_DB=live777 \
+            -p 127.0.0.1:5432:5432 \
+            postgres:17-alpine
+          for _ in $(seq 1 30); do
+            if docker exec liveman-test-pg pg_isready -h 127.0.0.1 -p 5432 -U live777 -d live777 >/dev/null 2>&1; then
+              echo "LIVEMAN_TEST_DATABASE_URL=postgresql://live777:live777@127.0.0.1:5432/live777" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs liveman-test-pg || true
+          exit 1
       - name: Generate code coverage
         shell: bash
         run: |
-          FEATURES="source-all,webui,net4mqtt,recorder,cascade,rsmpeg,whepwright,rtsp,target-whip,target-rtp,target-rtsp,usage"
+          FEATURES="source-all,webui,net4mqtt,recorder,cascade,rsmpeg,whepwright,rtsp,target-whip,target-rtp,target-rtsp,usage,postgres"
           # The Wayland compositor source is Linux-only; its tests run
           # headless (CPU compositing) and the X11 case needs xwayland.
           if [ "$RUNNER_OS" == "Linux" ]; then FEATURES="$FEATURES,source-wayland"; fi
@@ -80,6 +98,12 @@ jobs:
         # a linkable native pipeline on x86_64 Linux.
         if: runner.os == 'Linux'
         run: cargo nextest run --profile ci -p liveion --lib --features native-generic-v4l2
+      - name: Check liveman postgres-only build
+        if: runner.os == 'Linux'
+        run: cargo check -p liveman --all-targets --no-default-features --features postgres,recorder,usage
+      - name: Stop PostgreSQL test container
+        if: always() && runner.os == 'Linux'
+        run: docker rm -f liveman-test-pg >/dev/null 2>&1 || true
       - name: Upload coverage to codecov.io
         uses: codecov/codecov-action@v6
         with:
@@ -127,7 +151,7 @@ jobs:
             # Native V4L2/libcamera/RDK backends require Linux kernel headers.
             # On macOS/Windows test the full non-native feature set + rsmpeg + whepwright instead.
             cargo build --all-targets \
-              --features source-all,webui,net4mqtt,recorder,cascade,rsmpeg,whepwright,rtsp,target-whip,target-rtp,target-rtsp,usage \
+              --features source-all,webui,net4mqtt,recorder,cascade,rsmpeg,whepwright,rtsp,target-whip,target-rtp,target-rtsp,usage,postgres \
               --release --verbose
           fi
       - name: Run host smoke scripts

@@ -132,6 +132,8 @@ just build                                     # web + Rust release
 | Feature | Purpose |
 |---|---|
 | `metrics` | Prometheus `/metrics` endpoint + forwarding counters (default feature; disable with `--no-default-features` to compile counters out to no-ops) |
+| `sqlite` | SQLite database backend for `liveman` (default feature) |
+| `postgres` | PostgreSQL database backend for `liveman` (opt-in; enabled in release builds and Docker images) |
 | `usage` | durable per-session media usage metering and operator `/api/usage` feeds; on liveion inactive unless `[usage].database` is set, on liveman always active via `database.url` (see docs/guide/usage.md) |
 | `webui` | embed static WebUI assets |
 | `cascade` | cluster cascading via `libwish` |
@@ -154,7 +156,7 @@ just build                                     # web + Rust release
 | `whepwright` | Playwright-based browser WHEP test harness |
 
 Native capture/encoder features require Linux. On macOS/Windows CI the project
-builds with `source-all,webui,net4mqtt,recorder,cascade,whepwright,target-whip,target-rtp,target-rtsp,usage`
+builds with `source-all,webui,net4mqtt,recorder,cascade,whepwright,target-whip,target-rtp,target-rtsp,usage,postgres`
 instead of `--all-features`.
 
 ### Cross-Compilation
@@ -325,7 +327,7 @@ FFmpeg, sockets, or browsers are forced serial (`serial-integration` group).
 ```bash
 # full workspace with coverage, matching the CI feature set
 cargo llvm-cov nextest --profile ci --workspace \
-  --features source-all,webui,net4mqtt,recorder,cascade,rsmpeg,whepwright,rtsp,target-whip,target-rtp,target-rtsp,usage \
+  --features source-all,webui,net4mqtt,recorder,cascade,rsmpeg,whepwright,rtsp,target-whip,target-rtp,target-rtsp,usage,postgres \
   --lcov --output-path lcov.info
 
 # without coverage
@@ -402,8 +404,11 @@ Notes:
   (`--use-auth-secret`) and Cloudflare TURN via `libs/iceserver`.
 - Recording storage supports local filesystem and S3/S3-compatible backends via
   OpenDAL; credentials belong in config files or environment, never in source.
-- `liveman` database URL can be set via `DATABASE_URL`; default is SQLite
-  (`sqlite://./liveman.db?mode=rwc`).
+- `liveman` supports SQLite (`sqlite`, default) and PostgreSQL (`postgres`);
+  database URL can be set via `LIVEMAN__DATABASE__URL` (legacy `DATABASE_URL`
+  is default-only; default is `sqlite://./liveman.db?mode=rwc`). PostgreSQL
+  startup migrations are serialized with `pg_advisory_xact_lock`, and database
+  URL credentials are redacted in logs and connection errors.
 
 ## Deployment & Packaging
 

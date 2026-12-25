@@ -96,6 +96,8 @@ jobs:
           sudo apt-get install -y -qq libcamera-dev libv4l-dev libasound2-dev libwayland-dev libxkbcommon-dev libpipewire-0.3-dev libgbm-dev libegl-dev libgles2-mesa-dev
       - name: Cargo clippy --no-default-features
         run: cargo clippy --all-targets --no-default-features --workspace -- -D warnings
+      - name: Cargo clippy postgres-only
+        run: cargo clippy --all-targets --no-default-features --features=postgres,recorder,usage,cascade --workspace -- -D warnings
       - name: Cargo clippy default-features
         run: cargo clippy --all-targets --workspace -- -D warnings
       - name: Cargo clippy native video-only
