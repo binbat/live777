@@ -1,7 +1,8 @@
-use axum::Router;
+use auth::AuthPrincipal;
 use axum::extract::{Path, State};
 use axum::response::Response;
 use axum::routing::post;
+use axum::{Extension, Router};
 use http::{HeaderMap, StatusCode, header};
 use tracing::debug;
 use webrtc::peer_connection::RTCSessionDescription;
@@ -18,6 +19,7 @@ pub fn route() -> Router<AppState> {
 async fn whip(
     State(state): State<AppState>,
     Path(stream): Path<String>,
+    principal: Option<Extension<AuthPrincipal>>,
     header: HeaderMap,
     body: String,
 ) -> crate::result::Result<Response<String>> {
@@ -34,7 +36,14 @@ async fn whip(
     )?;
     let offer = RTCSessionDescription::offer(filtered_sdp)?;
     debug!("offer: {}", offer.sdp);
-    let (answer, session) = state.stream_manager.publish(stream.clone(), offer).await?;
+    let (answer, session) = state
+        .stream_manager
+        .publish_with_owner(
+            stream.clone(),
+            offer,
+            principal.map(|principal| principal.0),
+        )
+        .await?;
     debug!("answer: {}", answer.sdp);
     let mut builder = Response::builder()
         .status(StatusCode::CREATED)

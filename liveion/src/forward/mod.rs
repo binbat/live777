@@ -1,3 +1,4 @@
+use auth::AuthPrincipal;
 use rtc::rtp_transceiver::rtp_sender::RtpCodecKind;
 use std::io::Cursor;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -345,6 +346,14 @@ impl PeerForward {
         self.internal.remove_peer(session).await
     }
 
+    pub async fn is_session_owner(
+        &self,
+        session: &str,
+        owner: Option<&AuthPrincipal>,
+    ) -> Option<bool> {
+        self.internal.is_session_owner(session, owner).await
+    }
+
     /// `true` while a new publisher is mid-handshake in `set_publish`, which
     /// holds `publish_lock` for the whole SDP/ICE setup (potentially
     /// seconds).
@@ -466,9 +475,18 @@ fn parse_twcc_ext_id_from_sdp(sdp: &str) -> u8 {
 
 // publish
 impl PeerForward {
+    #[allow(dead_code)]
     pub async fn set_publish(
         &self,
+        offer: RTCSessionDescription,
+    ) -> Result<(RTCSessionDescription, String)> {
+        self.set_publish_with_owner(offer, None).await
+    }
+
+    pub async fn set_publish_with_owner(
+        &self,
         mut offer: RTCSessionDescription,
+        owner: Option<AuthPrincipal>,
     ) -> Result<(RTCSessionDescription, String)> {
         // Held for the whole displace-and-handshake: serializes publishes
         // against each other and keeps `publish_setup_in_progress` true, so
@@ -511,7 +529,7 @@ impl PeerForward {
 
             let (session, _) = self
                 .internal
-                .set_publish(peer.clone(), None, connection_state_rx)
+                .set_publish_with_owner(peer.clone(), None, connection_state_rx, owner)
                 .await?;
 
             // Server-side cable channels are created on the session's first
@@ -962,9 +980,18 @@ impl PeerForward {
         lines.join("\r\n") + "\r\n"
     }
 
+    #[allow(dead_code)]
     pub async fn add_subscribe(
         &self,
+        offer: RTCSessionDescription,
+    ) -> Result<(RTCSessionDescription, String)> {
+        self.add_subscribe_with_owner(offer, None).await
+    }
+
+    pub async fn add_subscribe_with_owner(
+        &self,
         mut offer: RTCSessionDescription,
+        owner: Option<AuthPrincipal>,
     ) -> Result<(RTCSessionDescription, String)> {
         offer.sdp = strip_unusable_remote_ice_candidates(&offer.sdp);
         let media_info = MediaInfo::try_from(unmarshal_sdp(&offer.sdp)?)?;
@@ -987,12 +1014,13 @@ impl PeerForward {
             let has_data_channel = media_info.has_data_channel;
             let (session, _) = self
                 .internal
-                .add_subscribe(
+                .add_subscribe_with_owner(
                     peer.clone(),
                     None,
                     media_info,
                     connection_state_rx,
                     session_id,
+                    owner,
                 )
                 .await?;
 

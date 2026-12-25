@@ -12,6 +12,7 @@ use crate::event::{Event, StreamDeleteReason};
 
 use crate::result::Result;
 
+use auth::AuthPrincipal;
 use chrono::{DateTime, Utc};
 use std::time::Duration;
 
@@ -946,7 +947,17 @@ impl Manager {
         emit_stream_deleted(&self.event_sender, &stream, StreamDeleteReason::ApiDeleted);
     }
 
+    #[allow(dead_code)]
     pub async fn publish(&self, stream: String, offer: RTCSessionDescription) -> Result<Response> {
+        self.publish_with_owner(stream, offer, None).await
+    }
+
+    pub async fn publish_with_owner(
+        &self,
+        stream: String,
+        offer: RTCSessionDescription,
+        owner: Option<AuthPrincipal>,
+    ) -> Result<Response> {
         trace!(
             "Publishing to stream: {}, offer type: {:?}",
             stream, offer.sdp_type
@@ -974,15 +985,25 @@ impl Manager {
             .await;
 
         match forward {
-            Some(forward) => forward.set_publish(offer).await,
+            Some(forward) => forward.set_publish_with_owner(offer, owner).await,
             None => Err(AppError::stream_not_found("stream not exists")),
         }
     }
 
+    #[allow(dead_code)]
     pub async fn subscribe(
         &self,
         stream: String,
         offer: RTCSessionDescription,
+    ) -> Result<Response> {
+        self.subscribe_with_owner(stream, offer, None).await
+    }
+
+    pub async fn subscribe_with_owner(
+        &self,
+        stream: String,
+        offer: RTCSessionDescription,
+        owner: Option<AuthPrincipal>,
     ) -> Result<Response> {
         trace!(
             "Subscribing to stream: {}, offer SDP length: {}",
@@ -1003,7 +1024,7 @@ impl Manager {
             .await;
 
         if let Some(forward) = forward {
-            Ok(forward.add_subscribe(offer).await?)
+            Ok(forward.add_subscribe_with_owner(offer, owner).await?)
         } else {
             Err(AppError::stream_not_found("stream not exists"))
         }
@@ -1046,6 +1067,19 @@ impl Manager {
             self.init_stream_forward(stream, &forward).await;
         }
         Some(forward)
+    }
+
+    pub async fn is_session_owner(
+        &self,
+        stream: &str,
+        session: &str,
+        owner: Option<&AuthPrincipal>,
+    ) -> Option<bool> {
+        let forward = self.stream_map.read().await.get(stream).cloned();
+        match forward {
+            Some(forward) => forward.is_session_owner(session, owner).await,
+            None => None,
+        }
     }
 
     pub async fn add_ice_candidate(

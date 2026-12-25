@@ -1,9 +1,13 @@
 use std::collections::HashMap;
 
+use auth::{
+    AuthPrincipal,
+    claims::{Access, Claims},
+};
 use axum::extract::{Path, State};
 use axum::response::Response;
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use http::{HeaderMap, StatusCode, Uri, header};
 
 use crate::error::AppError;
@@ -23,11 +27,43 @@ pub fn route() -> Router<AppState> {
             get(get_layer).post(select_layer).delete(un_select_layer),
         )
 }
+
+async fn authorize_session(
+    state: &AppState,
+    stream: &str,
+    session: &str,
+    claims: &Claims,
+    principal: Option<&AuthPrincipal>,
+) -> crate::result::Result<()> {
+    if Access::from(claims.mode).x {
+        return Ok(());
+    }
+    if state
+        .stream_manager
+        .is_session_owner(stream, session, principal)
+        .await
+        == Some(false)
+    {
+        return Err(AppError::Forbidden);
+    }
+    Ok(())
+}
+
 async fn change_resource(
     State(state): State<AppState>,
     Path((stream, session)): Path<(String, String)>,
+    Extension(claims): Extension<Claims>,
+    principal: Option<Extension<AuthPrincipal>>,
     Json(req): Json<api::request::ChangeResource>,
 ) -> crate::result::Result<Json<HashMap<String, String>>> {
+    authorize_session(
+        &state,
+        &stream,
+        &session,
+        &claims,
+        principal.as_ref().map(|principal| &principal.0),
+    )
+    .await?;
     state
         .stream_manager
         .change_resource(stream, session, (req.kind, req.enabled))
@@ -38,9 +74,19 @@ async fn change_resource(
 async fn add_ice_candidate(
     State(state): State<AppState>,
     Path((stream, session)): Path<(String, String)>,
+    Extension(claims): Extension<Claims>,
+    principal: Option<Extension<AuthPrincipal>>,
     header: HeaderMap,
     body: String,
 ) -> crate::result::Result<Response<String>> {
+    authorize_session(
+        &state,
+        &stream,
+        &session,
+        &claims,
+        principal.as_ref().map(|principal| &principal.0),
+    )
+    .await?;
     let content_type = header
         .get(header::CONTENT_TYPE)
         .ok_or(AppError::from(anyhow::anyhow!("Content-Type is required")))?;
@@ -59,8 +105,18 @@ async fn add_ice_candidate(
 async fn remove_stream_session(
     State(state): State<AppState>,
     Path((stream, session)): Path<(String, String)>,
+    Extension(claims): Extension<Claims>,
+    principal: Option<Extension<AuthPrincipal>>,
     _uri: Uri,
 ) -> crate::result::Result<Response<String>> {
+    authorize_session(
+        &state,
+        &stream,
+        &session,
+        &claims,
+        principal.as_ref().map(|principal| &principal.0),
+    )
+    .await?;
     state
         .stream_manager
         .remove_stream_session(stream, session)
@@ -72,8 +128,18 @@ async fn remove_stream_session(
 
 async fn get_layer(
     State(state): State<AppState>,
-    Path((stream, _session)): Path<(String, String)>,
+    Path((stream, session)): Path<(String, String)>,
+    Extension(claims): Extension<Claims>,
+    principal: Option<Extension<AuthPrincipal>>,
 ) -> crate::result::Result<Json<Vec<api::response::Layer>>> {
+    authorize_session(
+        &state,
+        &stream,
+        &session,
+        &claims,
+        principal.as_ref().map(|principal| &principal.0),
+    )
+    .await?;
     Ok(Json(
         state
             .stream_manager
@@ -88,8 +154,18 @@ async fn get_layer(
 async fn select_layer(
     State(state): State<AppState>,
     Path((stream, session)): Path<(String, String)>,
+    Extension(claims): Extension<Claims>,
+    principal: Option<Extension<AuthPrincipal>>,
     Json(req): Json<api::request::SelectLayer>,
 ) -> crate::result::Result<String> {
+    authorize_session(
+        &state,
+        &stream,
+        &session,
+        &claims,
+        principal.as_ref().map(|principal| &principal.0),
+    )
+    .await?;
     state
         .stream_manager
         .select_layer(
@@ -105,7 +181,17 @@ async fn select_layer(
 async fn un_select_layer(
     State(state): State<AppState>,
     Path((stream, session)): Path<(String, String)>,
+    Extension(claims): Extension<Claims>,
+    principal: Option<Extension<AuthPrincipal>>,
 ) -> crate::result::Result<String> {
+    authorize_session(
+        &state,
+        &stream,
+        &session,
+        &claims,
+        principal.as_ref().map(|principal| &principal.0),
+    )
+    .await?;
     state
         .stream_manager
         .select_layer(

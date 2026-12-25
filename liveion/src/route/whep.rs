@@ -1,7 +1,8 @@
-use axum::Router;
+use auth::AuthPrincipal;
 use axum::extract::{Path, State};
 use axum::response::Response;
 use axum::routing::post;
+use axum::{Extension, Router};
 use http::{HeaderMap, StatusCode, header};
 use tracing::{debug, error};
 use webrtc::peer_connection::RTCSessionDescription;
@@ -17,6 +18,7 @@ pub fn route() -> Router<AppState> {
 async fn whep(
     State(state): State<AppState>,
     Path(stream): Path<String>,
+    principal: Option<Extension<AuthPrincipal>>,
     header: HeaderMap,
     body: String,
 ) -> crate::result::Result<Response<String>> {
@@ -33,7 +35,15 @@ async fn whep(
     )?;
     let offer = RTCSessionDescription::offer(filtered_sdp)?;
     debug!("offer: {}", offer.sdp);
-    let (answer, session) = match state.stream_manager.subscribe(stream.clone(), offer).await {
+    let (answer, session) = match state
+        .stream_manager
+        .subscribe_with_owner(
+            stream.clone(),
+            offer,
+            principal.map(|principal| principal.0),
+        )
+        .await
+    {
         Ok(r) => r,
         Err(e) => {
             error!(stream = %stream, error = ?e, "WHEP subscribe failed");

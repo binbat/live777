@@ -12,6 +12,10 @@ use serde::{Deserialize, Serialize};
 use tracing::{Span, debug, error};
 
 use api::response::Stream;
+use auth::{
+    AuthPrincipal,
+    claims::{Access, Claims},
+};
 use iceserver::{cloudflare, coturn, format_iceserver, link_header};
 
 use crate::route::cascade;
@@ -65,6 +69,7 @@ async fn api_whip(
     Path((alias, stream)): Path<(String, String)>,
     mut req: Request,
 ) -> Result<Response> {
+    let owner = req.extensions().get::<AuthPrincipal>().copied();
     let uri = format!("/whip/{stream}");
     *req.uri_mut() = Uri::try_from(uri).unwrap();
 
@@ -72,7 +77,7 @@ async fn api_whip(
         Some(server) => {
             let res = request_proxy(state.clone(), req, &server).await?;
             let location = session_location_of(&res, "WHIP");
-            record_session_location(&state, location, &stream, &server.alias, "WHIP").await;
+            record_session_location(&state, location, &stream, &server.alias, "WHIP", owner).await;
             Ok(res)
         }
         None => Err(AppError::NoAvailableNode),
@@ -84,6 +89,7 @@ async fn api_whep(
     Path((alias, stream)): Path<(String, String)>,
     mut req: Request,
 ) -> Result<Response> {
+    let owner = req.extensions().get::<AuthPrincipal>().copied();
     let uri = format!("/whep/{stream}");
     *req.uri_mut() = Uri::try_from(uri).unwrap();
 
@@ -91,15 +97,15 @@ async fn api_whep(
         Some(server) => {
             let res = request_proxy(state.clone(), req, &server).await?;
             let location = session_location_of(&res, "WHEP");
-            record_session_location(&state, location, &stream, &server.alias, "WHEP").await;
+            record_session_location(&state, location, &stream, &server.alias, "WHEP", owner).await;
             Ok(res)
         }
         None => Err(AppError::NoAvailableNode),
     }
 }
 
-/// Eagerly record the stream -> node and session -> node mappings from a
-/// proxied WHIP/WHEP response, so session routing (trickle PATCH, DELETE)
+/// Eagerly record the stream -> node and session -> node/owner mappings from
+/// a proxied WHIP/WHEP response, so session routing (trickle PATCH, DELETE)
 /// and capacity accounting work before the next node snapshot (SSE or poll)
 /// arrives. `location` is the response's Location header, extracted by the
 /// caller (`Response<Body>` is not `Sync`, so it must not cross an `.await`).
@@ -109,6 +115,7 @@ async fn record_session_location(
     stream: &str,
     alias: &str,
     op: &str,
+    owner: Option<AuthPrincipal>,
 ) {
     let Some(location) = location else {
         error!("{op} Error: Location not found");
@@ -121,7 +128,7 @@ async fn record_session_location(
         .unwrap();
     state
         .storage
-        .session_put(location.clone(), alias.to_string())
+        .session_put(location.clone(), alias.to_string(), owner)
         .await
         .unwrap();
     // Overlay the session on capacity accounting until the next snapshot
@@ -192,6 +199,7 @@ async fn whip(
     Query(query_extract): Query<QueryExtract>,
     req: Request,
 ) -> Result<Response> {
+    let owner = req.extensions().get::<AuthPrincipal>().copied();
     let stream_nodes = state.storage.stream_get(stream.clone()).await?;
     debug!(nodes = stream_nodes.len(), "stream routing candidates");
     let target = match stream_nodes.is_empty() {
@@ -218,7 +226,15 @@ async fn whip(
             match resp {
                 Ok(mut res) => {
                     let location = session_location_of(&res, "WHIP");
-                    record_session_location(&state, location, &stream, &server.alias, "WHIP").await;
+                    record_session_location(
+                        &state,
+                        location,
+                        &stream,
+                        &server.alias,
+                        "WHIP",
+                        owner,
+                    )
+                    .await;
                     extra_ice(res.headers_mut(), state.config.extra_ice).await?;
                     Ok(res)
                 }
@@ -235,6 +251,7 @@ async fn whep(
     Query(query_extract): Query<QueryExtract>,
     req: Request,
 ) -> Result<Response> {
+    let owner = req.extensions().get::<AuthPrincipal>().copied();
     // Serialize admission per stream: the capacity check below and the
     // session creation it justifies must be atomic, or two concurrent
     // viewers both pass a sub_max = 1 check before either session exists.
@@ -266,7 +283,15 @@ async fn whep(
             match resp {
                 Ok(mut res) => {
                     let location = session_location_of(&res, "WHEP");
-                    record_session_location(&state, location, &stream, &server.alias, "WHEP").await;
+                    record_session_location(
+                        &state,
+                        location,
+                        &stream,
+                        &server.alias,
+                        "WHEP",
+                        owner,
+                    )
+                    .await;
                     extra_ice(res.headers_mut(), state.config.extra_ice).await?;
                     Ok(res)
                 }
@@ -282,10 +307,18 @@ async fn session(
     Path((stream, session)): Path<(String, String)>,
     req: Request,
 ) -> Result<Response> {
+    let claims = req.extensions().get::<Claims>().cloned();
+    let principal = req.extensions().get::<AuthPrincipal>().copied();
     let session_path = api::path::session(&stream, &session);
     let is_delete = req.method() == http::Method::DELETE;
     match state.storage.session_get(session_path.clone()).await {
-        Ok(server) => {
+        Ok((server, owner)) => {
+            let management = claims
+                .as_ref()
+                .is_some_and(|claims| Access::from(claims.mode).x);
+            if !management && owner != principal {
+                return Err(AppError::Forbidden);
+            }
             let res = request_proxy(state.clone(), req, &server).await?;
             // A deleted session leaves the routing table immediately; the
             // node snapshot (SSE or poll) only converges later.

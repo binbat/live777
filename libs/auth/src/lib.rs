@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use anyhow::Error;
 use headers::authorization::{Bearer, Credentials};
 use http::{StatusCode, header};
+use ring::digest::{SHA256, digest};
 
 use axum::{
     extract::{Request, State},
@@ -17,6 +18,20 @@ pub mod claims;
 mod jwt;
 
 pub const ANY_ID: &str = "*";
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct AuthPrincipal([u8; 32]);
+
+impl AuthPrincipal {
+    pub fn from_token(token: &str) -> Self {
+        Self(
+            digest(&SHA256, token.as_bytes())
+                .as_ref()
+                .try_into()
+                .unwrap(),
+        )
+    }
+}
 
 pub struct Keys {
     secret: Vec<u8>,
@@ -64,23 +79,23 @@ pub async fn validate_middleware(
             return true;
         }
 
-        if let Some(auth_header) = request.headers().get(header::AUTHORIZATION) {
-            match Bearer::decode(auth_header) {
-                Some(bearer) if state.tokens.contains(bearer.token()) => {
-                    request.extensions_mut().insert(Claims {
-                        id: ANY_ID.to_string(),
-                        exp: 0,
-                        mode: 7,
-                    });
-                    return true;
-                }
-                Some(bearer) => {
-                    if let Ok(claims) = jwt::decode(bearer.token(), &state.secret) {
-                        request.extensions_mut().insert(claims);
-                        return true;
-                    }
-                }
-                _ => (),
+        if let Some(auth_header) = request.headers().get(header::AUTHORIZATION)
+            && let Some(bearer) = Bearer::decode(auth_header)
+        {
+            let principal = AuthPrincipal::from_token(bearer.token());
+            if state.tokens.contains(bearer.token()) {
+                request.extensions_mut().insert(principal);
+                request.extensions_mut().insert(Claims {
+                    id: ANY_ID.to_string(),
+                    exp: 0,
+                    mode: 7,
+                });
+                return true;
+            }
+            if let Ok(claims) = jwt::decode(bearer.token(), &state.secret) {
+                request.extensions_mut().insert(principal);
+                request.extensions_mut().insert(claims);
+                return true;
             }
         };
         false

@@ -7,6 +7,7 @@ pub enum AppError {
     RequestProxyError,
     BadRequest(String),
     ResourceNotFound,
+    Forbidden,
     ResourceAlreadyExists,
     UpstreamError(StatusCode, String),
     InternalServerError(anyhow::Error),
@@ -30,6 +31,7 @@ impl IntoResponse for AppError {
             AppError::ResourceNotFound => {
                 (StatusCode::NOT_FOUND, "resource not exists".to_string()).into_response()
             }
+            AppError::Forbidden => (StatusCode::FORBIDDEN, "Don't permission").into_response(),
             AppError::ResourceAlreadyExists => {
                 (StatusCode::CONFLICT, "resource already exists".to_string()).into_response()
             }

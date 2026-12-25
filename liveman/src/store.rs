@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, error, trace, warn};
 
 use api::response::Stream;
+use auth::AuthPrincipal;
 
 use crate::config::UpdateMode;
 
@@ -133,6 +134,12 @@ const PENDING_SUB_TTL: Duration = Duration::from_secs(10);
 type PendingSubs = Arc<RwLock<HashMap<String, (String, String, Instant)>>>;
 
 #[derive(Clone)]
+struct SessionRoute {
+    alias: String,
+    owner: Option<AuthPrincipal>,
+}
+
+#[derive(Clone)]
 pub struct Storage {
     list: Arc<RwLock<HashMap<String, Node>>>,
     /// Last poll-mode refresh. Shared across clones (axum hands every
@@ -140,7 +147,7 @@ pub struct Storage {
     time: Arc<std::sync::Mutex<Instant>>,
     client: reqwest::Client,
     stream: Arc<RwLock<HashMap<String, Vec<String>>>>,
-    session: Arc<RwLock<HashMap<String, String>>>,
+    session: Arc<RwLock<HashMap<String, SessionRoute>>>,
     /// WHEP sessions recorded eagerly on the proxy path but not yet
     /// confirmed by a node snapshot: session path -> (alias, stream, when).
     /// Capacity accounting overlays these on the snapshot-stale subscribe
@@ -295,7 +302,7 @@ impl Storage {
 
     fn apply_snapshot_body(
         list: &Arc<RwLock<HashMap<String, Node>>>,
-        session: &Arc<RwLock<HashMap<String, String>>>,
+        session: &Arc<RwLock<HashMap<String, SessionRoute>>>,
         stream: &Arc<RwLock<HashMap<String, Vec<String>>>>,
         pending_subs: &PendingSubs,
         alias: &str,
@@ -322,6 +329,7 @@ impl Storage {
             .get(alias)
             .map(|node| node.streams.clone())
             .unwrap_or_default();
+        let mut previous_owners = HashMap::new();
         for stream in old_streams {
             for session in stream
                 .subscribe
@@ -330,10 +338,12 @@ impl Storage {
                 .chain(stream.publish.sessions)
             {
                 let key = api::path::session(&stream.id, &session.id);
-                if let Some(existing_alias) = session_map.get(&key)
-                    && existing_alias == alias
+                if session_map
+                    .get(&key)
+                    .is_some_and(|route| route.alias == alias)
                 {
-                    session_map.remove(&key);
+                    let owner = session_map.remove(&key).and_then(|route| route.owner);
+                    previous_owners.insert(key, owner);
                 }
             }
         }
@@ -381,9 +391,17 @@ impl Storage {
                 if session.state == api::response::RTCPeerConnectionState::Closed {
                     continue;
                 }
+                let key = api::path::session(&stream.id, &session.id);
+                let owner = previous_owners
+                    .remove(&key)
+                    .flatten()
+                    .or_else(|| session_map.get(&key).and_then(|route| route.owner));
                 session_map.insert(
-                    api::path::session(&stream.id, &session.id),
-                    alias.to_string(),
+                    key,
+                    SessionRoute {
+                        alias: alias.to_string(),
+                        owner,
+                    },
                 );
             }
         }
@@ -475,18 +493,26 @@ impl Storage {
 
     // Serialize with snapshot updates so proxy writes are not interleaved
     // with apply_snapshot_body rebuilding the stream/session indexes.
-    pub async fn session_put(&self, session: String, alias: String) -> Result<()> {
+    pub async fn session_put(
+        &self,
+        session: String,
+        alias: String,
+        owner: Option<AuthPrincipal>,
+    ) -> Result<()> {
         let _guard = self.update_lock.lock().await;
         self.session
             .write()
             .map_err(|e| anyhow!("{:?}", e))?
-            .insert(session, alias);
+            .insert(session, SessionRoute { alias, owner });
         Ok(())
     }
 
-    pub async fn session_get(&mut self, session: String) -> Result<Server> {
+    pub async fn session_get(
+        &mut self,
+        session: String,
+    ) -> Result<(Server, Option<AuthPrincipal>)> {
         self.update().await;
-        let alias = self
+        let route = self
             .session
             .read()
             .map_err(|e| anyhow!("{:?}", e))?
@@ -498,11 +524,11 @@ impl Storage {
             .list
             .read()
             .map_err(|e| anyhow!("{:?}", e))?
-            .get(&alias)
+            .get(&route.alias)
             .ok_or(anyhow!("node not found"))?
             .clone();
 
-        Ok((alias, node).into())
+        Ok(((route.alias, node).into(), route.owner))
     }
 
     // Serialize with snapshot updates so proxy writes are not interleaved
