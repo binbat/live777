@@ -334,7 +334,6 @@ async fn postgres_replicas_share_drain_policy_across_restart() {
         .await
         .unwrap();
     assert_eq!(observed[0]["accepting"], false);
-    assert_eq!(observed[0]["draining"], true);
 
     let (replica_c, shutdown_c) = boot_liveman_with_database(configured, &database_url).await;
     wait_for_nodes(&client, replica_c).await;
@@ -436,7 +435,7 @@ async fn two_replicas_keep_two_hundred_sessions_pinned_through_failure_and_clean
         .json::<Value>()
         .await
         .unwrap();
-    assert_eq!(observed[0]["draining"], true);
+    assert_eq!(observed[0]["accepting"], false);
 
     shutdown_a.send(()).unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -459,7 +458,7 @@ async fn two_replicas_keep_two_hundred_sessions_pinned_through_failure_and_clean
         .json::<Value>()
         .await
         .unwrap();
-    assert_eq!(restarted[0]["draining"], true);
+    assert_eq!(restarted[0]["accepting"], false);
 
     // Odd sessions emulate abrupt browser closure. They eventually expire,
     // while the surviving replicas remain available.
@@ -476,22 +475,13 @@ async fn two_replicas_keep_two_hundred_sessions_pinned_through_failure_and_clean
 
 #[cfg(feature = "sqlite")]
 #[tokio::test]
-async fn sse_keepalive_refreshes_node_last_seen() {
+async fn sse_keepalive_keeps_node_running_without_data_events() {
     let upstream = boot_sse_upstream().await;
     let mut configured = node("a", upstream, "token-a");
     configured.mode = liveman::config::UpdateMode::Sse;
     let (liveman, _shutdown) = boot_liveman(vec![configured]).await;
     let client = reqwest::Client::new();
     wait_for_nodes(&client, liveman).await;
-    let first: Value = client
-        .get(format!("http://{liveman}/api/nodes/"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let first_seen = first[0]["lastSeenAt"].as_i64().unwrap();
 
     tokio::time::sleep(Duration::from_millis(120)).await;
     let second: Value = client
@@ -502,7 +492,19 @@ async fn sse_keepalive_refreshes_node_last_seen() {
         .json()
         .await
         .unwrap();
-    assert!(second[0]["lastSeenAt"].as_i64().unwrap() > first_seen);
+    assert_eq!(second[0]["status"], "running");
+    assert_eq!(second[0]["accepting"], true);
+    for removed in [
+        "draining",
+        "peerConnectionCount",
+        "peerConnectionLimit",
+        "activeStreamCount",
+        "ingressBps",
+        "egressBps",
+        "lastSeenAt",
+    ] {
+        assert!(second[0].get(removed).is_none(), "unexpected {removed}");
+    }
 }
 
 #[cfg(feature = "sqlite")]
@@ -605,11 +607,17 @@ async fn drain_stops_new_placement_but_keeps_pinned_signaling_available() {
         .await
         .unwrap();
     assert_eq!(before[0]["accepting"], true);
-    assert_eq!(before[0]["draining"], false);
-    assert_eq!(before[0]["peerConnectionCount"], 0);
-    assert!(before[0].get("ingressBps").is_some());
-    assert!(before[0].get("egressBps").is_some());
-    assert!(before[0].get("lastSeenAt").is_some());
+    for removed in [
+        "draining",
+        "peerConnectionCount",
+        "peerConnectionLimit",
+        "activeStreamCount",
+        "ingressBps",
+        "egressBps",
+        "lastSeenAt",
+    ] {
+        assert!(before[0].get(removed).is_none(), "unexpected {removed}");
+    }
 
     let drained = client
         .put(format!("http://{liveman}/api/nodes/a/state"))
@@ -620,7 +628,6 @@ async fn drain_stops_new_placement_but_keeps_pinned_signaling_available() {
     assert_eq!(drained.status(), StatusCode::OK);
     let state: Value = drained.json().await.unwrap();
     assert_eq!(state["accepting"], false);
-    assert_eq!(state["draining"], true);
 
     // Unknown node aliases must fail with 422 without leaving policy rows.
     let unknown_drain = client
@@ -989,7 +996,6 @@ async fn explicit_config_accepting_overrides_db_while_omitted_preserves_drain() 
         .await
         .unwrap();
     assert_eq!(nodes_second[0]["accepting"], false);
-    assert_eq!(nodes_second[0]["draining"], true);
     let _ = shutdown_second.send(());
     tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -1008,7 +1014,6 @@ async fn explicit_config_accepting_overrides_db_while_omitted_preserves_drain() 
         .await
         .unwrap();
     assert_eq!(nodes_third[0]["accepting"], true);
-    assert_eq!(nodes_third[0]["draining"], false);
     let _ = shutdown_third.send(());
     tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -1027,7 +1032,6 @@ async fn explicit_config_accepting_overrides_db_while_omitted_preserves_drain() 
         .await
         .unwrap();
     assert_eq!(nodes_fourth[0]["accepting"], false);
-    assert_eq!(nodes_fourth[0]["draining"], true);
 }
 
 #[cfg(feature = "sqlite")]

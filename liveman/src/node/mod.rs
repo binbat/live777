@@ -39,7 +39,6 @@ pub(crate) struct NodeSpec {
     pub mode: UpdateMode,
     pub sub_max: Option<u16>,
     pub accepting: bool,
-    pub max_peer_connections: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,19 +51,13 @@ pub(crate) struct NodeHandle {
     pub sub_max: u16,
     pub online: bool,
     pub accepting: bool,
-    pub max_peer_connections: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct NodeDashboardView {
     pub handle: NodeHandle,
-    pub last_seen_at: Option<i64>,
     pub duration: Option<Duration>,
     pub info: Option<ServerInfo>,
-    pub peer_connection_count: u32,
-    pub active_stream_count: u32,
-    pub ingress_bps: u64,
-    pub egress_bps: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -82,8 +75,6 @@ struct NodeEntry {
     sub_max: Option<u16>,
     online: bool,
     accepting: bool,
-    max_peer_connections: Option<u32>,
-    last_seen_at: Option<i64>,
     streams: Vec<Stream>,
     duration: Option<Duration>,
     info: Option<ServerInfo>,
@@ -103,8 +94,6 @@ impl NodeEntry {
             sub_max: spec.sub_max,
             online: false,
             accepting: spec.accepting,
-            max_peer_connections: spec.max_peer_connections,
-            last_seen_at: None,
             streams: Vec::new(),
             duration: None,
             info: None,
@@ -123,44 +112,14 @@ impl NodeEntry {
             sub_max: self.sub_max.unwrap_or(u16::MAX),
             online: self.online,
             accepting: self.accepting,
-            max_peer_connections: self.max_peer_connections,
         }
     }
 
     fn dashboard_view(&self, alias: &str) -> NodeDashboardView {
-        let (peer_connection_count, active_stream_count, ingress_bps, egress_bps) = if self.online {
-            let peers = self
-                .streams
-                .iter()
-                .flat_map(|s| s.publish.sessions.iter().chain(&s.subscribe.sessions))
-                .filter(|session| session.state != RTCPeerConnectionState::Closed)
-                .count() as u32;
-            let active_streams = self
-                .streams
-                .iter()
-                .filter(|s| {
-                    s.publish
-                        .sessions
-                        .iter()
-                        .chain(&s.subscribe.sessions)
-                        .any(|session| session.state != RTCPeerConnectionState::Closed)
-                })
-                .count() as u32;
-            let ingress = self.streams.iter().map(|s| s.stats.publish.bitrate).sum();
-            let egress = self.streams.iter().map(|s| s.stats.subscribe.bitrate).sum();
-            (peers, active_streams, ingress, egress)
-        } else {
-            (0, 0, 0, 0)
-        };
         NodeDashboardView {
             handle: self.handle(alias),
-            last_seen_at: self.last_seen_at,
             duration: self.duration,
             info: self.info.clone(),
-            peer_connection_count,
-            active_stream_count,
-            ingress_bps,
-            egress_bps,
         }
     }
 }
@@ -249,7 +208,6 @@ impl NodeRegistry {
                 if let Some(rtt) = rtt {
                     node.duration = Some(rtt);
                 }
-                node.last_seen_at = Some(now_millis());
             } else {
                 // Force a build-info refetch and clear snapshot authority on
                 // disconnect so a restarted node cannot serve stale state.
@@ -277,7 +235,6 @@ impl NodeRegistry {
             };
             let was_online = node.online;
             node.online = true;
-            node.last_seen_at = Some(now_millis());
             // Keepalive proves connectivity, not snapshot freshness; only an
             // applied stream snapshot may advance `snapshot_received_at`.
             (
@@ -961,13 +918,6 @@ fn merge_leave_at(a: i64, b: i64) -> i64 {
     if a == 0 || b == 0 { 0 } else { a.max(b) }
 }
 
-fn now_millis() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -980,7 +930,6 @@ mod tests {
             mode,
             sub_max: None,
             accepting: true,
-            max_peer_connections: None,
         }
     }
 

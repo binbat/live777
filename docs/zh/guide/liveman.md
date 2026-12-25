@@ -221,8 +221,6 @@ sub_max = 1
 # 省略时在重启间保留数据库中的持久化策略（默认 true）；
 # 显式配置时在启动时覆盖数据库值
 # accepting = true
-# 可选，在 GET /api/nodes/ 中上报的 PeerConnection 容量上限
-# max_peer_connections = 2000
 ```
 
 没有显式 `[[nodes]]` 条目的节点（主要是 net4mqtt 动态发现的节点）使用第一条命中的 `[[node_rules]]` glob 规则（无命中 = 不限制）。显式的 `[[nodes]] sub_max` 始终优先于规则：

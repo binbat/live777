@@ -1424,7 +1424,6 @@ mod tests {
             sub_max,
             online: true,
             accepting: true,
-            max_peer_connections: None,
         }
     }
 
@@ -1689,7 +1688,6 @@ mod tests {
                     mode: UpdateMode::Sse,
                     sub_max: Some(10),
                     accepting,
-                    max_peer_connections: None,
                 },
             );
             registry.set_online(alias, true, None);

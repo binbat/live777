@@ -81,13 +81,7 @@ Response: [200]
 - `alias`: String, 别名必须唯一
 - `url`: String, 节点 API 的 URL 地址
 - `status`: StringEnum("running" | "stopped"), 节点连通状态：`poll` 节点反映最近一次轮询结果（任何 HTTP 响应都视为可达），`sse` 节点反映 SSE 连接状态，net4mqtt 节点反映发现（presence）状态
-- `accepting`: Boolean, 是否允许未绑定的新流与自动级联调度到该节点
-- `draining`: Boolean, `accepting` 的反向标志；排空状态绝不会阻断已有显式绑定节点的流或会话
-- `peerConnectionCount`: Integer, 当前节点快照中所有非 `closed` 状态的推拉流 PeerConnection 总数
-- `peerConnectionLimit`: 可选 Integer，由 `max_peer_connections` 配置
-- `activeStreamCount`: Integer, 至少包含一个非 `closed` 发布或订阅会话的流数量
-- `ingressBps` / `egressBps`: Integer, 当前节点快照聚合的上下行媒体码率
-- `lastSeenAt`: Integer 或 `null`, 最近一次成功联系节点的 Unix 毫秒时间戳（由轮询、SSE 事件与 SSE 心跳注释刷新）
+- `accepting`: Boolean, 是否允许未绑定的新流与自动级联调度到该节点（`false` 表示排空节点，绝不会阻断已有显式绑定节点的流或会话）
 - `duration`: String, 最近一次节点接触的往返耗时（如 `"12ms"`）：`poll` 节点为轮询 RTT，`sse` 节点为连接握手 RTT，或者 liveman 刷新节点构建信息时 `/api/info` 请求的 RTT；首次成功接触前为 `"-"`
 - `info`: Object, 可选 — 节点自身 `GET /api/info` 的构建信息（`version`、`gitHash`、`buildTime`、`features`），由 liveman 缓存并在节点重连时刷新；首次拉取成功前不出现该字段
 
@@ -100,13 +94,6 @@ Response: [200]
     "url": "http://127.0.0.1:55581",
     "status": "running",
     "accepting": true,
-    "draining": false,
-    "peerConnectionCount": 12,
-    "peerConnectionLimit": 2000,
-    "activeStreamCount": 5,
-    "ingressBps": 4200000,
-    "egressBps": 16800000,
-    "lastSeenAt": 1797000000000,
     "duration": "3ms",
     "info": {
       "version": "v0.10.2",
@@ -120,13 +107,6 @@ Response: [200]
     "url": "http://127.0.0.1:55582",
     "status": "running",
     "accepting": true,
-    "draining": false,
-    "peerConnectionCount": 0,
-    "peerConnectionLimit": null,
-    "activeStreamCount": 0,
-    "ingressBps": 0,
-    "egressBps": 0,
-    "lastSeenAt": 1797000000000,
     "duration": "5ms"
   },
   {
@@ -134,13 +114,6 @@ Response: [200]
     "url": "http://127.0.0.1:55583",
     "status": "stopped",
     "accepting": true,
-    "draining": false,
-    "peerConnectionCount": 0,
-    "peerConnectionLimit": null,
-    "activeStreamCount": 0,
-    "ingressBps": 0,
-    "egressBps": 0,
-    "lastSeenAt": null,
     "duration": "-"
   }
 ]

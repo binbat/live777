@@ -892,7 +892,6 @@ mod tests {
                 mode: UpdateMode::Sse,
                 sub_max: None,
                 accepting: true,
-                max_peer_connections: None,
             },
         );
         nodes.set_online("node-a", true, None);

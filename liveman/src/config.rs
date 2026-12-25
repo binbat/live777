@@ -170,8 +170,6 @@ pub struct Node {
     /// - `Some(bool)`: explicitly overrides the DB policy on startup.
     #[serde(default)]
     pub accepting: Option<bool>,
-    #[serde(default)]
-    pub max_peer_connections: Option<u32>,
 }
 
 /// Policy rule applied to nodes whose alias matches `pattern` (glob) and
@@ -886,17 +884,15 @@ mod tests {
     }
 
     #[test]
-    fn node_accepting_and_max_peer_connections_parse() {
+    fn node_accepting_parses() {
         let node: Node = toml::from_str(
             r#"
             alias = "node-0"
             url = "http://127.0.0.1:7777"
-            max_peer_connections = 200
         "#,
         )
         .unwrap();
         assert_eq!(node.accepting, None);
-        assert_eq!(node.max_peer_connections, Some(200));
 
         let disabled: Node = toml::from_str(
             r#"

@@ -460,7 +460,6 @@ mod tests {
             sub_max: u16::MAX,
             online: true,
             accepting: true,
-            max_peer_connections: None,
         }
     }
 

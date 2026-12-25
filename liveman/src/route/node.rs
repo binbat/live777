@@ -16,19 +16,11 @@ pub enum NodeState {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
 pub struct Node {
     alias: String,
     url: String,
     status: NodeState,
     accepting: bool,
-    draining: bool,
-    peer_connection_count: u32,
-    peer_connection_limit: Option<u32>,
-    active_stream_count: u32,
-    ingress_bps: u64,
-    egress_bps: u64,
-    last_seen_at: Option<i64>,
     duration: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     info: Option<api::response::ServerInfo>,
@@ -49,13 +41,6 @@ fn view(snapshot: NodeDashboardView) -> Node {
             NodeState::Stopped
         },
         accepting: snapshot.handle.accepting,
-        draining: !snapshot.handle.accepting,
-        peer_connection_count: snapshot.peer_connection_count,
-        peer_connection_limit: snapshot.handle.max_peer_connections,
-        active_stream_count: snapshot.active_stream_count,
-        ingress_bps: snapshot.ingress_bps,
-        egress_bps: snapshot.egress_bps,
-        last_seen_at: snapshot.last_seen_at,
         duration: snapshot
             .duration
             .map(|value| format!("{}ms", value.as_millis()))

@@ -107,7 +107,6 @@ where
                 mode: v.mode,
                 sub_max: v.sub_max.or_else(|| cfg.node_sub_max(&v.alias)),
                 accepting,
-                max_peer_connections: v.max_peer_connections,
             },
         );
         if v.mode == UpdateMode::Sse {

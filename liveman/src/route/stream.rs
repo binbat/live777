@@ -247,7 +247,6 @@ mod tests {
             mode: crate::config::UpdateMode::Sse,
             sub_max: None,
             accepting: true,
-            max_peer_connections: None,
         }
     }
 

@@ -325,7 +325,6 @@ pub(crate) fn spawn_net4mqtt_collectors(
                                                 mode: crate::config::UpdateMode::default(),
                                                 sub_max,
                                                 accepting,
-                                                max_peer_connections: None,
                                             },
                                         );
                                         registry_discovery.set_online(&agent_id, true, None);

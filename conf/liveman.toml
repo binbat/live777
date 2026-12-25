@@ -186,8 +186,6 @@ enabled = false
 # Optional initial/explicit admission policy for new streams and cascades.
 # Omit to preserve the persisted database policy across restarts (default true).
 # accepting = true
-# Optional reported PeerConnection limit for external schedulers.
-# max_peer_connections = 2000
 
 # [[node_rules]]
 # Policy for nodes without an explicit [[nodes]] entry — primarily
