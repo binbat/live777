@@ -91,7 +91,7 @@ jobs:
           # dynamic FFmpeg runtime are packaged by build-diagnostics on native
           # runners because the cross-compilation images lack FFmpeg dev libs.
           $BUILD_CMD $BUILD_NDK build --locked --all-targets \
-            --features source-all,webui,net4mqtt,recorder,cascade,whepwright,target-whip,target-rtp,target-rtsp,rtsp \
+            --features source-all,webui,net4mqtt,recorder,cascade,whepwright,target-whip,target-rtp,target-rtsp,rtsp,postgres \
             --release --target=${{ matrix.job.target }}
 
       - name: Archive

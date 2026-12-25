@@ -326,7 +326,7 @@ pub struct TotalRow {
     pub total: u64,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
     use sea_orm::Database;

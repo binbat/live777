@@ -161,7 +161,7 @@ wayland-protocols = { version = "0.32", features = ["client"] }
 
 [dependencies]
 liveion = { path = "liveion", default-features = false }
-liveman = { path = "liveman" }
+liveman = { path = "liveman", default-features = false }
 livetwo = { path = "livetwo", features = ["multicast"] }
 net4mqtt = { path = "libs/net4mqtt" }
 signal = { path = "libs/signal" }
@@ -188,11 +188,16 @@ toml = "1.0"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [features]
-# Default keeps /metrics available as it has always been; build with
-# --no-default-features to compile the counters out to no-ops.
-default = ["metrics"]
+# Default keeps /metrics and liveman's SQLite backend available out of the box;
+# build with --no-default-features to compile metrics out to no-ops and select
+# liveman database backends explicitly.
+default = ["metrics", "sqlite"]
 # Prometheus /metrics endpoint and its forwarding-path counters.
 metrics = ["liveion/metrics"]
+# SQLite database backend for liveman (default).
+sqlite = ["liveman/sqlite"]
+# PostgreSQL database backend for liveman (opt-in; enabled in release builds and Docker images).
+postgres = ["liveman/postgres"]
 # Durable per-session usage metering, TURN usage collection and credential
 # issuance, and the operator /api/usage feeds (see docs/guide/usage.md).
 usage = ["liveion/usage", "liveman/usage"]

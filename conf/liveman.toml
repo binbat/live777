@@ -114,7 +114,7 @@ max_connections = 10
 # Connection timeout in seconds (Default: 30)
 connect_timeout = 30
 
-# Example for PostgreSQL:
+# Example for PostgreSQL (requires --features postgres when building from source; pre-enabled in official release binaries and Docker images):
 # [database]
 # url = "postgresql://user:password@localhost:5432/live777"
 # max_connections = 10
