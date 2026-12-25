@@ -30,6 +30,19 @@ pub fn setting_engine_for_ice(addrs: &api::webrtc::IceClientAddrs) -> SettingEng
     )
 }
 
+pub(crate) fn setting_engine_for_ice_with_nat(
+    addrs: &api::webrtc::IceClientAddrs,
+    external_ips: &[String],
+    external_ip_type: api::webrtc::IceExternalIpType,
+) -> SettingEngine {
+    setting_engine_with_nat_options(
+        std::env::var(DISABLE_MDNS_ENV).is_ok_and(|value| value == "1"),
+        addrs,
+        external_ips,
+        external_ip_type,
+    )
+}
+
 fn network_types_for_ice(addrs: &api::webrtc::IceClientAddrs) -> Vec<NetworkType> {
     let mut network_types = Vec::new();
     if !addrs.udp.is_empty() {
@@ -47,6 +60,20 @@ fn setting_engine_with_options(
     disable_mdns: bool,
     addrs: &api::webrtc::IceClientAddrs,
 ) -> SettingEngine {
+    setting_engine_with_nat_options(
+        disable_mdns,
+        addrs,
+        &[],
+        api::webrtc::IceExternalIpType::default(),
+    )
+}
+
+fn setting_engine_with_nat_options(
+    disable_mdns: bool,
+    addrs: &api::webrtc::IceClientAddrs,
+    external_ips: &[String],
+    external_ip_type: api::webrtc::IceExternalIpType,
+) -> SettingEngine {
     let builder = SettingEngineBuilder::new();
     let builder = if disable_mdns {
         builder.with_multicast_dns_mode(MulticastDnsMode::Disabled)
@@ -58,6 +85,19 @@ fn setting_engine_with_options(
         builder.with_network_types(network_types)
     } else {
         builder
+    };
+    let builder = if external_ips.is_empty() {
+        builder
+    } else {
+        let candidate_type = match external_ip_type {
+            api::webrtc::IceExternalIpType::Host => {
+                rtc::peer_connection::transport::RTCIceCandidateType::Host
+            }
+            api::webrtc::IceExternalIpType::Srflx => {
+                rtc::peer_connection::transport::RTCIceCandidateType::Srflx
+            }
+        };
+        builder.with_nat_1to1_ips(external_ips.to_vec(), candidate_type)
     };
     builder.build()
 }

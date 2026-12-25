@@ -120,6 +120,10 @@ pub struct WhepPeerOptions {
     /// auto-discovered interface UDP addresses (or `127.0.0.1:0` when none
     /// are available).
     pub ice_addrs: api::webrtc::IceClientAddrs,
+    /// External 1:1 NAT IP mappings applied to candidates in the offer.
+    pub ice_external_ips: Vec<String>,
+    /// Candidate type emitted for `ice_external_ips` (`host` or `srflx`).
+    pub ice_external_ip_type: api::webrtc::IceExternalIpType,
     /// Create the DataChannel joining the matching cable for bidirectional
     /// messaging. Pull-only consumers (e.g. the liveion WHEP source) should
     /// disable it.
@@ -137,6 +141,8 @@ impl Default for WhepPeerOptions {
         Self {
             ice_servers: Vec::new(),
             ice_addrs: api::webrtc::IceClientAddrs::default(),
+            ice_external_ips: Vec::new(),
+            ice_external_ip_type: api::webrtc::IceExternalIpType::default(),
             control_channel: true,
             cable_label: DEFAULT_CABLE_LABEL.to_string(),
             setup_timeout: None,
@@ -574,7 +580,11 @@ async fn create_peer(
     let builder = PeerConnectionBuilder::new()
         .with_media_engine(media_engine)
         .with_interceptor_registry(registry)
-        .with_setting_engine(utils::webrtc::setting_engine_for_ice(&ice_addrs))
+        .with_setting_engine(utils::webrtc::setting_engine_for_ice_with_nat(
+            &ice_addrs,
+            &options.ice_external_ips,
+            options.ice_external_ip_type,
+        ))
         .with_handler(handler)
         .with_configuration(config);
 

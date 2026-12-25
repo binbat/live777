@@ -252,6 +252,8 @@ pub(crate) struct IceConfig {
     /// initiate them, so trickled client candidates the server cannot use
     /// (browser mDNS `*.local`) no longer break session setup.
     pub ice_lite: bool,
+    pub ice_external_ips: Vec<String>,
+    pub ice_external_ip_type: api::webrtc::IceExternalIpType,
 }
 
 impl IceConfig {
@@ -273,6 +275,8 @@ impl IceConfig {
             tcp_mux: None,
             crypto_provider: None,
             ice_lite,
+            ice_external_ips: Vec::new(),
+            ice_external_ip_type: api::webrtc::IceExternalIpType::default(),
         }
     }
 }
@@ -2632,5 +2636,295 @@ a=end-of-candidates";
             .expect("should return partial tracks after grace");
         assert_eq!(tracks.len(), 1);
         assert!(started.elapsed() < std::time::Duration::from_millis(300));
+    }
+
+    #[tokio::test]
+    async fn nat_1to1_host_mode_replaces_host_candidate_with_ice_lite() -> crate::result::Result<()>
+    {
+        let (offer_peer, offer) = new_offer_peer("nat-1to1-host").await?;
+
+        let mut ice = super::IceConfig::unmuxed(
+            vec![],
+            vec!["127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()],
+            true,
+        );
+        ice.ice_external_ips = vec!["203.0.113.10/127.0.0.1".to_string()];
+        ice.ice_external_ip_type = api::webrtc::IceExternalIpType::Host;
+        let forward = PeerForward::new(
+            "nat-1to1-host",
+            ice,
+            std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
+            api::strategy::Strategy::default(),
+            tokio::sync::broadcast::channel(4).0,
+        );
+        let (answer, _session) = forward.set_publish(offer).await?;
+
+        assert!(answer.sdp.contains("a=ice-lite"), "sdp:\n{}", answer.sdp);
+        let candidates: Vec<&str> = answer
+            .sdp
+            .lines()
+            .filter(|line| line.starts_with("a=candidate:"))
+            .collect();
+        assert!(
+            candidates
+                .iter()
+                .any(|line| line.contains(" 203.0.113.10 ") && line.contains(" typ host")),
+            "expected mapped host candidate in:\n{}",
+            answer.sdp
+        );
+        assert!(
+            candidates.iter().all(|line| !line.contains(" 127.0.0.1 ")),
+            "expected private loopback host candidate to be replaced in:\n{}",
+            answer.sdp
+        );
+
+        offer_peer.close().await?;
+        forward.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn nat_1to1_srflx_mode_appends_srflx_candidate_when_full_ice() -> crate::result::Result<()>
+    {
+        let (offer_peer, offer) = new_offer_peer("nat-1to1-srflx").await?;
+
+        let mut ice = super::IceConfig::unmuxed(
+            vec![],
+            vec!["127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()],
+            false,
+        );
+        ice.ice_external_ips = vec!["203.0.113.10/127.0.0.1".to_string()];
+        ice.ice_external_ip_type = api::webrtc::IceExternalIpType::Srflx;
+        let forward = PeerForward::new(
+            "nat-1to1-srflx",
+            ice,
+            std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
+            api::strategy::Strategy::default(),
+            tokio::sync::broadcast::channel(4).0,
+        );
+        let (answer, _session) = forward.set_publish(offer).await?;
+
+        assert!(!answer.sdp.contains("a=ice-lite"), "sdp:\n{}", answer.sdp);
+        let candidates: Vec<&str> = answer
+            .sdp
+            .lines()
+            .filter(|line| line.starts_with("a=candidate:"))
+            .collect();
+        assert!(
+            candidates
+                .iter()
+                .any(|line| line.contains(" 127.0.0.1 ") && line.contains(" typ host")),
+            "expected local host candidate to remain in:\n{}",
+            answer.sdp
+        );
+        assert!(
+            candidates.iter().any(|line| line.contains(" 203.0.113.10 ")
+                && line.contains(" typ srflx")
+                && line.contains(" raddr 127.0.0.1 ")),
+            "expected mapped srflx candidate in:\n{}",
+            answer.sdp
+        );
+
+        offer_peer.close().await?;
+        forward.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn nat_1to1_host_mode_maps_udp_and_tcp_mux_candidates() -> crate::result::Result<()> {
+        use webrtc::peer_connection::transport::tcp_mux::TcpMux as _;
+        use webrtc::peer_connection::transport::udp_mux::UdpMux as _;
+
+        let crypto = webrtc::peer_connection::crypto::default_provider().unwrap();
+        let udp_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let udp_mux = webrtc::peer_connection::transport::udp_mux::UdpMuxDefault::new(
+            webrtc::runtime::default_runtime().unwrap(),
+            udp_socket,
+            crypto.clone(),
+        )
+        .unwrap();
+        let udp_mux_port = udp_mux.local_addr().unwrap().port();
+
+        let tcp_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp_mux = webrtc::peer_connection::transport::tcp_mux::TcpMuxDefault::new(
+            webrtc::runtime::default_runtime().unwrap(),
+            tcp_listener,
+        )
+        .unwrap();
+        let tcp_mux_port = tcp_mux.local_addr().unwrap().port();
+
+        let mut ice = super::IceConfig::unmuxed(vec![], vec![], true);
+        ice.udp_mux = Some(
+            udp_mux as std::sync::Arc<dyn webrtc::peer_connection::transport::udp_mux::UdpMux>,
+        );
+        ice.tcp_mux = Some(
+            tcp_mux as std::sync::Arc<dyn webrtc::peer_connection::transport::tcp_mux::TcpMux>,
+        );
+        ice.crypto_provider = Some(crypto);
+        ice.ice_external_ips = vec!["203.0.113.10/127.0.0.1".to_string()];
+        ice.ice_external_ip_type = api::webrtc::IceExternalIpType::Host;
+
+        let forward = PeerForward::new(
+            "nat-1to1-mux",
+            ice,
+            std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
+            api::strategy::Strategy::default(),
+            tokio::sync::broadcast::channel(4).0,
+        );
+        let (offer_peer, offer) = new_offer_peer("nat-1to1-mux").await?;
+        let (answer, _session) = forward.set_publish(offer).await?;
+
+        assert!(answer.sdp.contains("a=ice-lite"), "sdp:\n{}", answer.sdp);
+        let candidates: Vec<&str> = answer
+            .sdp
+            .lines()
+            .filter(|line| line.starts_with("a=candidate:"))
+            .collect();
+        assert!(
+            candidates
+                .iter()
+                .any(|line| line.contains(&format!(" 203.0.113.10 {udp_mux_port} typ host"))),
+            "expected UDP mux host candidate mapped to external IP on port {udp_mux_port} in:\n{}",
+            answer.sdp
+        );
+        assert!(
+            candidates.iter().any(
+                |line| line.contains(&format!(" 203.0.113.10 {tcp_mux_port} "))
+                    && line.contains(" typ host")
+                    && line.contains("tcptype passive")
+            ),
+            "expected passive ICE-TCP mux candidate mapped to external IP on port {tcp_mux_port} in:\n{}",
+            answer.sdp
+        );
+        assert!(
+            candidates.iter().all(|line| !line.contains(" 127.0.0.1 ")),
+            "expected all local loopback host candidates to be replaced in:\n{}",
+            answer.sdp
+        );
+
+        offer_peer.close().await?;
+        forward.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn nat_1to1_srflx_mode_leaves_tcp_host_candidates_unmapped() -> crate::result::Result<()>
+    {
+        let mut ice = super::IceConfig::unmuxed(
+            vec![],
+            vec!["127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()],
+            false,
+        );
+        ice.ice_tcp_addrs = vec!["127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()];
+        ice.ice_external_ips = vec!["203.0.113.10/127.0.0.1".to_string()];
+        ice.ice_external_ip_type = api::webrtc::IceExternalIpType::Srflx;
+        let forward = PeerForward::new(
+            "nat-1to1-srflx-tcp",
+            ice,
+            std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
+            api::strategy::Strategy::default(),
+            tokio::sync::broadcast::channel(4).0,
+        );
+        let (offer_peer, offer) = new_offer_peer("nat-1to1-srflx-tcp").await?;
+        let (answer, _session) = forward.set_publish(offer).await?;
+
+        let candidates: Vec<&str> = answer
+            .sdp
+            .lines()
+            .filter(|line| line.starts_with("a=candidate:"))
+            .collect();
+        assert!(
+            candidates.iter().any(|line| line.contains(" udp ")
+                && line.contains(" 127.0.0.1 ")
+                && line.contains(" typ host")),
+            "expected local UDP host candidate to remain in srflx mode:\n{}",
+            answer.sdp
+        );
+        assert!(
+            candidates.iter().any(|line| line.contains(" udp ")
+                && line.contains(" 203.0.113.10 ")
+                && line.contains(" typ srflx")),
+            "expected mapped UDP srflx candidate in:\n{}",
+            answer.sdp
+        );
+        assert!(
+            candidates.iter().any(|line| line.contains(" tcp ")
+                && line.contains(" 127.0.0.1 ")
+                && line.contains(" typ host")),
+            "expected passive TCP host candidate to remain unmapped in:\n{}",
+            answer.sdp
+        );
+        assert!(
+            candidates
+                .iter()
+                .all(|line| !(line.contains(" tcp ") && line.contains(" typ srflx"))),
+            "srflx 1:1 NAT mapping must not emit TCP srflx candidates:\n{}",
+            answer.sdp
+        );
+
+        offer_peer.close().await?;
+        forward.close().await?;
+        Ok(())
+    }
+
+    #[cfg(feature = "cascade")]
+    #[tokio::test]
+    async fn nat_1to1_applies_to_outgoing_cascade_direction() -> crate::result::Result<()> {
+        let mut ice = super::IceConfig::unmuxed(
+            vec![],
+            vec!["127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()],
+            true,
+        );
+        ice.ice_external_ips = vec!["203.0.113.10/127.0.0.1".to_string()];
+        ice.ice_external_ip_type = api::webrtc::IceExternalIpType::Host;
+        let forward = PeerForward::new(
+            "nat-1to1-outgoing",
+            ice,
+            std::sync::Arc::new(crate::stream::cable::CableHub::bare()),
+            api::strategy::Strategy::default(),
+            tokio::sync::broadcast::channel(4).0,
+        );
+
+        let assert_mapped_offer = |sdp: &str| {
+            let candidates: Vec<&str> = sdp
+                .lines()
+                .filter(|line| line.starts_with("a=candidate:"))
+                .collect();
+            assert!(
+                candidates
+                    .iter()
+                    .any(|line| line.contains(" 203.0.113.10 ") && line.contains(" typ host")),
+                "expected outgoing cascade offer to advertise mapped host candidate in:\n{sdp}"
+            );
+            assert!(
+                candidates.iter().all(|line| !line.contains(" 127.0.0.1 ")),
+                "expected outgoing cascade offer local host candidate to be replaced in:\n{sdp}"
+            );
+        };
+
+        let prepared_publish = forward.prepare_outgoing_publish().await?;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            prepared_publish.gather_complete.notified(),
+        )
+        .await
+        .expect("outgoing publish ICE gathering timed out");
+        let publish_sdp = prepared_publish.local_offer_sdp().await?;
+        prepared_publish.abort().await;
+        assert_mapped_offer(&publish_sdp);
+
+        let prepared_subscribe = forward.prepare_outgoing_subscribe().await?;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            prepared_subscribe.gather_complete.notified(),
+        )
+        .await
+        .expect("outgoing subscribe ICE gathering timed out");
+        let subscribe_sdp = prepared_subscribe.local_offer_sdp().await?;
+        prepared_subscribe.abort().await;
+        assert_mapped_offer(&subscribe_sdp);
+
+        forward.close().await?;
+        Ok(())
     }
 }

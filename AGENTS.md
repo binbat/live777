@@ -249,6 +249,25 @@ clients via Link headers).
   sources and cascade peers derive ephemeral `:0` binds per protocol so they
   never collide with a server mux or with other hops between the same nodes.
 
+`[webrtc] ice_external_ips` (`<external-ip>` or `<external-ip>/<local-ip>`,
+without mixing wildcard and explicit mappings within the same IP family) and
+`[webrtc] ice_external_ip_type` configure 1:1 NAT candidate mapping via `rtc`'s
+native `SettingEngineBuilder::with_nat_1to1_ips` (no SDP rewriting): `"host"`
+(default) replaces matching `typ host` candidates across UDP and passive
+ICE-TCP (works with `ice_lite = true`), while `"srflx"` keeps local `typ host`
+and appends UDP `typ srflx` candidates (requires `ice_lite = false` and UDP in
+`ice_addrs`).
+
+The mapping applies to `IceDirection::Server` (WHIP/WHEP listener sessions),
+`IceDirection::Outgoing` (`prepare_outgoing_publish` WHIP push /
+`prepare_outgoing_subscribe` WHEP pull cascade legs), and configured `whep://`
+sources through `WhepPeerOptions`. In `"host"` mode the
+replacement applies to every matching local IP (including `127.0.0.1` and
+other interfaces under wildcard `<external-ip>`), so internal cascade peers or
+loopback clients must hairpin via NAT unless `<external-ip>/<local-ip>` narrows
+the mapping or `"srflx"` keeps local `typ host` candidates alongside the mapped
+ones.
+
 ## Code Organization
 
 - Rust crate source lives in `src/` or `<crate>/src/`.

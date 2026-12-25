@@ -28,6 +28,20 @@ pub struct IceClientAddrs {
     pub tcp: Vec<SocketAddr>,
 }
 
+/// Candidate type emitted for `[webrtc] ice_external_ips` entries via
+/// `SettingEngineBuilder::with_nat_1to1_ips`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IceExternalIpType {
+    /// Replace matching local `typ host` candidate addresses with external
+    /// `typ host` addresses (UDP and passive ICE-TCP; works with `ice_lite = true`).
+    #[default]
+    Host,
+    /// Keep local `typ host` candidates and advertise external IPs as
+    /// `typ srflx` on UDP candidates (requires `ice_lite = false` and UDP ICE).
+    Srflx,
+}
+
 impl IceClientAddrs {
     pub fn is_empty(&self) -> bool {
         self.udp.is_empty() && self.tcp.is_empty()
@@ -197,6 +211,115 @@ pub fn validate_webrtc_ice_addrs(configured: &[String]) -> Result<(), String> {
     classify_protocol_endpoints(&partitioned.udp, "UDP")?;
     classify_protocol_endpoints(&partitioned.tcp, "TCP")?;
     Ok(())
+}
+
+/// Whether `[webrtc] ice_addrs` enables a UDP transport (empty config defaults
+/// to `udp://auto`).
+pub fn webrtc_ice_addrs_has_udp(configured: &[String]) -> Result<bool, String> {
+    let partitioned = partition_ice_tokens(configured)?;
+    Ok(partitioned.total_tokens == 0 || !partitioned.udp.is_empty())
+}
+
+/// Validate and canonicalize `[webrtc] ice_external_ips` entries formatted as
+/// `<external-ip>` or `<external-ip>/<local-ip>`, matching the invariants of
+/// `rtc-ice`'s `ExternalIpMapper::new`. Exact duplicate mappings are removed
+/// while preserving insertion order.
+pub fn normalize_webrtc_ice_external_ips(entries: &[String]) -> Result<Vec<String>, String> {
+    #[derive(Default)]
+    struct FamilyState {
+        sole: Option<IpAddr>,
+        explicit: std::collections::HashMap<IpAddr, IpAddr>,
+    }
+
+    let mut ipv4 = FamilyState::default();
+    let mut ipv6 = FamilyState::default();
+    let mut normalized = Vec::with_capacity(entries.len());
+
+    for raw in entries {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("entries must not be empty".to_string());
+        }
+        let mut parts = trimmed.split('/');
+        let ext_raw = parts.next().unwrap_or("").trim();
+        let local_raw = parts.next().map(str::trim);
+        if parts.next().is_some() {
+            return Err(format!(
+                "invalid entry '{trimmed}': expected <external-ip> or <external-ip>/<local-ip>"
+            ));
+        }
+        let external: IpAddr = ext_raw
+            .parse()
+            .map_err(|e| format!("invalid external IP '{ext_raw}': {e}"))?;
+        if external.is_unspecified() || external.is_multicast() {
+            return Err(format!(
+                "external IP '{external}' must not be unspecified or multicast"
+            ));
+        }
+        let local = match local_raw {
+            Some("") => {
+                return Err(format!(
+                    "invalid entry '{trimmed}': missing local IP after '/'"
+                ));
+            }
+            Some(val) => {
+                let ip: IpAddr = val
+                    .parse()
+                    .map_err(|e| format!("invalid local IP '{val}': {e}"))?;
+                if ip.is_unspecified() || ip.is_multicast() {
+                    return Err(format!(
+                        "local IP '{ip}' must not be unspecified or multicast"
+                    ));
+                }
+                if ip.is_ipv4() != external.is_ipv4() {
+                    return Err(format!(
+                        "invalid entry '{trimmed}': external and local IPs must share the same address family"
+                    ));
+                }
+                Some(ip)
+            }
+            None => None,
+        };
+
+        let state = if external.is_ipv4() {
+            &mut ipv4
+        } else {
+            &mut ipv6
+        };
+        match local {
+            None => {
+                if state.sole == Some(external) {
+                    continue;
+                }
+                if state.sole.is_some() || !state.explicit.is_empty() {
+                    return Err(format!(
+                        "invalid entry '{trimmed}': wildcard and multiple/explicit mappings cannot be combined within the same IP family"
+                    ));
+                }
+                state.sole = Some(external);
+                normalized.push(external.to_string());
+            }
+            Some(loc) => {
+                if state.sole.is_some() {
+                    return Err(format!(
+                        "invalid entry '{trimmed}': wildcard and explicit <external-ip>/<local-ip> mappings cannot be combined within the same IP family"
+                    ));
+                }
+                if let Some(&prev) = state.explicit.get(&loc) {
+                    if prev == external {
+                        continue;
+                    }
+                    return Err(format!(
+                        "invalid entry '{trimmed}': local IP '{loc}' is already mapped to '{prev}'"
+                    ));
+                }
+                state.explicit.insert(loc, external);
+                normalized.push(format!("{external}/{loc}"));
+            }
+        }
+    }
+
+    Ok(normalized)
 }
 
 pub fn validate_webrtc_ice_client_addr_arg(raw: &str) -> Result<(), String> {
@@ -558,6 +681,79 @@ mod tests {
             out.tcp
                 .iter()
                 .all(|a| a.port() == 0 && !a.ip().is_unspecified())
+        );
+    }
+
+    #[test]
+    fn normalize_ice_external_ips_accepts_valid_wildcards_explicit_pairs_and_dedups() {
+        let wildcards = normalize_webrtc_ice_external_ips(&[
+            " 203.0.113.10 ".to_string(),
+            "203.0.113.10".to_string(),
+            "2001:0db8::0010".to_string(),
+            "2001:db8::10".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(wildcards, vec!["203.0.113.10", "2001:db8::10"]);
+
+        let explicit = normalize_webrtc_ice_external_ips(&[
+            " 1.1.1.1 / 10.6.0.4 ".to_string(),
+            "2.2.2.2/10.6.0.5".to_string(),
+            "1.1.1.1/10.6.0.4".to_string(),
+            "2001:0db8::1/fd00::1".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(
+            explicit,
+            vec![
+                "1.1.1.1/10.6.0.4",
+                "2.2.2.2/10.6.0.5",
+                "2001:db8::1/fd00::1"
+            ]
+        );
+    }
+
+    #[test]
+    fn normalize_ice_external_ips_rejects_invalid_and_conflicting_entries() {
+        for bad in [
+            vec!["".to_string()],
+            vec!["not-an-ip".to_string()],
+            vec!["203.0.113.10/".to_string()],
+            vec!["203.0.113.10/10.0.0.1/extra".to_string()],
+            vec!["0.0.0.0".to_string()],
+            vec!["::".to_string()],
+            vec!["224.0.0.1".to_string()],
+            vec!["1.1.1.1/::1".to_string()],
+            vec!["1.1.1.1".to_string(), "2.2.2.2".to_string()],
+            vec!["1.1.1.1".to_string(), "2.2.2.2/10.0.0.1".to_string()],
+            vec![
+                "1.1.1.1/10.0.0.1".to_string(),
+                "2.2.2.2/10.0.0.1".to_string(),
+            ],
+        ] {
+            assert!(
+                normalize_webrtc_ice_external_ips(&bad).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn webrtc_ice_addrs_has_udp_detects_tcp_only() {
+        assert_eq!(webrtc_ice_addrs_has_udp(&[]), Ok(true));
+        assert_eq!(
+            webrtc_ice_addrs_has_udp(&["udp://auto".to_string()]),
+            Ok(true)
+        );
+        assert_eq!(
+            webrtc_ice_addrs_has_udp(&[
+                "udp://0.0.0.0:8189".to_string(),
+                "tcp://0.0.0.0:8189".to_string(),
+            ]),
+            Ok(true)
+        );
+        assert_eq!(
+            webrtc_ice_addrs_has_udp(&["tcp://0.0.0.0:8189".to_string()]),
+            Ok(false)
         );
     }
 }

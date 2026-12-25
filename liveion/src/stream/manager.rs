@@ -802,6 +802,10 @@ impl Manager {
             ice_servers: self.config.ice_servers.clone(),
             #[cfg(feature = "source-whep")]
             ice_addrs: self.config.outgoing_ice_addrs.clone(),
+            #[cfg(feature = "source-whep")]
+            ice_external_ips: self.config.ice_external_ips.clone(),
+            #[cfg(feature = "source-whep")]
+            ice_external_ip_type: self.config.ice_external_ip_type,
         }
     }
 
@@ -823,6 +827,8 @@ impl Manager {
                 tcp_mux: self.tcp_mux.clone(),
                 crypto_provider: self.crypto_provider.clone(),
                 ice_lite: self.config.ice_lite,
+                ice_external_ips: self.config.ice_external_ips.clone(),
+                ice_external_ip_type: self.config.ice_external_ip_type,
             },
             cables,
             strategy,

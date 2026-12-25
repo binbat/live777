@@ -23,6 +23,8 @@ pub struct ManagerConfig {
     #[cfg_attr(not(feature = "source"), allow(dead_code))]
     pub outgoing_ice_addrs: api::webrtc::IceClientAddrs,
     pub ice_lite: bool,
+    pub ice_external_ips: Vec<String>,
+    pub ice_external_ip_type: api::webrtc::IceExternalIpType,
     pub stream: crate::config::StreamConfig,
     /// Global strategy (used directly and merged with per-stream overrides).
     pub strategy: api::strategy::Strategy,
@@ -34,6 +36,9 @@ impl ManagerConfig {
         let transports = api::webrtc::resolve_webrtc_ice_transports(&cfg.webrtc.ice_addrs)
             .unwrap_or_else(|e| panic!("Invalid webrtc.ice_addrs configuration: {e}"));
         let outgoing_ice_addrs = api::webrtc::outgoing_ice_addrs(&transports);
+        let ice_external_ips =
+            api::webrtc::normalize_webrtc_ice_external_ips(&cfg.webrtc.ice_external_ips)
+                .unwrap_or_else(|e| panic!("Invalid webrtc.ice_external_ips configuration: {e}"));
         let (ice_udp_addrs, ice_udp_mux) = match transports.udp {
             api::webrtc::IceTransportAddrs::Disabled => (Vec::new(), None),
             api::webrtc::IceTransportAddrs::PerConnection(addrs) => (addrs, None),
@@ -52,6 +57,8 @@ impl ManagerConfig {
             ice_tcp_mux,
             outgoing_ice_addrs,
             ice_lite: cfg.webrtc.ice_lite,
+            ice_external_ips,
+            ice_external_ip_type: cfg.webrtc.ice_external_ip_type,
             stream: cfg.stream,
             strategy: cfg.strategy,
         }
