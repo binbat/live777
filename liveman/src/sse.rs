@@ -123,6 +123,7 @@ pub async fn subscribe_streams(
                                                             }
                                                         }
                                                         Err(e) => {
+                                                            storage.node_invalidate_snapshot(&alias);
                                                             warn!(alias, error = ?e, data = %data_buf, "sse parse failed");
                                                         }
                                                     }

@@ -147,6 +147,7 @@ async fn finish_proxy_session(
     }
     let public_prefix = state.config.http.public_path_prefix();
     let location = session_location_of(&mut res, &public_prefix, op);
+    rewrite_whep_layer_links(res.headers_mut(), &public_prefix);
     record_session_location(state, location.clone(), stream, &server.alias, op).await?;
     if let Err(error) = extra_ice(res.headers_mut(), state.config.extra_ice.clone()).await {
         if let Some(location) = location.as_deref() {
@@ -238,12 +239,69 @@ fn advertised_session_location(public_prefix: &str, session_path: &str) -> Strin
     format!("{prefix}/{}", session_path.trim_start_matches('/'))
 }
 
+const WHEP_LAYER_REL: &str = "urn:ietf:params:whep:ext:core:layer";
+
+fn rewrite_whep_layer_links(headers: &mut http::HeaderMap, public_prefix: &str) {
+    let prefix = public_prefix.trim_end_matches('/');
+    if prefix.is_empty() {
+        return;
+    }
+    let existing: Vec<HeaderValue> = headers.get_all(header::LINK).iter().cloned().collect();
+    let has_layer_link = existing.iter().any(|value| {
+        value
+            .to_str()
+            .is_ok_and(|text| text.contains(WHEP_LAYER_REL))
+    });
+    if !has_layer_link {
+        return;
+    }
+    let already_prefixed = format!("{prefix}/");
+    headers.remove(header::LINK);
+    for value in existing {
+        let rewritten = value
+            .to_str()
+            .ok()
+            .filter(|text| text.contains(WHEP_LAYER_REL))
+            .and_then(|text| {
+                let trimmed = text.trim_start();
+                let (uri_part, rest) = trimmed.strip_prefix('<')?.split_once('>')?;
+                if !uri_part.starts_with('/') || uri_part.starts_with(&already_prefixed) {
+                    return None;
+                }
+                let updated = format!(
+                    "<{}>{}",
+                    advertised_session_location(prefix, uri_part),
+                    rest
+                );
+                HeaderValue::from_str(&updated).ok()
+            });
+        headers.append(header::LINK, rewritten.unwrap_or(value));
+    }
+}
+
+fn is_ice_server_link(value: &HeaderValue) -> bool {
+    let Ok(text) = value.to_str() else {
+        return false;
+    };
+    let lower = text.to_ascii_lowercase();
+    lower.contains("rel=\"ice-server\"") || lower.contains("rel=ice-server")
+}
+
 async fn extra_ice(
     headers: &mut reqwest::header::HeaderMap,
     cfg: crate::config::ExtraIce,
 ) -> Result<()> {
     if cfg.override_upstream_ice_servers {
+        let preserved: Vec<HeaderValue> = headers
+            .get_all(header::LINK)
+            .iter()
+            .filter(|value| !is_ice_server_link(value))
+            .cloned()
+            .collect();
         headers.remove(header::LINK);
+        for value in preserved {
+            headers.append(header::LINK, value);
+        }
     }
 
     if !cfg.ice_servers.is_empty() {
@@ -848,6 +906,49 @@ mod tests {
             maximum_idle_node(state, servers, "cam".into(), false)
                 .await
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn whep_layer_link_keeps_public_prefix_and_survives_ice_override() {
+        let mut headers = http::HeaderMap::new();
+        headers.append(
+            header::LINK,
+            HeaderValue::from_static("<stun:old.example:3478>; rel=\"ice-server\""),
+        );
+        headers.append(
+            header::LINK,
+            HeaderValue::from_static(
+                "</session/room/s1/layer>; rel=\"urn:ietf:params:whep:ext:core:layer\"",
+            ),
+        );
+
+        rewrite_whep_layer_links(&mut headers, "/liveman");
+        // Calling twice must be idempotent.
+        rewrite_whep_layer_links(&mut headers, "/liveman");
+
+        let cfg = crate::config::ExtraIce {
+            override_upstream_ice_servers: true,
+            ice_servers: vec![iceserver::IceServer {
+                urls: vec!["stun:new.example:3478".into()],
+                ..Default::default()
+            }],
+            coturn: None,
+            cloudflare: None,
+        };
+        extra_ice(&mut headers, cfg).await.unwrap();
+
+        let links: Vec<&str> = headers
+            .get_all(header::LINK)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert_eq!(
+            links,
+            vec![
+                "</liveman/session/room/s1/layer>; rel=\"urn:ietf:params:whep:ext:core:layer\"",
+                "<stun:new.example:3478>; rel=\"ice-server\"",
+            ]
         );
     }
 }

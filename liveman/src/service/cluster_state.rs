@@ -486,6 +486,43 @@ impl ClusterState {
             .rows_affected)
     }
 
+    pub async fn session_nodes_for_stream(&self, stream: &str) -> Result<Vec<String>> {
+        let rows = cluster_session_route::Entity::find()
+            .filter(cluster_session_route::Column::Stream.eq(stream))
+            .all(&self.db)
+            .await?;
+        let aliases: std::collections::BTreeSet<String> =
+            rows.into_iter().map(|row| row.node_alias).collect();
+        Ok(aliases.into_iter().collect())
+    }
+
+    pub async fn remove_sessions_for_stream_on_node(
+        &self,
+        stream: &str,
+        node_alias: &str,
+    ) -> Result<u64> {
+        Ok(cluster_session_route::Entity::delete_many()
+            .filter(cluster_session_route::Column::Stream.eq(stream))
+            .filter(cluster_session_route::Column::NodeAlias.eq(node_alias))
+            .exec(&self.db)
+            .await?
+            .rows_affected)
+    }
+
+    pub async fn has_absent_node_sessions(
+        &self,
+        alias: &str,
+        active_paths: &HashSet<String>,
+    ) -> Result<bool> {
+        let rows = cluster_session_route::Entity::find()
+            .filter(cluster_session_route::Column::NodeAlias.eq(alias))
+            .all(&self.db)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .any(|row| !active_paths.contains(&row.session_path)))
+    }
+
     /// Remove routes owned by `alias` that are absent from its authoritative
     /// node snapshot. The cutoff protects routes created after the snapshot
     /// was taken from being mistaken for stale state.
@@ -1828,6 +1865,39 @@ mod tests {
                 .unwrap()
                 .and_then(|route| route.owner),
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn has_absent_node_sessions_detects_orphaned_route_before_cutoff_advances() {
+        let state = state().await;
+        state
+            .put_session("/session/room/s1", "node-a", "room")
+            .await
+            .unwrap();
+        state
+            .put_session("/session/room/s2", "node-b", "room")
+            .await
+            .unwrap();
+
+        let active_a = HashSet::from(["/session/room/s1".to_string()]);
+        assert!(
+            !state
+                .has_absent_node_sessions("node-a", &active_a)
+                .await
+                .unwrap()
+        );
+        assert!(
+            state
+                .has_absent_node_sessions("node-a", &HashSet::new())
+                .await
+                .unwrap()
+        );
+        assert!(
+            !state
+                .has_absent_node_sessions("node-c", &HashSet::new())
+                .await
+                .unwrap()
         );
     }
 }

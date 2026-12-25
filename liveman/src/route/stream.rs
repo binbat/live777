@@ -299,26 +299,98 @@ pub async fn destroy(
         .await?;
     state.storage.cascade_intent_remove(&stream_id);
 
-    let map_server_stream = get_map_server_stream(state.storage.info_raw_all().await.unwrap());
+    let mut aliases = std::collections::BTreeSet::new();
+    let map_server_stream = get_map_server_stream(state.storage.info_raw_all().await?);
+    for key in map_server_stream.keys() {
+        if let Some((alias, id)) = key.split_once(':')
+            && id == stream_id
+        {
+            aliases.insert(alias.to_string());
+        }
+    }
+    if let Some(indexed) = state.storage.stream_all().await.remove(&stream_id) {
+        aliases.extend(indexed);
+    }
+    aliases.extend(state.cluster.session_nodes_for_stream(&stream_id).await?);
 
-    let servers = state.storage.get_cluster();
-    for server in servers.into_iter() {
-        if let Some(stream) = map_server_stream.get(&format!("{}:{}", server.alias, stream_id)) {
+    let map_nodes = state.storage.get_map_nodes();
+    let map_server = state.storage.get_map_server();
+    let mut conflict: Option<(StatusCode, String)> = None;
+    let mut proxy_failed = false;
+
+    for alias in aliases {
+        let Some(server) = map_server
+            .get(&alias)
+            .filter(|_| map_nodes.get(&alias).is_some_and(|node| node.online))
+            .cloned()
+        else {
             state
-                .client
-                .delete(format!(
-                    "{}{}",
-                    server.url.trim_end_matches('/'),
-                    api::path::streams(&stream.id)
-                ))
-                .header(header::AUTHORIZATION, format!("Bearer {}", server.token))
-                .send()
+                .cluster
+                .remove_sessions_for_stream_on_node(&stream_id, &alias)
                 .await?;
+            let _ = state.storage.stream_remove(&stream_id, &alias).await;
+            state
+                .storage
+                .pending_subs_remove_for_stream_on_node(&alias, &stream_id);
+            continue;
+        };
+        let mut req = state.client.delete(format!(
+            "{}{}",
+            server.url.trim_end_matches('/'),
+            api::path::streams(&stream_id)
+        ));
+        if !server.token.is_empty() {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {}", server.token));
+        }
+        match req.send().await {
+            Ok(resp) if resp.status().is_success() || resp.status() == StatusCode::NOT_FOUND => {
+                state
+                    .cluster
+                    .remove_sessions_for_stream_on_node(&stream_id, &alias)
+                    .await?;
+                let _ = state.storage.stream_remove(&stream_id, &alias).await;
+                state
+                    .storage
+                    .pending_subs_remove_for_stream_on_node(&alias, &stream_id);
+            }
+            Ok(resp) if resp.status() == StatusCode::CONFLICT => {
+                let body = resp.text().await.unwrap_or_default();
+                if conflict.is_none() {
+                    conflict = Some((StatusCode::CONFLICT, body));
+                }
+            }
+            Ok(resp) => {
+                warn!(
+                    alias = %alias,
+                    stream = %stream_id,
+                    status = %resp.status(),
+                    "failed to delete stream on node"
+                );
+                proxy_failed = true;
+            }
+            Err(error) => {
+                warn!(
+                    alias = %alias,
+                    stream = %stream_id,
+                    ?error,
+                    "failed to send stream delete to node"
+                );
+                proxy_failed = true;
+            }
         }
     }
 
-    state.cluster.remove_sessions_for_stream(&stream_id).await?;
-    state.storage.pending_subs_remove_for_stream(&stream_id);
+    if let Some((status, body)) = conflict {
+        let message = if body.is_empty() {
+            "stream is provisioned".to_string()
+        } else {
+            body
+        };
+        return Err(AppError::UpstreamError(status, message));
+    }
+    if proxy_failed {
+        return Err(AppError::RequestProxyError);
+    }
 
     Ok(Response::builder()
         .status(StatusCode::NO_CONTENT)
@@ -415,5 +487,186 @@ mod tests {
         );
         assert_eq!(storage.pending_sub_count("source", "stream-a"), 0);
         assert_eq!(storage.pending_sub_count("source", "stream-b"), 1);
+    }
+
+    #[tokio::test]
+    async fn destroy_preserves_routes_on_conflict_and_deletes_eager_unindexed_stream() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let prov_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let prov_addr = prov_listener.local_addr().unwrap();
+        let prov_server = tokio::spawn(async move {
+            axum::serve(
+                prov_listener,
+                axum::Router::new().route(
+                    "/api/streams/room",
+                    axum::routing::delete(|| async {
+                        (StatusCode::CONFLICT, "stream is provisioned")
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+
+        let eager_deleted = Arc::new(AtomicUsize::new(0));
+        let eager_deleted_handler = eager_deleted.clone();
+        let eager_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let eager_addr = eager_listener.local_addr().unwrap();
+        let eager_server = tokio::spawn(async move {
+            axum::serve(
+                eager_listener,
+                axum::Router::new().route(
+                    "/api/streams/room",
+                    axum::routing::delete(move || {
+                        let deleted = eager_deleted_handler.clone();
+                        async move {
+                            deleted.fetch_add(1, Ordering::SeqCst);
+                            StatusCode::NO_CONTENT
+                        }
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+
+        let mut config = crate::config::Config::default();
+        config.database.url = "sqlite::memory:".into();
+        config.database.max_connections = 1;
+        let database = crate::service::database::DatabaseService::new(&config.database)
+            .await
+            .unwrap();
+        let cluster = crate::service::cluster_state::ClusterState::new(database.connection.clone());
+        cluster
+            .put_session("/session/room/p1", "prov", "room")
+            .await
+            .unwrap();
+        cluster
+            .put_session("/session/room/e1", "eager", "room")
+            .await
+            .unwrap();
+        cluster
+            .put_session("/session/room/o1", "offline", "room")
+            .await
+            .unwrap();
+
+        let storage = crate::store::Storage::new(reqwest::Client::new());
+        for (alias, url, online) in [
+            ("prov", format!("http://{prov_addr}"), true),
+            ("eager", format!("http://{eager_addr}"), true),
+            ("offline", "http://127.0.0.1:9".into(), false),
+        ] {
+            let mut node = crate::store::Node::new(
+                "node-token".into(),
+                crate::store::NodeKind::Static,
+                url,
+                crate::config::UpdateMode::Sse,
+            );
+            node.online = online;
+            storage
+                .get_map_nodes_mut()
+                .write()
+                .unwrap()
+                .insert(alias.into(), node);
+        }
+
+        let room_snapshot = Stream {
+            id: "room".into(),
+            created_at: 1,
+            publish: api::response::PubSub {
+                leave_at: 0,
+                sessions: vec![],
+            },
+            subscribe: api::response::PubSub {
+                leave_at: 0,
+                sessions: vec![],
+            },
+            codecs: vec![],
+            provisioned: true,
+            on_demand: false,
+            stats: Default::default(),
+            stats_scope: Default::default(),
+            cables: vec![],
+        };
+        storage
+            .update_snapshot("prov", vec![room_snapshot.clone()])
+            .await
+            .unwrap();
+        storage
+            .update_snapshot("offline", vec![room_snapshot])
+            .await
+            .unwrap();
+        storage
+            .stream_put("room".into(), "eager".into())
+            .await
+            .unwrap();
+        storage.pending_sub_add("/session/room/p1".into(), "prov".into(), "room".into());
+        storage.pending_sub_add("/session/room/e1".into(), "eager".into(), "room".into());
+
+        #[cfg(feature = "usage")]
+        let usage = crate::usage::Meter::open(&config.usage, database.connection.clone())
+            .await
+            .unwrap();
+        let state = crate::AppState {
+            #[cfg(feature = "usage")]
+            usage,
+            config,
+            client: reqwest::Client::new(),
+            storage: storage.clone(),
+            cluster: cluster.clone(),
+            database,
+            cancel: tokio_util::sync::CancellationToken::new(),
+            whep_locks: crate::WhepAdmissionLocks::default(),
+            #[cfg(feature = "recorder")]
+            file_storage: None,
+        };
+
+        let err = destroy(State(state), Path("room".into()))
+            .await
+            .unwrap_err();
+        prov_server.abort();
+        eager_server.abort();
+
+        assert!(matches!(
+            err,
+            AppError::UpstreamError(StatusCode::CONFLICT, _)
+        ));
+        assert_eq!(eager_deleted.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            cluster
+                .session_node_readonly("/session/room/p1")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("prov")
+        );
+        assert_eq!(storage.pending_sub_count("prov", "room"), 1);
+        assert!(
+            cluster
+                .session_node_readonly("/session/room/e1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            cluster
+                .session_node_readonly("/session/room/o1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(storage.pending_sub_count("eager", "room"), 0);
+        assert!(
+            storage
+                .clone()
+                .stream_all()
+                .await
+                .get("room")
+                .is_some_and(|aliases| aliases == &vec!["prov".to_string()])
+        );
     }
 }

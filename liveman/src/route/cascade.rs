@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use tracing::{error, info};
@@ -195,31 +195,29 @@ async fn supervise_intent(state: &AppState, intent: &mut CascadeIntent) -> Inten
                 CascadeMode::Pull => {
                     // Pull mode: the destination's outgoing pull arrives at
                     // the source as an unmarked, ordinary subscriber. Learn
-                    // the hop's source-side session id from the
-                    // destination's publish session (`cascade.session_url`)
-                    // so the cleanup spares the hop itself. If that lookup
-                    // fails transiently, skip the cleanup and leave
-                    // `subs_closed` unset so a later healthy pass retries —
-                    // running it blind would delete the hop's own source
-                    // session along with the real subscribers.
-                    if let Some(hop) =
-                        hop_session_on_source(state.client.clone(), dst.clone(), &intent.stream)
-                            .await
+                    // the hop's source-side session id and any active sibling
+                    // or superseded draining pull hops on the same source so
+                    // cleanup never kills live cascade viewers. If any active
+                    // hop's source session id cannot be resolved yet, leave
+                    // `subs_closed` unset and retry on a later healthy pass.
+                    if let Some(hops) =
+                        collect_pull_hop_sessions_on_source(state, &src, &dst, &intent.stream).await
                     {
-                        cascade_close_other_sub(
-                            state.clone(),
-                            src,
-                            intent.stream.clone(),
-                            Some(hop),
-                        )
-                        .await;
+                        cascade_close_other_sub(state.clone(), src, intent.stream.clone(), hops)
+                            .await;
                         intent.subs_closed = true;
                     }
                 }
                 // Push mode needs nothing: the source marks its own outgoing
                 // push session.
                 CascadeMode::Push => {
-                    cascade_close_other_sub(state.clone(), src, intent.stream.clone(), None).await;
+                    cascade_close_other_sub(
+                        state.clone(),
+                        src,
+                        intent.stream.clone(),
+                        HashSet::new(),
+                    )
+                    .await;
                     intent.subs_closed = true;
                 }
             }
@@ -293,25 +291,158 @@ async fn hop_session_on_source(
     server_dst: Server,
     stream: &str,
 ) -> Option<String> {
-    let url = format!("{}{}", server_dst.url, api::path::streams(""));
-    let mut req = client.get(url);
-    if !server_dst.token.is_empty() {
-        req = req.header(
-            reqwest::header::AUTHORIZATION,
-            format!("Bearer {}", server_dst.token),
-        );
-    }
-    let body = req.send().await.ok()?.text().await.ok()?;
-    let streams: Vec<api::response::Stream> = serde_json::from_str(&body).ok()?;
+    let streams = fetch_node_streams(&client, &server_dst).await?;
     let stream_info = streams.into_iter().find(|s| s.id == stream)?;
     let session_url = stream_info
         .publish
         .sessions
         .into_iter()
-        .next()?
+        .find(|session| session.state != api::response::RTCPeerConnectionState::Closed)?
         .cascade
         .and_then(|c| c.session_url)?;
     hop_session_id(&session_url).map(str::to_string)
+}
+
+async fn fetch_node_streams(
+    client: &reqwest::Client,
+    server: &Server,
+) -> Option<Vec<api::response::Stream>> {
+    let url = format!(
+        "{}{}",
+        server.url.trim_end_matches('/'),
+        api::path::streams("")
+    );
+    let mut req = client.get(url);
+    if !server.token.is_empty() {
+        req = req.header(
+            reqwest::header::AUTHORIZATION,
+            format!("Bearer {}", server.token),
+        );
+    }
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = resp.text().await.ok()?;
+    serde_json::from_str(&body).ok()
+}
+
+fn stream_has_pull_hop_from_source(
+    stream_info: &api::response::Stream,
+    src_alias: &str,
+    stream: &str,
+    map_server: &HashMap<String, Server>,
+    map_url_server: &HashMap<String, Server>,
+) -> bool {
+    stream_info.publish.sessions.iter().any(|publish| {
+        publish.state != api::response::RTCPeerConnectionState::Closed
+            && publish
+                .cascade
+                .as_ref()
+                .and_then(|cascade| cascade.source_url.as_deref())
+                .and_then(|url| {
+                    crate::tick::resolve_cascade_target(url, map_server, map_url_server)
+                })
+                .is_some_and(|(resolved_src, resolved_stream, _)| {
+                    resolved_src.alias == src_alias && resolved_stream == stream
+                })
+    })
+}
+
+async fn pull_hop_sessions_from_peer(
+    client: &reqwest::Client,
+    peer: &Server,
+    stream: &str,
+    src_alias: &str,
+    map_server: &HashMap<String, Server>,
+    map_url_server: &HashMap<String, Server>,
+) -> Option<Vec<String>> {
+    let streams = fetch_node_streams(client, peer).await?;
+    let mut session_ids = Vec::new();
+    for stream_info in streams.into_iter().filter(|s| s.id == stream) {
+        for publish in stream_info.publish.sessions {
+            if publish.state == api::response::RTCPeerConnectionState::Closed {
+                continue;
+            }
+            let Some(cascade) = publish.cascade.as_ref() else {
+                continue;
+            };
+            let resolves_to_src = cascade
+                .source_url
+                .as_deref()
+                .and_then(|url| {
+                    crate::tick::resolve_cascade_target(url, map_server, map_url_server)
+                })
+                .is_some_and(|(resolved_src, resolved_stream, _)| {
+                    resolved_src.alias == src_alias && resolved_stream == stream
+                });
+            if !resolves_to_src {
+                continue;
+            }
+            let session_url = cascade.session_url.as_deref()?;
+            session_ids.push(hop_session_id(session_url)?.to_string());
+        }
+    }
+    Some(session_ids)
+}
+
+/// Collect the source-side session IDs of `dst`'s own pull hop and any other
+/// online peer's active pull hop pulling `(src, stream)`. Returns `None` if
+/// `dst`'s own hop or any active peer hop cannot be resolved yet so cleanup
+/// defers instead of disconnecting live cascade viewers.
+async fn collect_pull_hop_sessions_on_source(
+    state: &AppState,
+    src: &Server,
+    dst: &Server,
+    stream: &str,
+) -> Option<HashSet<String>> {
+    let own_hop = hop_session_on_source(state.client.clone(), dst.clone(), stream).await?;
+    let mut hops = HashSet::from([own_hop]);
+
+    let map_server = state.storage.get_map_server();
+    let map_url_server: HashMap<String, Server> = map_server
+        .values()
+        .map(|s| (s.url.trim_end_matches('/').to_string(), s.clone()))
+        .collect();
+    let map_nodes = state.storage.get_map_nodes();
+    let all_streams = state.storage.clone().info_raw_all().await.ok()?;
+
+    for (peer_alias, streams) in all_streams {
+        if peer_alias == dst.alias || peer_alias == src.alias {
+            continue;
+        }
+        if !map_nodes.get(&peer_alias).is_some_and(|node| node.online) {
+            continue;
+        }
+        let has_snapshot_hop = streams
+            .iter()
+            .filter(|s| s.id == stream)
+            .any(|stream_info| {
+                stream_has_pull_hop_from_source(
+                    stream_info,
+                    &src.alias,
+                    stream,
+                    &map_server,
+                    &map_url_server,
+                )
+            });
+        if !has_snapshot_hop {
+            continue;
+        }
+        let peer_server = map_server.get(&peer_alias)?;
+        let peer_hops = pull_hop_sessions_from_peer(
+            &state.client,
+            peer_server,
+            stream,
+            &src.alias,
+            &map_server,
+            &map_url_server,
+        )
+        .await?;
+        hops.extend(peer_hops);
+    }
+
+    Some(hops)
 }
 
 fn hop_session_id(session_url: &str) -> Option<&str> {
@@ -322,7 +453,7 @@ async fn cascade_close_other_sub(
     mut state: AppState,
     server: Server,
     stream: String,
-    known_hop_session: Option<String>,
+    known_hop_sessions: HashSet<String>,
 ) {
     match state.storage.info_get(server.clone().alias).await {
         Ok(streams) => {
@@ -332,7 +463,7 @@ async fn cascade_close_other_sub(
                         // A hop is either self-marked by the node (push mode)
                         // or identified by liveman (pull mode, see above).
                         let is_hop = sub_info.cascade.is_some()
-                            || known_hop_session.as_deref() == Some(sub_info.id.as_str());
+                            || known_hop_sessions.contains(sub_info.id.as_str());
                         if is_hop {
                             info!("Skip. Is cascade hop: {:?}", sub_info.id);
                         } else {
@@ -427,5 +558,201 @@ mod tests {
         assert_eq!(retry_delay(2), CASCADE_RETRY_INITIAL * 2);
         assert_eq!(retry_delay(3), CASCADE_RETRY_INITIAL * 4);
         assert_eq!(retry_delay(100), CASCADE_RETRY_MAX);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn pull_close_other_sub_spares_superseded_draining_hop_and_closes_direct_viewer() {
+        use std::sync::{Arc, Mutex};
+
+        let deleted = Arc::new(Mutex::new(Vec::<String>::new()));
+        let deleted_handler = deleted.clone();
+        let src_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let src_addr = src_listener.local_addr().unwrap();
+        let src_server = tokio::spawn(async move {
+            axum::serve(
+                src_listener,
+                axum::Router::new().route(
+                    "/session/room/{session}",
+                    axum::routing::delete(
+                        move |axum::extract::Path(session): axum::extract::Path<String>| {
+                            let deleted = deleted_handler.clone();
+                            async move {
+                                deleted.lock().unwrap().push(session);
+                                http::StatusCode::NO_CONTENT
+                            }
+                        },
+                    ),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+
+        let session =
+            |id: &str, cascade: Option<api::response::CascadeInfo>| api::response::Session {
+                id: id.into(),
+                created_at: 1,
+                leave_at: 0,
+                state: api::response::RTCPeerConnectionState::Connected,
+                cascade,
+                has_data_channel: false,
+                stats: Default::default(),
+            };
+        let make_pull_stream = |pub_id: &str, hop_id: &str, viewer_id: &str| {
+            let mut subscribe_sessions = Vec::new();
+            if !viewer_id.is_empty() {
+                subscribe_sessions.push(session(viewer_id, None));
+            }
+            api::response::Stream {
+                id: "room".into(),
+                created_at: 1,
+                publish: api::response::PubSub {
+                    leave_at: 0,
+                    sessions: vec![session(
+                        pub_id,
+                        Some(api::response::CascadeInfo {
+                            source_url: Some(format!("http://{src_addr}/whep/room")),
+                            target_url: None,
+                            session_url: Some(format!("http://{src_addr}/session/room/{hop_id}")),
+                        }),
+                    )],
+                },
+                subscribe: api::response::PubSub {
+                    leave_at: 0,
+                    sessions: subscribe_sessions,
+                },
+                codecs: vec![],
+                provisioned: false,
+                on_demand: false,
+                stats: Default::default(),
+                stats_scope: Default::default(),
+                cables: vec![],
+            }
+        };
+
+        let old_streams = vec![make_pull_stream("pub-old", "hop-old", "viewer-old")];
+        let old_streams_resp = old_streams.clone();
+        let old_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let old_addr = old_listener.local_addr().unwrap();
+        let old_server = tokio::spawn(async move {
+            axum::serve(
+                old_listener,
+                axum::Router::new().route(
+                    "/api/streams/",
+                    axum::routing::get(move || {
+                        let body = old_streams_resp.clone();
+                        async move { axum::Json(body) }
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+
+        let new_streams = vec![make_pull_stream("pub-new", "hop-new", "viewer-new")];
+        let new_streams_resp = new_streams.clone();
+        let new_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let new_addr = new_listener.local_addr().unwrap();
+        let new_server = tokio::spawn(async move {
+            axum::serve(
+                new_listener,
+                axum::Router::new().route(
+                    "/api/streams/",
+                    axum::routing::get(move || {
+                        let body = new_streams_resp.clone();
+                        async move { axum::Json(body) }
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+
+        let mut config = crate::config::Config::default();
+        config.database.url = "sqlite::memory:".into();
+        config.database.max_connections = 1;
+        config.cascade.mode = CascadeMode::Pull;
+        config.cascade.close_other_sub = true;
+        let database = crate::service::database::DatabaseService::new(&config.database)
+            .await
+            .unwrap();
+        let storage = crate::store::Storage::new(reqwest::Client::new());
+        for (alias, url, accepting) in [
+            ("src", format!("http://{src_addr}"), true),
+            ("old", format!("http://{old_addr}"), false),
+            ("new", format!("http://{new_addr}"), true),
+        ] {
+            let mut node = crate::store::Node::new(
+                String::new(),
+                crate::store::NodeKind::Static,
+                url,
+                crate::config::UpdateMode::Sse,
+            );
+            node.online = true;
+            node.accepting = accepting;
+            storage
+                .get_map_nodes_mut()
+                .write()
+                .unwrap()
+                .insert(alias.into(), node);
+        }
+
+        let source_stream = api::response::Stream {
+            id: "room".into(),
+            created_at: 1,
+            publish: api::response::PubSub {
+                leave_at: 0,
+                sessions: vec![session("publisher", None)],
+            },
+            subscribe: api::response::PubSub {
+                leave_at: 0,
+                sessions: vec![
+                    session("direct-viewer", None),
+                    session("hop-old", None),
+                    session("hop-new", None),
+                ],
+            },
+            codecs: vec![],
+            provisioned: false,
+            on_demand: false,
+            stats: Default::default(),
+            stats_scope: Default::default(),
+            cables: vec![],
+        };
+        storage
+            .update_snapshot("src", vec![source_stream])
+            .await
+            .unwrap();
+        storage.update_snapshot("old", old_streams).await.unwrap();
+        storage.update_snapshot("new", new_streams).await.unwrap();
+
+        #[cfg(feature = "usage")]
+        let usage = crate::usage::Meter::open(&config.usage, database.connection.clone())
+            .await
+            .unwrap();
+        let state = crate::AppState {
+            #[cfg(feature = "usage")]
+            usage,
+            config,
+            client: reqwest::Client::new(),
+            cluster: crate::service::cluster_state::ClusterState::new(database.connection.clone()),
+            storage,
+            database,
+            cancel: tokio_util::sync::CancellationToken::new(),
+            whep_locks: crate::WhepAdmissionLocks::default(),
+            #[cfg(feature = "recorder")]
+            file_storage: None,
+        };
+
+        let mut intent = CascadeIntent::new("room".into(), "src".into(), "new".into());
+        let outcome = supervise_intent(&state, &mut intent).await;
+        src_server.abort();
+        old_server.abort();
+        new_server.abort();
+
+        assert!(matches!(outcome, IntentOutcome::Keep));
+        assert!(intent.subs_closed);
+        assert_eq!(*deleted.lock().unwrap(), vec!["direct-viewer".to_string()]);
     }
 }

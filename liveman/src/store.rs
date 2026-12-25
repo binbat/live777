@@ -586,11 +586,11 @@ impl Storage {
         pending.insert(session, (alias, stream, Instant::now()));
     }
 
-    pub fn pending_subs_remove_for_stream(&self, stream: &str) {
+    pub fn pending_subs_remove_for_stream_on_node(&self, alias: &str, stream: &str) {
         self.pending_subs
             .write()
             .unwrap()
-            .retain(|_, (_, s, _)| s != stream);
+            .retain(|_, (a, s, _)| !(a == alias && s == stream));
     }
 
     /// Unconfirmed WHEP sessions currently counted against (alias, stream).
@@ -705,6 +705,53 @@ impl Storage {
         if need_info {
             self.info_notify.notify_one();
         }
+    }
+
+    pub fn node_invalidate_snapshot(&self, alias: &str) {
+        if let Some(node) = self.list.write().unwrap().get_mut(alias) {
+            node.snapshot_received_at = None;
+        }
+    }
+
+    /// Fetch a fresh `/api/streams/` snapshot from a single online node and
+    /// apply it to storage, returning its authoritative active session paths
+    /// and new monotonic age.
+    pub async fn refresh_single_node_snapshot(
+        &self,
+        alias: &str,
+    ) -> Result<Option<(HashSet<String>, Duration)>> {
+        let (url, token) = {
+            let list = self.list.read().map_err(|e| anyhow!("{:?}", e))?;
+            let Some(node) = list.get(alias).filter(|node| node.online) else {
+                return Ok(None);
+            };
+            (node.url.clone(), node.token.clone())
+        };
+        let resp = self
+            .client
+            .get(format!(
+                "{}{}",
+                url.trim_end_matches('/'),
+                api::path::streams("")
+            ))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(anyhow!(
+                "node {} snapshot refresh returned status {}",
+                alias,
+                resp.status()
+            ));
+        }
+        let body = resp.text().await?;
+        let streams: Vec<Stream> = serde_json::from_str(&body)?;
+        self.update_snapshot(alias, streams).await?;
+        Ok(self
+            .authoritative_session_snapshots()
+            .into_iter()
+            .find(|(node_alias, _, _)| node_alias == alias)
+            .map(|(_, paths, age)| (paths, age)))
     }
 
     pub fn node_set_accepting(&self, alias: &str, accepting: bool) -> Result<Node> {
@@ -1010,6 +1057,64 @@ mod tests {
         assert_eq!(node.snapshot_received_at, Some(snapshot_received_at));
         let snapshots = storage.authoritative_session_snapshots();
         assert!(snapshots[0].2 >= Duration::from_secs(60));
+    }
+
+    #[tokio::test]
+    async fn invalidate_snapshot_and_refresh_single_node_snapshot() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_handler = hits.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                axum::Router::new().route(
+                    "/api/streams/",
+                    axum::routing::get(move || {
+                        let hits = hits_handler.clone();
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            axum::Json(Vec::<Stream>::new())
+                        }
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+
+        let storage = Storage::new(reqwest::Client::new());
+        storage.get_map_nodes_mut().write().unwrap().insert(
+            "node-a".into(),
+            Node::new(
+                "tok".into(),
+                NodeKind::Static,
+                format!("http://{addr}"),
+                UpdateMode::Sse,
+            ),
+        );
+        storage.node_set_online("node-a", true, None);
+        storage.update_snapshot("node-a", Vec::new()).await.unwrap();
+        assert_eq!(storage.authoritative_session_snapshots().len(), 1);
+
+        storage.node_invalidate_snapshot("node-a");
+        assert!(storage.authoritative_session_snapshots().is_empty());
+
+        let (paths, age) = storage
+            .refresh_single_node_snapshot("node-a")
+            .await
+            .unwrap()
+            .unwrap();
+        server.abort();
+        assert!(paths.is_empty());
+        assert!(age < Duration::from_secs(5));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(storage.authoritative_session_snapshots().len(), 1);
     }
 
     #[tokio::test]

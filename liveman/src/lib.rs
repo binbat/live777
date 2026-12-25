@@ -286,6 +286,7 @@ where
                                             }
                                         }
                                         Err(err) => {
+                                            store_xdata.node_invalidate_snapshot(&alias);
                                             tracing::warn!(?err, "failed to decode net4mqtt streams")
                                         }
                                     }
@@ -367,9 +368,30 @@ where
                         if snapshots.is_empty() {
                             continue;
                         }
-                        for (alias, active_paths, snapshot_age) in snapshots {
+                        for (alias, mut active_paths, mut snapshot_age) in snapshots {
                             if cancel.is_cancelled() {
                                 return;
+                            }
+                            if snapshot_age >= SESSION_RECONCILE_GRACE
+                                && cluster
+                                    .has_absent_node_sessions(&alias, &active_paths)
+                                    .await
+                                    .unwrap_or(false)
+                            {
+                                match storage.refresh_single_node_snapshot(&alias).await {
+                                    Ok(Some((fresh_paths, fresh_age))) => {
+                                        active_paths = fresh_paths;
+                                        snapshot_age = fresh_age;
+                                    }
+                                    Ok(None) => {}
+                                    Err(error) => {
+                                        tracing::debug!(
+                                            alias,
+                                            ?error,
+                                            "failed to confirm idle node snapshot for reconciliation"
+                                        );
+                                    }
+                                }
                             }
                             let cutoff = ClusterState::reconcile_cutoff_ms(
                                 db_now_ms,

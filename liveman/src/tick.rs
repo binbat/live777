@@ -37,10 +37,12 @@ async fn do_cascade_check(mut state: AppState) -> Result<()> {
 
     let mut map_url_server = HashMap::new();
     for s in servers.clone() {
-        map_url_server.insert(s.url.clone(), s.clone());
+        map_url_server.insert(s.url.trim_end_matches('/').to_string(), s.clone());
     }
 
     let map_server = state.storage.get_map_server();
+    let map_nodes = state.storage.get_map_nodes();
+    let node_online = |alias: &str| map_nodes.get(alias).is_some_and(|n| n.online);
     let nodes = state.storage.info_raw_all().await?;
     if nodes.is_empty() {
         return Ok(());
@@ -57,7 +59,7 @@ async fn do_cascade_check(mut state: AppState) -> Result<()> {
             .map(|streams| streams.iter().any(|s| s.id == intent.stream))
             .unwrap_or(false);
         let mut intent = intent;
-        if has_active_viewers(&nodes, &intent.dst, &intent.stream) {
+        if node_online(&intent.dst) && has_active_viewers(&nodes, &intent.dst, &intent.stream) {
             intent.idle_since = None;
         } else if intent.idle_since.is_none() {
             intent.idle_since = Some(Instant::now());
@@ -80,6 +82,9 @@ async fn do_cascade_check(mut state: AppState) -> Result<()> {
         let Some(node) = map_server.get(alias) else {
             continue;
         };
+        if !node_online(alias) {
+            continue;
+        }
         for stream_info in streams {
             // A push hop is visible on the SOURCE as a subscribe session
             // marked with the target_url. Closed entries linger in the
@@ -113,7 +118,8 @@ async fn do_cascade_check(mut state: AppState) -> Result<()> {
                 }) {
                     continue;
                 }
-                let has_viewers = has_active_viewers(&nodes, &dst.alias, &stream);
+                let has_viewers =
+                    node_online(&dst.alias) && has_active_viewers(&nodes, &dst.alias, &stream);
                 if current_intent.is_some() && has_viewers {
                     continue;
                 }
@@ -163,6 +169,10 @@ async fn do_cascade_check(mut state: AppState) -> Result<()> {
                 else {
                     continue;
                 };
+                let src_stream_present = nodes
+                    .get(&src.alias)
+                    .is_some_and(|streams| streams.iter().any(|s| s.id == stream));
+                let src_hosts = node_online(&src.alias) && src_stream_present;
                 let current_intent = state.storage.cascade_intent_get(&stream);
                 if current_intent.as_ref().is_some_and(|intent| {
                     intent.src.as_str() == src.alias.as_str()
@@ -170,7 +180,7 @@ async fn do_cascade_check(mut state: AppState) -> Result<()> {
                 }) {
                     continue;
                 }
-                let has_viewers = has_active_viewers(&nodes, alias, &stream);
+                let has_viewers = src_hosts && has_active_viewers(&nodes, alias, &stream);
                 if current_intent.is_some() && has_viewers {
                     continue;
                 }
@@ -199,11 +209,18 @@ async fn do_cascade_check(mut state: AppState) -> Result<()> {
                         Ok(_) => {}
                         Err(e) => error!("cascade session delete error: {:?}", e),
                     }
-                    // The pull hop auto-created its destination stream; reap
-                    // the leftover shell too (no-op while anything is left
-                    // on it), so it cannot keep winning WHEP routing with no
-                    // publisher.
-                    delete_stream_if_idle(&mut state, node, &stream_info.id, &publish.id).await;
+                    if !src_stream_present {
+                        // The source no longer hosts the stream: kick zombie
+                        // viewers on this superseded/untracked destination
+                        // immediately instead of stranding or re-adopting it.
+                        delete_stream(&state, node, &stream_info.id).await;
+                    } else {
+                        // The pull hop auto-created its destination stream; reap
+                        // the leftover shell too (no-op while anything is left
+                        // on it), so it cannot keep winning WHEP routing with no
+                        // publisher.
+                        delete_stream_if_idle(&mut state, node, &stream_info.id, &publish.id).await;
+                    }
                 }
             }
         }
@@ -230,7 +247,7 @@ async fn teardown_intent(state: &mut AppState, intent: &CascadeIntent, force_str
     let map_server = state.storage.get_map_server();
     let mut map_url_server = HashMap::new();
     for s in map_server.values() {
-        map_url_server.insert(s.url.clone(), s.clone());
+        map_url_server.insert(s.url.trim_end_matches('/').to_string(), s.clone());
     }
     if let Some(src) = map_server.get(&intent.src).cloned()
         && let Ok(streams) = state.storage.info_get(src.alias.clone()).await
@@ -358,7 +375,7 @@ fn has_active_viewers(nodes: &HashMap<String, Vec<Stream>>, alias: &str, stream:
 /// (`{public}/api/whip/{alias}/{stream}`), so the node is resolved by alias;
 /// direct node addresses (`{node}/whip/{stream}`, `{node}/whep/{stream}`)
 /// are resolved by origin.
-fn resolve_cascade_target(
+pub(crate) fn resolve_cascade_target(
     target_url: &str,
     map_server: &HashMap<String, Server>,
     map_url_server: &HashMap<String, Server>,
@@ -393,7 +410,7 @@ fn resolve_cascade_target(
 /// `[[stream.<name>.targets]]` or operator cascades, whose own supervisors
 /// would fight any adoption or teardown here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CascadeUrlForm {
+pub(crate) enum CascadeUrlForm {
     Pinned,
     Direct,
 }
@@ -1176,6 +1193,220 @@ mod tests {
         do_cascade_check(state).await.unwrap();
         source_server.abort();
         assert_eq!(deleted.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn superseded_hops_reap_when_old_dst_offline_or_source_gone() {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let src_deleted = Arc::new(AtomicUsize::new(0));
+        let src_deleted_handler = src_deleted.clone();
+        let src_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let src_addr = src_listener.local_addr().unwrap();
+        let src_server = tokio::spawn(async move {
+            axum::serve(
+                src_listener,
+                axum::Router::new().route(
+                    "/session/room/hop-old",
+                    axum::routing::delete(move || {
+                        let deleted = src_deleted_handler.clone();
+                        async move {
+                            deleted.fetch_add(1, Ordering::SeqCst);
+                            http::StatusCode::NO_CONTENT
+                        }
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+
+        let old_calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let old_session_calls = old_calls.clone();
+        let old_stream_calls = old_calls.clone();
+        let old_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let old_addr = old_listener.local_addr().unwrap();
+        let old_server = tokio::spawn(async move {
+            axum::serve(
+                old_listener,
+                axum::Router::new()
+                    .route(
+                        "/session/room/hop-old-pull",
+                        axum::routing::delete(move || {
+                            let calls = old_session_calls.clone();
+                            async move {
+                                calls.lock().unwrap().push("session".into());
+                                http::StatusCode::NO_CONTENT
+                            }
+                        }),
+                    )
+                    .route(
+                        "/api/streams/room",
+                        axum::routing::delete(move || {
+                            let calls = old_stream_calls.clone();
+                            async move {
+                                calls.lock().unwrap().push("stream".into());
+                                http::StatusCode::NO_CONTENT
+                            }
+                        }),
+                    ),
+            )
+            .await
+            .unwrap();
+        });
+
+        let mut config = crate::config::Config::default();
+        config.database.url = "sqlite::memory:".into();
+        config.database.max_connections = 1;
+        let database = crate::service::database::DatabaseService::new(&config.database)
+            .await
+            .unwrap();
+        let storage = crate::store::Storage::new(reqwest::Client::new());
+        for (alias, url, online) in [
+            ("src", format!("http://{src_addr}"), true),
+            ("old", format!("http://{old_addr}"), false),
+            ("new", "http://127.0.0.1:10".into(), true),
+        ] {
+            let mut node = Node::new(
+                String::new(),
+                crate::store::NodeKind::Static,
+                url,
+                crate::config::UpdateMode::Sse,
+            );
+            node.online = online;
+            node.accepting = alias != "old";
+            storage
+                .get_map_nodes_mut()
+                .write()
+                .unwrap()
+                .insert(alias.into(), node);
+        }
+
+        let session =
+            |id: &str, cascade: Option<api::response::CascadeInfo>| api::response::Session {
+                id: id.into(),
+                created_at: 1,
+                leave_at: 0,
+                state: api::response::RTCPeerConnectionState::Connected,
+                cascade,
+                has_data_channel: false,
+                stats: Default::default(),
+            };
+        let source_stream = Stream {
+            id: "room".into(),
+            created_at: 1,
+            publish: api::response::PubSub {
+                leave_at: 0,
+                sessions: vec![session("publisher", None)],
+            },
+            subscribe: api::response::PubSub {
+                leave_at: 0,
+                sessions: vec![session(
+                    "hop-old",
+                    Some(api::response::CascadeInfo {
+                        source_url: None,
+                        target_url: Some("http://liveman/api/whip/old/room".into()),
+                        session_url: None,
+                    }),
+                )],
+            },
+            codecs: vec![],
+            provisioned: false,
+            on_demand: false,
+            stats: Default::default(),
+            stats_scope: Default::default(),
+            cables: vec![],
+        };
+        let mut stale_old_stream = source_stream.clone();
+        stale_old_stream.publish.sessions.clear();
+        stale_old_stream.subscribe.sessions = vec![session("viewer-old", None)];
+        storage
+            .update_snapshot("src", vec![source_stream])
+            .await
+            .unwrap();
+        storage
+            .update_snapshot("old", vec![stale_old_stream])
+            .await
+            .unwrap();
+        storage.cascade_intent_insert(CascadeIntent::new(
+            "room".into(),
+            "src".into(),
+            "new".into(),
+        ));
+
+        #[cfg(feature = "usage")]
+        let usage = crate::usage::Meter::open(&config.usage, database.connection.clone())
+            .await
+            .unwrap();
+        let state = crate::AppState {
+            #[cfg(feature = "usage")]
+            usage,
+            config,
+            client: reqwest::Client::new(),
+            cluster: crate::service::cluster_state::ClusterState::new(database.connection.clone()),
+            storage,
+            database,
+            cancel: tokio_util::sync::CancellationToken::new(),
+            whep_locks: crate::WhepAdmissionLocks::default(),
+            #[cfg(feature = "recorder")]
+            file_storage: None,
+        };
+
+        // Part A: offline old destination's stale viewer snapshot must not keep
+        // the superseded push hop alive on the online source.
+        do_cascade_check(state.clone()).await.unwrap();
+        assert_eq!(src_deleted.load(Ordering::SeqCst), 1);
+
+        // Part B: once the source stops hosting `room`, an untracked/superseded
+        // pull hop with zombie viewers must be reaped and deleted outright,
+        // never re-adopted into cascade_intents.
+        state.storage.cascade_intent_remove("room");
+        state.storage.node_set_online("old", true, None);
+        state.storage.update_snapshot("src", vec![]).await.unwrap();
+        let old_pull_stream = Stream {
+            id: "room".into(),
+            created_at: 1,
+            publish: api::response::PubSub {
+                leave_at: 0,
+                sessions: vec![session(
+                    "hop-old-pull",
+                    Some(api::response::CascadeInfo {
+                        source_url: Some(format!("http://{src_addr}/whep/room")),
+                        target_url: None,
+                        session_url: Some(format!("http://{src_addr}/session/room/src-sub")),
+                    }),
+                )],
+            },
+            subscribe: api::response::PubSub {
+                leave_at: 0,
+                sessions: vec![session("zombie-viewer", None)],
+            },
+            codecs: vec![],
+            provisioned: false,
+            on_demand: false,
+            stats: Default::default(),
+            stats_scope: Default::default(),
+            cables: vec![],
+        };
+        state
+            .storage
+            .update_snapshot("old", vec![old_pull_stream])
+            .await
+            .unwrap();
+
+        do_cascade_check(state.clone()).await.unwrap();
+        src_server.abort();
+        old_server.abort();
+
+        assert!(state.storage.cascade_intent_get("room").is_none());
+        assert_eq!(
+            *old_calls.lock().unwrap(),
+            vec!["session".to_string(), "stream".to_string()]
+        );
     }
 
     #[test]
