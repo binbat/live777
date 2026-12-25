@@ -189,6 +189,9 @@ impl Journal {
         records: Vec<Record>,
         state: Vec<(String, String)>,
     ) -> Result<()> {
+        if records.is_empty() && state.is_empty() {
+            return Ok(());
+        }
         let txn = self.db.begin().await?;
         let backend = self.db.get_database_backend();
         let stmt = |sql: &str, values: Vec<Value>| {
@@ -208,6 +211,18 @@ impl Journal {
             ))
             .await?
             .context("usage_meta row missing")?;
+        } else if backend == DbBackend::Sqlite {
+            // Promote SQLite's `BEGIN DEFERRED` transaction to a RESERVED
+            // write lock before any SELECT so concurrent pooled writers wait
+            // on `busy_timeout` instead of failing with SQLITE_BUSY_SNAPSHOT.
+            let touched = txn
+                .execute(stmt(
+                    "UPDATE usage_meta SET sequence=sequence WHERE id=1",
+                    vec![],
+                ))
+                .await?
+                .rows_affected();
+            ensure!(touched == 1, "usage_meta row missing");
         }
         for (key, value) in state {
             txn.execute(stmt(
@@ -515,6 +530,47 @@ mod tests {
         assert!(db.import_with_state(bad, vec![]).await.is_err());
         let after: u64 = db.totals().await.unwrap().iter().map(|t| t.total).sum();
         assert_eq!(after, 200);
+    }
+
+    #[tokio::test]
+    async fn sqlite_concurrent_pool_imports_do_not_double_count_or_fail_busy_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            dir.path().join("journal.db").display()
+        );
+        let mut opt = sea_orm::ConnectOptions::new(url);
+        opt.max_connections(4);
+        let db = Database::connect(opt).await.unwrap();
+        let journal = Journal::open(db).await.unwrap();
+
+        let (j1, j2, j3, j4) = (
+            journal.clone(),
+            journal.clone(),
+            journal.clone(),
+            journal.clone(),
+        );
+        tokio::try_join!(
+            j1.import(vec![metered("s1", 1, 100)]),
+            j2.import(vec![metered("s1", 1, 100)]),
+            j3.import(vec![metered("s1", 1, 100)]),
+            j4.import(vec![metered("s1", 1, 100)]),
+        )
+        .unwrap();
+        let totals = journal.totals().await.unwrap();
+        assert_eq!(totals.len(), 1);
+        assert_eq!(totals[0].total, 100);
+
+        tokio::try_join!(
+            j1.import(vec![metered("s1", 2, 160)]),
+            j2.import(vec![metered("s1", 2, 160)]),
+            j3.import(vec![metered("s1", 2, 160)]),
+            j4.import(vec![metered("s1", 2, 160)]),
+        )
+        .unwrap();
+        let totals = journal.totals().await.unwrap();
+        assert_eq!(totals.len(), 1);
+        assert_eq!(totals[0].total, 160);
     }
 }
 

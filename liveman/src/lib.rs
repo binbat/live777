@@ -334,10 +334,15 @@ where
                                     "cluster state cleanup skipped; another replica owns the sweep"
                                 );
                             }
-                            Ok(stats) => {
+                            Ok(stats) if stats.routes_deleted > 0 => {
                                 tracing::info!(
                                     routes_deleted = stats.routes_deleted,
                                     "cluster state cleanup completed"
+                                );
+                            }
+                            Ok(_) => {
+                                tracing::debug!(
+                                    "cluster state cleanup completed; no expired routes"
                                 );
                             }
                             Err(error) => {

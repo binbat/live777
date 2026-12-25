@@ -100,6 +100,8 @@ pub async fn cascade_supervisor(state: AppState) {
     let notify = state.storage.cascade_notify_waiter();
     loop {
         tokio::select! {
+            biased;
+            _ = state.cancel.cancelled() => return,
             _ = notify.notified() => {}
             _ = tokio::time::sleep(SUPERVISOR_TICK) => {}
         }
@@ -112,7 +114,18 @@ pub async fn cascade_supervisor(state: AppState) {
                 (intent, outcome)
             });
         }
-        while let Some(joined) = set.join_next().await {
+        loop {
+            let joined = tokio::select! {
+                biased;
+                _ = state.cancel.cancelled() => {
+                    set.abort_all();
+                    return;
+                }
+                joined = set.join_next() => joined,
+            };
+            let Some(joined) = joined else {
+                break;
+            };
             let Ok((intent, outcome)) = joined else {
                 continue;
             };

@@ -533,7 +533,13 @@ pub(crate) fn spawn(s: AppState) -> tokio::task::JoinHandle<()> {
                     if !nodes_leader.is_valid() {
                         continue;
                     }
-                    let result = collect_nodes(nodes.clone(), &mut warned).await;
+                    let result = collect_nodes(nodes.clone(), &nodes_leader, &mut warned).await;
+                    if nodes.cancel.is_cancelled() {
+                        break;
+                    }
+                    if !nodes_leader.is_valid() {
+                        continue;
+                    }
                     let _ = nodes
                         .usage
                         .journal
@@ -568,7 +574,7 @@ async fn collect_loop<F, Fut>(
     source: &'static str,
     collect: F,
 ) where
-    F: Fn(AppState) -> Fut,
+    F: Fn(AppState, std::sync::Arc<crate::service::cluster_state::LeaderState>) -> Fut,
     Fut: std::future::Future<Output = Result<()>>,
 {
     let mut interval = tokio::time::interval(step);
@@ -582,7 +588,13 @@ async fn collect_loop<F, Fut>(
         if !leader.is_valid() {
             continue;
         }
-        let result = collect(s.clone()).await;
+        let result = collect(s.clone(), leader.clone()).await;
+        if s.cancel.is_cancelled() {
+            break;
+        }
+        if !leader.is_valid() {
+            continue;
+        }
         let _ = s
             .usage
             .journal
@@ -598,11 +610,15 @@ async fn collect_loop<F, Fut>(
 }
 async fn collect_nodes(
     s: AppState,
+    leader: &crate::service::cluster_state::LeaderState,
     warned: &mut HashMap<String, (String, Vec<String>)>,
 ) -> Result<()> {
     let m = &s.usage;
     let mut failed = false;
     for (alias, node) in s.storage.get_map_nodes() {
+        if s.cancel.is_cancelled() || !leader.is_valid() {
+            return Ok(());
+        }
         let result = async {
             let source = format!("node:{alias}:{}", node.url);
             let mut cursor = m.journal.states(&format!("node-cursor:{source}")).await?
@@ -613,6 +629,9 @@ async fn collect_nodes(
             let mut previous = identities.into_iter().find(|(k, _)| k == &identity_key).map(|(_, v)| v);
             // Drain bounded pages per pass; the committed cursor and its journal generation form the ack.
             for _ in 0..8 {
+                if s.cancel.is_cancelled() || !leader.is_valid() {
+                    return Ok::<_, anyhow::Error>(());
+                }
                 let request = s.client.get(format!("{}/api/usage", node.url.trim_end_matches('/'))).bearer_auth(&node.token);
                 let mut params = vec![("cursor", cursor.to_string())];
                 if let Some(journal_id) = &previous {
@@ -639,6 +658,9 @@ async fn collect_nodes(
                     }
                     previous = Some(page.journal_id.clone());
                 }
+                if s.cancel.is_cancelled() || !leader.is_valid() {
+                    return Ok::<_, anyhow::Error>(());
+                }
                 let generation = page.journal_id.clone();
                 let warnings = node_warning_states(&alias, &generation, &page.warnings);
                 m.journal.import_with_state(page.records, vec![
@@ -661,10 +683,16 @@ async fn collect_nodes(
 /// Cloudflare reports client-side totals grouped by customIdentifier. Query
 /// once per TURN key per tick instead of once per scope, then distribute the
 /// rows to the scopes liveman issued.
-async fn collect_cloudflare(s: AppState) -> Result<()> {
+async fn collect_cloudflare(
+    s: AppState,
+    leader: std::sync::Arc<crate::service::cluster_state::LeaderState>,
+) -> Result<()> {
     let m = &s.usage;
     let mut scopes: Vec<Scope> = Vec::new();
     for (key, value) in m.journal.states("turn-scope:").await? {
+        if s.cancel.is_cancelled() || !leader.is_valid() {
+            return Ok(());
+        }
         let scope: Scope = serde_json::from_str(&value)?;
         // Re-read recent scopes after expiry to absorb late analytics, then
         // delete the registry entry so the collector's working set stays
@@ -687,6 +715,9 @@ async fn collect_cloudflare(s: AppState) -> Result<()> {
     }
     let mut failed = false;
     for (provider_id, scopes) in by_provider {
+        if s.cancel.is_cancelled() || !leader.is_valid() {
+            return Ok(());
+        }
         let result = async {
             let Some(TurnProvider::Cloudflare {
                 account_id,
@@ -729,6 +760,9 @@ async fn collect_cloudflare(s: AppState) -> Result<()> {
             ensure!(groups.len() < 10_000, "TURN analytics truncated");
             let groups_by_scope = cloudflare_groups_by_scope(groups)?;
             for scope in &scopes {
+                if s.cancel.is_cancelled() || !leader.is_valid() {
+                    return Ok::<_, anyhow::Error>(());
+                }
                 let row = groups_by_scope.get(scope.id.as_str()).copied();
                 // No row yet means the provider reports nothing for this
                 // identifier; import zeros like a reachable provider would.

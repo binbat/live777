@@ -21,6 +21,15 @@ use crate::entity::{
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionRouteRecord {
+    pub session_path: String,
+    pub node_alias: String,
+    pub stream: String,
+    pub owner: Option<String>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CascadeIntentRecord {
     pub stream: String,
     pub source_node: String,
@@ -295,51 +304,81 @@ impl ClusterState {
     }
 
     pub async fn put_session(&self, path: &str, alias: &str, stream: &str) -> Result<()> {
+        self.put_session_with_owner(path, alias, stream, None).await
+    }
+
+    /// Upsert a session route. Passing `owner = Some(explicit)` overwrites the
+    /// stored owner (including clearing it with `Some(None)`); passing
+    /// `owner = None` preserves any existing owner on conflict (e.g. snapshot
+    /// recovery or refresh without an authenticated principal).
+    pub async fn put_session_with_owner(
+        &self,
+        path: &str,
+        alias: &str,
+        stream: &str,
+        owner: Option<Option<&str>>,
+    ) -> Result<()> {
         if self.db.get_database_backend() == DbBackend::Postgres {
+            let sql = if owner.is_some() {
+                format!(
+                    "INSERT INTO liveman_session_routes (session_path, node_alias, stream, owner, updated_at) \
+                     VALUES ($1, $2, $3, $4, {PG_NOW_MS_EXPR}) \
+                     ON CONFLICT (session_path) DO UPDATE SET \
+                         node_alias = EXCLUDED.node_alias, \
+                         stream = EXCLUDED.stream, \
+                         owner = EXCLUDED.owner, \
+                         updated_at = EXCLUDED.updated_at"
+                )
+            } else {
+                format!(
+                    "INSERT INTO liveman_session_routes (session_path, node_alias, stream, owner, updated_at) \
+                     VALUES ($1, $2, $3, $4, {PG_NOW_MS_EXPR}) \
+                     ON CONFLICT (session_path) DO UPDATE SET \
+                         node_alias = EXCLUDED.node_alias, \
+                         stream = EXCLUDED.stream, \
+                         updated_at = EXCLUDED.updated_at"
+                )
+            };
+            let owner_val: sea_orm::Value = owner.flatten().map(str::to_string).into();
             self.db
                 .execute(Statement::from_sql_and_values(
                     DbBackend::Postgres,
-                    format!(
-                        "INSERT INTO liveman_session_routes (session_path, node_alias, stream, updated_at) \
-                         VALUES ($1, $2, $3, {PG_NOW_MS_EXPR}) \
-                         ON CONFLICT (session_path) DO UPDATE SET \
-                             node_alias = EXCLUDED.node_alias, \
-                             stream = EXCLUDED.stream, \
-                             updated_at = EXCLUDED.updated_at"
-                    ),
-                    [path.into(), alias.into(), stream.into()],
+                    sql,
+                    [path.into(), alias.into(), stream.into(), owner_val],
                 ))
                 .await?;
         } else {
+            let mut conflict = OnConflict::column(cluster_session_route::Column::SessionPath);
+            conflict.update_columns([
+                cluster_session_route::Column::NodeAlias,
+                cluster_session_route::Column::Stream,
+                cluster_session_route::Column::UpdatedAt,
+            ]);
+            if owner.is_some() {
+                conflict.update_column(cluster_session_route::Column::Owner);
+            }
             cluster_session_route::Entity::insert(cluster_session_route::ActiveModel {
                 session_path: Set(path.to_string()),
                 node_alias: Set(alias.to_string()),
                 stream: Set(stream.to_string()),
+                owner: Set(owner.flatten().map(str::to_string)),
                 updated_at: Set(now_millis()),
             })
-            .on_conflict(
-                OnConflict::column(cluster_session_route::Column::SessionPath)
-                    .update_columns([
-                        cluster_session_route::Column::NodeAlias,
-                        cluster_session_route::Column::Stream,
-                        cluster_session_route::Column::UpdatedAt,
-                    ])
-                    .to_owned(),
-            )
+            .on_conflict(conflict.to_owned())
             .exec_without_returning(&self.db)
             .await?;
         }
         Ok(())
     }
 
-    pub async fn session_node(&self, path: &str) -> Result<Option<String>> {
+    pub async fn session_route(&self, path: &str) -> Result<Option<SessionRouteRecord>> {
         if self.db.get_database_backend() == DbBackend::Postgres {
             let Some(row) = self
                 .db
                 .query_one(Statement::from_sql_and_values(
                     DbBackend::Postgres,
                     format!(
-                        "SELECT node_alias, updated_at, {PG_NOW_MS_EXPR} AS now_ms \
+                        "SELECT node_alias, stream, owner, updated_at, {PG_NOW_MS_EXPR} AS now_ms \
                          FROM liveman_session_routes WHERE session_path = $1"
                     ),
                     [path.into()],
@@ -349,7 +388,9 @@ impl ClusterState {
                 return Ok(None);
             };
             let node_alias: String = row.try_get("", "node_alias")?;
-            let updated_at: i64 = row.try_get("", "updated_at")?;
+            let stream: String = row.try_get("", "stream")?;
+            let owner: Option<String> = row.try_get("", "owner")?;
+            let mut updated_at: i64 = row.try_get("", "updated_at")?;
             let now_ms: i64 = row.try_get("", "now_ms")?;
             if self.session_refresh_interval_ms == 0
                 || now_ms.saturating_sub(updated_at) >= self.session_refresh_interval_ms
@@ -365,8 +406,15 @@ impl ClusterState {
                         [path.into()],
                     ))
                     .await?;
+                updated_at = now_ms;
             }
-            return Ok(Some(node_alias));
+            return Ok(Some(SessionRouteRecord {
+                session_path: path.to_string(),
+                node_alias,
+                stream,
+                owner,
+                updated_at,
+            }));
         }
 
         let Some(route) = cluster_session_route::Entity::find_by_id(path)
@@ -376,6 +424,7 @@ impl ClusterState {
             return Ok(None);
         };
         let now = now_millis();
+        let mut updated_at = route.updated_at;
         if self.session_refresh_interval_ms == 0
             || now.saturating_sub(route.updated_at) >= self.session_refresh_interval_ms
         {
@@ -384,13 +433,40 @@ impl ClusterState {
                 .filter(cluster_session_route::Column::SessionPath.eq(path))
                 .exec(&self.db)
                 .await?;
+            updated_at = now;
         }
-        Ok(Some(route.node_alias))
+        Ok(Some(SessionRouteRecord {
+            session_path: route.session_path,
+            node_alias: route.node_alias,
+            stream: route.stream,
+            owner: route.owner,
+            updated_at,
+        }))
+    }
+
+    pub async fn session_route_readonly(&self, path: &str) -> Result<Option<SessionRouteRecord>> {
+        Ok(cluster_session_route::Entity::find_by_id(path)
+            .one(&self.db)
+            .await?
+            .map(|route| SessionRouteRecord {
+                session_path: route.session_path,
+                node_alias: route.node_alias,
+                stream: route.stream,
+                owner: route.owner,
+                updated_at: route.updated_at,
+            }))
+    }
+
+    pub async fn session_node(&self, path: &str) -> Result<Option<String>> {
+        Ok(self
+            .session_route(path)
+            .await?
+            .map(|route| route.node_alias))
     }
 
     pub async fn session_node_readonly(&self, path: &str) -> Result<Option<String>> {
-        Ok(cluster_session_route::Entity::find_by_id(path)
-            .one(&self.db)
+        Ok(self
+            .session_route_readonly(path)
             .await?
             .map(|route| route.node_alias))
     }
@@ -423,8 +499,8 @@ impl ClusterState {
         if batch_size == 0 {
             return Ok(0);
         }
-        let transaction = self.db.begin().await?;
-        if transaction.get_database_backend() == DbBackend::Postgres {
+        if self.db.get_database_backend() == DbBackend::Postgres {
+            let transaction = self.db.begin().await?;
             let acquired = transaction
                 .query_one(Statement::from_sql_and_values(
                     DbBackend::Postgres,
@@ -438,85 +514,26 @@ impl ClusterState {
                 transaction.rollback().await?;
                 return Ok(0);
             }
+            let stale = find_stale_routes(
+                &transaction,
+                alias,
+                active_paths,
+                absent_before_ms,
+                batch_size,
+            )
+            .await?;
+            let deleted =
+                delete_stale_routes(&transaction, Some(alias), &stale, absent_before_ms).await?;
+            transaction.commit().await?;
+            return Ok(deleted);
         }
 
-        let limit = batch_size as usize;
-        let stale: Vec<String> = if active_paths.len() <= SQL_BIND_CHUNK_SIZE {
-            let mut query = cluster_session_route::Entity::find()
-                .filter(cluster_session_route::Column::NodeAlias.eq(alias))
-                .filter(cluster_session_route::Column::UpdatedAt.lte(absent_before_ms))
-                .order_by_asc(cluster_session_route::Column::UpdatedAt)
-                .order_by_asc(cluster_session_route::Column::SessionPath);
-            if !active_paths.is_empty() {
-                query = query.filter(
-                    cluster_session_route::Column::SessionPath
-                        .is_not_in(active_paths.iter().cloned()),
-                );
-            }
-            query
-                .limit(batch_size)
-                .all(&transaction)
-                .await?
-                .into_iter()
-                .map(|route| route.session_path)
-                .collect()
-        } else {
-            let page_size = batch_size.max(SQL_BIND_CHUNK_SIZE as u64);
-            let mut collected = Vec::with_capacity(limit.min(SQL_BIND_CHUNK_SIZE));
-            let mut cursor: Option<(i64, String)> = None;
-            loop {
-                let mut query = cluster_session_route::Entity::find()
-                    .filter(cluster_session_route::Column::NodeAlias.eq(alias))
-                    .filter(cluster_session_route::Column::UpdatedAt.lte(absent_before_ms))
-                    .order_by_asc(cluster_session_route::Column::UpdatedAt)
-                    .order_by_asc(cluster_session_route::Column::SessionPath);
-                if let Some((last_ts, last_path)) = &cursor {
-                    query = query.filter(
-                        Condition::any()
-                            .add(cluster_session_route::Column::UpdatedAt.gt(*last_ts))
-                            .add(
-                                Condition::all()
-                                    .add(cluster_session_route::Column::UpdatedAt.eq(*last_ts))
-                                    .add(
-                                        cluster_session_route::Column::SessionPath
-                                            .gt(last_path.clone()),
-                                    ),
-                            ),
-                    );
-                }
-                let page = query.limit(page_size).all(&transaction).await?;
-                let page_len = page.len();
-                cursor = page
-                    .last()
-                    .map(|route| (route.updated_at, route.session_path.clone()));
-                for route in page {
-                    if !active_paths.contains(&route.session_path) {
-                        collected.push(route.session_path);
-                        if collected.len() >= limit {
-                            break;
-                        }
-                    }
-                }
-                if collected.len() >= limit || page_len < page_size as usize {
-                    break;
-                }
-            }
-            collected
-        };
-
-        let mut deleted = 0u64;
-        for chunk in stale.chunks(SQL_BIND_CHUNK_SIZE) {
-            // Re-check both ownership and age inside the transaction.
-            deleted += cluster_session_route::Entity::delete_many()
-                .filter(cluster_session_route::Column::SessionPath.is_in(chunk.to_vec()))
-                .filter(cluster_session_route::Column::NodeAlias.eq(alias))
-                .filter(cluster_session_route::Column::UpdatedAt.lte(absent_before_ms))
-                .exec(&transaction)
-                .await?
-                .rows_affected;
-        }
-        transaction.commit().await?;
-        Ok(deleted)
+        // On SQLite, avoid wrapping candidate SELECT + DELETE in a single
+        // `BEGIN DEFERRED` transaction, which would fail immediately with
+        // SQLITE_BUSY_SNAPSHOT if a concurrent write commits before DELETE.
+        let stale =
+            find_stale_routes(&self.db, alias, active_paths, absent_before_ms, batch_size).await?;
+        delete_stale_routes(&self.db, Some(alias), &stale, absent_before_ms).await
     }
 
     pub async fn put_cascade_intent(
@@ -845,8 +862,8 @@ impl ClusterState {
         route_cutoff_ms: i64,
         batch_size: u64,
     ) -> Result<CleanupStats> {
-        let transaction = self.db.begin().await?;
-        if transaction.get_database_backend() == DbBackend::Postgres {
+        let routes_deleted = if self.db.get_database_backend() == DbBackend::Postgres {
+            let transaction = self.db.begin().await?;
             let acquired = transaction
                 .query_one(Statement::from_sql_and_values(
                     DbBackend::Postgres,
@@ -864,39 +881,19 @@ impl ClusterState {
                     ..Default::default()
                 });
             }
-        }
-        self.telemetry
-            .last_started_at_ms
-            .store(now_millis(), Ordering::Relaxed);
-
-        let routes = cluster_session_route::Entity::find()
-            .filter(cluster_session_route::Column::UpdatedAt.lte(route_cutoff_ms))
-            .order_by_asc(cluster_session_route::Column::UpdatedAt)
-            .limit(batch_size)
-            .all(&transaction)
-            .await?;
-        // Re-check the cutoff in DELETE. A signaling request may refresh
-        // a route after the candidate SELECT but before this statement.
-        let routes_deleted = if routes.is_empty() {
-            0
-        } else {
-            let paths = routes
-                .into_iter()
-                .map(|route| route.session_path)
-                .collect::<Vec<_>>();
-            let mut deleted = 0u64;
-            for chunk in paths.chunks(SQL_BIND_CHUNK_SIZE) {
-                deleted += cluster_session_route::Entity::delete_many()
-                    .filter(cluster_session_route::Column::SessionPath.is_in(chunk.to_vec()))
-                    .filter(cluster_session_route::Column::UpdatedAt.lte(route_cutoff_ms))
-                    .exec(&transaction)
-                    .await?
-                    .rows_affected;
-            }
+            self.telemetry
+                .last_started_at_ms
+                .store(now_millis(), Ordering::Relaxed);
+            let deleted =
+                cleanup_expired_with_conn(&transaction, route_cutoff_ms, batch_size).await?;
+            transaction.commit().await?;
             deleted
+        } else {
+            self.telemetry
+                .last_started_at_ms
+                .store(now_millis(), Ordering::Relaxed);
+            cleanup_expired_with_conn(&self.db, route_cutoff_ms, batch_size).await?
         };
-
-        transaction.commit().await?;
         self.telemetry
             .last_success_at_ms
             .store(now_millis(), Ordering::Relaxed);
@@ -951,6 +948,113 @@ impl ClusterState {
 
 fn nonzero(value: i64) -> Option<i64> {
     (value != 0).then_some(value)
+}
+
+async fn find_stale_routes<C: ConnectionTrait>(
+    conn: &C,
+    alias: &str,
+    active_paths: &HashSet<String>,
+    absent_before_ms: i64,
+    batch_size: u64,
+) -> Result<Vec<String>> {
+    let limit = batch_size as usize;
+    if active_paths.len() <= SQL_BIND_CHUNK_SIZE {
+        let mut query = cluster_session_route::Entity::find()
+            .filter(cluster_session_route::Column::NodeAlias.eq(alias))
+            .filter(cluster_session_route::Column::UpdatedAt.lte(absent_before_ms))
+            .order_by_asc(cluster_session_route::Column::UpdatedAt)
+            .order_by_asc(cluster_session_route::Column::SessionPath);
+        if !active_paths.is_empty() {
+            query = query.filter(
+                cluster_session_route::Column::SessionPath.is_not_in(active_paths.iter().cloned()),
+            );
+        }
+        return Ok(query
+            .limit(batch_size)
+            .all(conn)
+            .await?
+            .into_iter()
+            .map(|route| route.session_path)
+            .collect());
+    }
+
+    let page_size = batch_size.max(SQL_BIND_CHUNK_SIZE as u64);
+    let mut collected = Vec::with_capacity(limit.min(SQL_BIND_CHUNK_SIZE));
+    let mut cursor: Option<(i64, String)> = None;
+    loop {
+        let mut query = cluster_session_route::Entity::find()
+            .filter(cluster_session_route::Column::NodeAlias.eq(alias))
+            .filter(cluster_session_route::Column::UpdatedAt.lte(absent_before_ms))
+            .order_by_asc(cluster_session_route::Column::UpdatedAt)
+            .order_by_asc(cluster_session_route::Column::SessionPath);
+        if let Some((last_ts, last_path)) = &cursor {
+            query = query.filter(
+                Condition::any()
+                    .add(cluster_session_route::Column::UpdatedAt.gt(*last_ts))
+                    .add(
+                        Condition::all()
+                            .add(cluster_session_route::Column::UpdatedAt.eq(*last_ts))
+                            .add(cluster_session_route::Column::SessionPath.gt(last_path.clone())),
+                    ),
+            );
+        }
+        let page = query.limit(page_size).all(conn).await?;
+        let page_len = page.len();
+        cursor = page
+            .last()
+            .map(|route| (route.updated_at, route.session_path.clone()));
+        for route in page {
+            if !active_paths.contains(&route.session_path) {
+                collected.push(route.session_path);
+                if collected.len() >= limit {
+                    break;
+                }
+            }
+        }
+        if collected.len() >= limit || page_len < page_size as usize {
+            break;
+        }
+    }
+    Ok(collected)
+}
+
+async fn delete_stale_routes<C: ConnectionTrait>(
+    conn: &C,
+    alias: Option<&str>,
+    paths: &[String],
+    max_updated_at_ms: i64,
+) -> Result<u64> {
+    let mut deleted = 0u64;
+    for chunk in paths.chunks(SQL_BIND_CHUNK_SIZE) {
+        let mut query = cluster_session_route::Entity::delete_many()
+            .filter(cluster_session_route::Column::SessionPath.is_in(chunk.to_vec()))
+            .filter(cluster_session_route::Column::UpdatedAt.lte(max_updated_at_ms));
+        if let Some(alias) = alias {
+            query = query.filter(cluster_session_route::Column::NodeAlias.eq(alias));
+        }
+        deleted += query.exec(conn).await?.rows_affected;
+    }
+    Ok(deleted)
+}
+
+async fn cleanup_expired_with_conn<C: ConnectionTrait>(
+    conn: &C,
+    route_cutoff_ms: i64,
+    batch_size: u64,
+) -> Result<u64> {
+    let routes = cluster_session_route::Entity::find()
+        .filter(cluster_session_route::Column::UpdatedAt.lte(route_cutoff_ms))
+        .order_by_asc(cluster_session_route::Column::UpdatedAt)
+        .limit(batch_size)
+        .all(conn)
+        .await?;
+    if routes.is_empty() {
+        return Ok(0);
+    }
+    let paths: Vec<String> = routes.into_iter().map(|route| route.session_path).collect();
+    // Re-check the cutoff in DELETE. A signaling request may refresh a route
+    // after the candidate SELECT but before this statement.
+    delete_stale_routes(conn, None, &paths, route_cutoff_ms).await
 }
 
 fn now_millis() -> i64 {
@@ -1682,6 +1786,50 @@ mod tests {
             Some(2_500)
         );
     }
+
+    #[tokio::test]
+    async fn session_route_owner_persists_preserves_and_clears() {
+        let state = state().await;
+        state
+            .put_session_with_owner("/session/cam/1", "node-a", "cam", Some(Some("owner-a")))
+            .await
+            .unwrap();
+        assert_eq!(
+            state
+                .session_route_readonly("/session/cam/1")
+                .await
+                .unwrap()
+                .and_then(|route| route.owner),
+            Some("owner-a".to_string())
+        );
+
+        // Passing `owner = None` (via `put_session`) preserves the existing owner.
+        state
+            .put_session("/session/cam/1", "node-b", "cam")
+            .await
+            .unwrap();
+        let preserved = state
+            .session_route("/session/cam/1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(preserved.node_alias, "node-b");
+        assert_eq!(preserved.owner.as_deref(), Some("owner-a"));
+
+        // Explicit `Some(None)` clears the stored owner.
+        state
+            .put_session_with_owner("/session/cam/1", "node-b", "cam", Some(None))
+            .await
+            .unwrap();
+        assert_eq!(
+            state
+                .session_route_readonly("/session/cam/1")
+                .await
+                .unwrap()
+                .and_then(|route| route.owner),
+            None
+        );
+    }
 }
 
 #[cfg(all(test, feature = "postgres"))]
@@ -1897,6 +2045,41 @@ mod postgres_tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(after_readonly.updated_at, refreshed.updated_at);
+
+            state
+                .put_session_with_owner(
+                    "/session/owner/1",
+                    "node-a",
+                    "cam-a",
+                    Some(Some("owner-a")),
+                )
+                .await
+                .unwrap();
+            state
+                .put_session("/session/owner/1", "node-a", "cam-a")
+                .await
+                .unwrap();
+            assert_eq!(
+                state
+                    .session_route_readonly("/session/owner/1")
+                    .await
+                    .unwrap()
+                    .and_then(|route| route.owner),
+                Some("owner-a".to_string())
+            );
+            state
+                .put_session_with_owner("/session/owner/1", "node-a", "cam-a", Some(None))
+                .await
+                .unwrap();
+            assert_eq!(
+                state
+                    .session_route_readonly("/session/owner/1")
+                    .await
+                    .unwrap()
+                    .and_then(|route| route.owner),
+                None
+            );
+            state.remove_session("/session/owner/1").await.unwrap();
 
             state
                 .put_session("/session/drop-stream/1", "node-a", "drop-stream")

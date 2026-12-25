@@ -40,6 +40,7 @@ impl MigrationTrait for Migration {
                     )
                     .col(ColumnDef::new(SessionRoutes::NodeAlias).string().not_null())
                     .col(ColumnDef::new(SessionRoutes::Stream).string().not_null())
+                    .col(ColumnDef::new(SessionRoutes::Owner).string().null())
                     .col(
                         ColumnDef::new(SessionRoutes::UpdatedAt)
                             .big_integer()
@@ -232,6 +233,7 @@ enum SessionRoutes {
     SessionPath,
     NodeAlias,
     Stream,
+    Owner,
     UpdatedAt,
 }
 
