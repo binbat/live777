@@ -359,6 +359,9 @@ Integration test binaries in `tests/`:
   `runner.rs`/`probe.rs`; includes the RTSP server push→pull round-trip
   (`rtsp_roundtrip_*`) and the RTSP→WHIP→WHEP→RTSP cycle (`rtsp_cycle_*`).
 - `tests.rs` — liveion API smoke tests; `channel.rs`; `recorder.rs`.
+- `liveman_cluster.rs` — in-process `liveman` cluster integration suite (HA
+  session routing, pinning, `(pub_max, sub_max)` capacity policy/drain,
+  multi-destination cascade intents, internal cascade JWTs, `/api/sse/nodes`).
 - `livewrk_e2e.rs` — livewrk whip/whep subprocesses against in-process
   liveion, incl. rotating decode verification (needs `rsmpeg`).
 - `diagnostics_e2e.rs` — whipsynth/whepprobe CLI end-to-end, incl. JSON and
