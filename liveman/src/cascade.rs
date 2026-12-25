@@ -22,6 +22,15 @@ const SUPERVISOR_TICK: Duration = Duration::from_millis(500);
 const INTENT_SYNC_INTERVAL: Duration = Duration::from_secs(2);
 const DESTINATION_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Snapshot of a durable cascade intent together with its local health flag so
+/// rollback after a failed `DELETE /api/streams/{stream}` does not reset
+/// `was_healthy` to `false`.
+#[derive(Clone, Debug)]
+pub(crate) struct SavedCascadeIntent {
+    pub record: crate::service::cluster_state::CascadeIntentRecord,
+    pub was_healthy: bool,
+}
+
 /// A desired inter-node cascade hop keyed by `(stream, dst)`.
 #[derive(Debug, Clone)]
 pub(crate) struct CascadeTrack {
@@ -321,10 +330,16 @@ impl CascadeCoordinator {
         Ok(())
     }
 
-    pub(crate) async fn intents_for_stream(
-        &self,
-        stream: &str,
-    ) -> Result<Vec<crate::service::cluster_state::CascadeIntentRecord>> {
+    pub(crate) async fn intents_for_stream(&self, stream: &str) -> Result<Vec<SavedCascadeIntent>> {
+        let local: HashMap<(String, String), (String, bool)> = self
+            .inner
+            .intents
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|((s, _), _)| s == stream)
+            .map(|(key, track)| (key.clone(), (track.src.clone(), track.was_healthy)))
+            .collect();
         Ok(self
             .inner
             .cluster
@@ -332,14 +347,42 @@ impl CascadeCoordinator {
             .await?
             .into_iter()
             .filter(|record| record.stream == stream)
+            .map(|record| {
+                let was_healthy = local
+                    .get(&(record.stream.clone(), record.destination_node.clone()))
+                    .is_some_and(|(src, healthy)| src == &record.source_node && *healthy);
+                SavedCascadeIntent {
+                    record,
+                    was_healthy,
+                }
+            })
             .collect())
     }
 
-    pub(crate) async fn restore_intents(
-        &self,
-        records: Vec<crate::service::cluster_state::CascadeIntentRecord>,
-    ) -> Result<()> {
-        for record in records {
+    pub(crate) async fn restore_intents(&self, saved: Vec<SavedCascadeIntent>) -> Result<()> {
+        if saved.is_empty() {
+            return Ok(());
+        }
+        for SavedCascadeIntent {
+            record,
+            was_healthy,
+        } in saved
+        {
+            if let Some(current) = self
+                .inner
+                .cluster
+                .cascade_intent(&record.stream, &record.destination_node)
+                .await?
+            {
+                self.sync_local_intent(
+                    current.stream,
+                    current.source_node,
+                    current.destination_node,
+                    current.recording_required,
+                    current.updated_at,
+                );
+                continue;
+            }
             let updated_at = self
                 .inner
                 .cluster
@@ -350,6 +393,8 @@ impl CascadeCoordinator {
                     Some(record.recording_required),
                 )
                 .await?;
+            let key = (record.stream.clone(), record.destination_node.clone());
+            let source_node = record.source_node.clone();
             self.upsert_local_intent(
                 record.stream,
                 record.source_node,
@@ -357,6 +402,12 @@ impl CascadeCoordinator {
                 Some(record.recording_required),
                 updated_at,
             );
+            if was_healthy
+                && let Some(track) = self.inner.intents.write().unwrap().get_mut(&key)
+                && track.src == source_node
+            {
+                track.was_healthy = true;
+            }
         }
         self.inner.notify.notify_one();
         Ok(())

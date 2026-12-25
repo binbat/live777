@@ -127,21 +127,25 @@ pub async fn destroy(
 ) -> Result<Response<String>> {
     let previous_intents = state.cascade.intents_for_stream(&stream_id).await?;
     // Prevent the supervisor from recreating hops while node deletion is in
-    // progress. Failed operations restore the intents that still have a node.
+    // progress. Failed operations restore only intents whose source node was
+    // not successfully deleted and whose destination node still exists.
     state.cascade.remove_all_for_stream(&stream_id).await?;
+    let mut deleted_aliases = BTreeSet::new();
     let outcome = async {
         state.nodes.ensure_poll_fresh(&state.node_client).await;
         let mut aliases = BTreeSet::new();
-        for node in state.nodes.stream_hosts(&stream_id) {
-            aliases.insert(node.alias);
-        }
+        aliases.extend(state.nodes.known_stream_aliases(&stream_id));
         aliases.extend(state.cluster.session_nodes_for_stream(&stream_id).await?);
+        for saved in &previous_intents {
+            aliases.insert(saved.record.source_node.clone());
+            aliases.insert(saved.record.destination_node.clone());
+        }
 
         let mut conflict: Option<(StatusCode, String)> = None;
         let mut proxy_failed = false;
-        let mut failed_aliases = BTreeSet::new();
         for alias in aliases {
             let Some(node) = state.nodes.node(&alias) else {
+                deleted_aliases.insert(alias.clone());
                 state
                     .cluster
                     .remove_sessions_for_stream_on_node(&stream_id, &alias)
@@ -154,11 +158,11 @@ pub async fn destroy(
             };
             if !node.online {
                 proxy_failed = true;
-                failed_aliases.insert(alias);
                 continue;
             }
             match state.node_client.delete_stream(&node, &stream_id).await {
                 Ok(DeleteStreamOutcome::Deleted) => {
+                    deleted_aliases.insert(alias.clone());
                     state
                         .cluster
                         .remove_sessions_for_stream_on_node(&stream_id, &alias)
@@ -169,7 +173,6 @@ pub async fn destroy(
                         .remove_pending_subs_for_node_stream(&alias, &stream_id);
                 }
                 Ok(DeleteStreamOutcome::Conflict(body)) => {
-                    failed_aliases.insert(alias);
                     if conflict.is_none() {
                         conflict = Some((StatusCode::CONFLICT, body));
                     }
@@ -177,29 +180,39 @@ pub async fn destroy(
                 Err(error) => {
                     warn!(alias = %alias, stream = %stream_id, ?error, "failed to delete stream on node");
                     proxy_failed = true;
-                    failed_aliases.insert(alias);
                 }
             }
         }
-        Ok::<_, AppError>((conflict, proxy_failed, failed_aliases))
+        Ok::<_, AppError>((conflict, proxy_failed))
     }
     .await;
 
-    let (conflict, proxy_failed, failed_aliases) = match outcome {
+    let filter_restorable = |intents: Vec<crate::cascade::SavedCascadeIntent>| {
+        intents
+            .into_iter()
+            .filter(|saved| {
+                !deleted_aliases.contains(&saved.record.source_node)
+                    && state.nodes.node(&saved.record.destination_node).is_some()
+            })
+            .collect()
+    };
+
+    let (conflict, proxy_failed) = match outcome {
         Ok(outcome) => outcome,
         Err(error) => {
-            state.cascade.restore_intents(previous_intents).await?;
+            let records = filter_restorable(previous_intents);
+            if let Err(restore_err) = state.cascade.restore_intents(records).await {
+                warn!(
+                    ?restore_err,
+                    stream = %stream_id,
+                    "failed to restore cascade intents after stream destroy error"
+                );
+            }
             return Err(error);
         }
     };
     if conflict.is_some() || proxy_failed {
-        let records = previous_intents
-            .into_iter()
-            .filter(|record| {
-                failed_aliases.contains(&record.source_node)
-                    || failed_aliases.contains(&record.destination_node)
-            })
-            .collect();
+        let records = filter_restorable(previous_intents);
         state.cascade.restore_intents(records).await?;
     }
 
@@ -499,5 +512,106 @@ mod tests {
             .map(|node| node.alias)
             .collect();
         assert_eq!(hosts, vec!["offline"]);
+    }
+
+    #[tokio::test]
+    async fn destroy_offline_snapshot_without_session_routes_and_deleted_source_drops_zombie_intent()
+     {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let edge_deleted = Arc::new(AtomicUsize::new(0));
+        let edge_deleted_handler = edge_deleted.clone();
+        let edge_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let edge_addr = edge_listener.local_addr().unwrap();
+        let edge_server = tokio::spawn(async move {
+            axum::serve(
+                edge_listener,
+                axum::Router::new().route(
+                    "/api/streams/{stream}",
+                    axum::routing::delete(move || {
+                        let count = edge_deleted_handler.clone();
+                        async move {
+                            count.fetch_add(1, Ordering::SeqCst);
+                            StatusCode::NO_CONTENT
+                        }
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+
+        let db_cfg = crate::config::Database {
+            url: "sqlite::memory:".into(),
+            max_connections: 1,
+            ..Default::default()
+        };
+        let database = DatabaseService::new(&db_cfg).await.unwrap();
+        let cluster = ClusterState::new(database.connection.clone());
+
+        let nodes = NodeRegistry::new();
+        nodes.upsert_node("edge".into(), test_node(format!("http://{edge_addr}")));
+        nodes.set_online("edge", true, None);
+        nodes.upsert_node("offline".into(), test_node("http://127.0.0.1:9".into()));
+        nodes.set_online("offline", true, None);
+
+        let room = Stream {
+            id: "room".into(),
+            created_at: 1,
+            publish: api::response::PubSub {
+                leave_at: 0,
+                sessions: vec![],
+            },
+            subscribe: api::response::PubSub {
+                leave_at: 0,
+                sessions: vec![],
+            },
+            codecs: vec![],
+            provisioned: false,
+            on_demand: false,
+            stats: Default::default(),
+            stats_scope: Default::default(),
+            cables: vec![],
+        };
+        // Neither node has any row in `liveman_session_routes`.
+        nodes.apply_snapshot("edge", vec![room.clone()]).unwrap();
+        nodes.apply_snapshot("offline", vec![room]).unwrap();
+
+        let state = test_state(nodes.clone(), cluster.clone(), database).await;
+        state
+            .cascade
+            .put_explicit_intent("room".into(), "edge".into(), "offline".into(), Some(true))
+            .await
+            .unwrap();
+        nodes.set_online("offline", false, None);
+
+        let err = destroy(State(state.clone()), Path("room".into()))
+            .await
+            .unwrap_err();
+        edge_server.abort();
+
+        assert!(matches!(err, AppError::RequestProxyError));
+        assert_eq!(edge_deleted.load(Ordering::SeqCst), 1);
+        assert_eq!(nodes.known_stream_aliases("room"), vec!["offline"]);
+        // Source node succeeded with 204, so the recording-required intent must
+        // NOT be restored as a zombie cascade.
+        assert!(
+            cluster
+                .cascade_intent("room", "offline")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            state
+                .cascade
+                .intents_for_stream("room")
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

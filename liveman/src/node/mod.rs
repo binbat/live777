@@ -390,6 +390,19 @@ impl NodeRegistry {
         self.notify_change();
     }
 
+    pub(crate) fn remove_eager_stream(&self, alias: &str, stream: &str) {
+        let removed = {
+            let mut state = self.inner.state.write().unwrap();
+            state
+                .pending_streams
+                .remove(&(stream.to_string(), alias.to_string()))
+                .is_some()
+        };
+        if removed {
+            self.notify_change();
+        }
+    }
+
     pub(crate) fn remove_stream(&self, alias: &str, stream: &str) {
         let removed = {
             let mut state = self.inner.state.write().unwrap();
@@ -631,6 +644,28 @@ impl NodeRegistry {
             .collect();
         hosts.sort_by(|a, b| a.alias.cmp(&b.alias));
         hosts
+    }
+
+    /// Registered node aliases known to host `stream`, including currently
+    /// offline nodes whose cached snapshot or unexpired eager overlay still
+    /// carries `stream`.
+    pub(crate) fn known_stream_aliases(&self, stream: &str) -> Vec<String> {
+        let state = self.inner.state.read().unwrap();
+        let mut aliases: HashSet<String> = HashSet::new();
+        for (alias, entry) in &state.nodes {
+            if entry.streams.iter().any(|s| s.id == stream) {
+                aliases.insert(alias.clone());
+            }
+        }
+        for ((s, alias), at) in &state.pending_streams {
+            if s == stream && at.elapsed() < PENDING_OVERLAY_TTL && state.nodes.contains_key(alias)
+            {
+                aliases.insert(alias.clone());
+            }
+        }
+        let mut sorted: Vec<String> = aliases.into_iter().collect();
+        sorted.sort();
+        sorted
     }
 
     /// Online nodes hosting `stream` excluding publisher-less, non-provisioned
@@ -1162,5 +1197,65 @@ mod tests {
             .map(|h| h.alias)
             .collect();
         assert_eq!(hosts, vec!["eager", "live", "provisioned"]);
+    }
+
+    #[test]
+    fn remove_eager_stream_preserves_snapshot_and_active_session_paths() {
+        let registry = NodeRegistry::new();
+        registry.upsert_node(
+            "node-a".into(),
+            test_spec("http://127.0.0.1:7780", UpdateMode::Sse),
+        );
+        registry.set_online("node-a", true, None);
+        let cam: Stream = serde_json::from_value(serde_json::json!({
+            "id": "cam",
+            "createdAt": 1,
+            "publish": { "leaveAt": 0, "sessions": [] },
+            "subscribe": {
+                "leaveAt": 0,
+                "sessions": [{
+                    "id": "sub-1",
+                    "createdAt": 1,
+                    "leaveAt": 0,
+                    "state": "connected",
+                    "hasDataChannel": false,
+                    "stats": { "bytes": 0, "packets": 0, "bitrate": 0 }
+                }]
+            },
+            "codecs": []
+        }))
+        .unwrap();
+        registry.apply_snapshot("node-a", vec![cam]).unwrap();
+        registry.register_eager_stream("node-a", "cam");
+
+        registry.remove_eager_stream("node-a", "cam");
+        assert!(
+            registry
+                .inner
+                .state
+                .read()
+                .unwrap()
+                .pending_streams
+                .is_empty()
+        );
+        let online_hosts: Vec<String> = registry
+            .stream_hosts("cam")
+            .into_iter()
+            .map(|h| h.alias)
+            .collect();
+        assert_eq!(online_hosts, vec!["node-a"]);
+        let snapshots = registry.authoritative_session_snapshots();
+        assert_eq!(snapshots.len(), 1);
+        assert!(snapshots[0].active_paths.contains("/session/cam/sub-1"));
+
+        registry.set_online("node-a", false, None);
+        assert!(registry.stream_hosts("cam").is_empty());
+        assert_eq!(registry.known_stream_aliases("cam"), vec!["node-a"]);
+
+        registry.set_online("node-a", true, None);
+        registry.register_eager_stream("node-a", "cam");
+        registry.remove_stream("node-a", "cam");
+        assert!(registry.stream_hosts("cam").is_empty());
+        assert!(registry.known_stream_aliases("cam").is_empty());
     }
 }
