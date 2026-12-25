@@ -368,6 +368,10 @@ Notes:
   on `liveion` configs and pass loopback addresses to `livetwo` peer options
   (or `--ice-addr udp://127.0.0.1:0` on client tools) to force loopback ICE
   candidates.
+- The source-side and target-side static UDP cable cases in `tests/channel.rs`
+  require the `source` and `target` features respectively (enabled directly or
+  via `source-*`/`source-all` and `target-*`). Default-feature runs skip those
+  cases cleanly; CI feature-set runs include them.
 - Playwright browser tests: `pnpm exec playwright install --with-deps
   chromium` and `export PLAYWRIGHT_BROWSERS_PATH=$PWD/.playwright`.
 - mediamtx interop tests (`whep_mediamtx_pull_*`, `rtsp_push_mediamtx_*`,

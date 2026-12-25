@@ -111,7 +111,7 @@ struct WhipArgs {
     #[arg(long, default_value_t = 10)]
     ramp_ms: u64,
 
-    /// Overall run duration in seconds; sessions are stopped afterwards
+    /// Observation duration in seconds after ramp-up; sessions stop afterwards
     // The 1-year cap keeps the downstream `Instant::now() + duration`
     // deadline computation from overflowing.
     #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=31536000))]
@@ -161,7 +161,7 @@ struct WhepArgs {
     #[arg(long, default_value_t = 10)]
     ramp_ms: u64,
 
-    /// Overall run duration in seconds; sessions are stopped afterwards
+    /// Observation duration in seconds after ramp-up; sessions stop afterwards
     // The 1-year cap keeps the downstream `Instant::now() + duration`
     // deadline computation from overflowing.
     #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=31536000))]
@@ -177,6 +177,10 @@ struct WhepArgs {
     /// Only report verification failures instead of failing the whole run
     #[arg(long)]
     verify_tolerant: bool,
+
+    /// Negotiate a DataChannel/SCTP control channel for each WHEP session
+    #[arg(long)]
+    control_channel: bool,
 
     #[command(flatten)]
     ice: iceserver::IceServerArgs,
@@ -257,37 +261,63 @@ fn session_count(sessions: u64) -> Result<usize> {
     })
 }
 
-fn print_stats(kind: &str, stats: &livetwo::loadtest::LoadtestStats) {
-    println!("\n══════════════════════════════════════════════");
-    println!("  {kind} loadtest results");
-    println!(
+fn format_stats(kind: &str, stats: &livetwo::loadtest::LoadtestStats) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    writeln!(out, "\n══════════════════════════════════════════════").unwrap();
+    writeln!(out, "  {kind} loadtest results").unwrap();
+    writeln!(
+        out,
         "  Sessions: {} total, {} connected, {} failed, {} cancelled, {} aborted",
         stats.sessions_total,
         stats.sessions_connected,
         stats.sessions_failed,
         stats.sessions_cancelled,
         stats.sessions_aborted
-    );
-    println!(
+    )
+    .unwrap();
+    if let (Some(peer), Some(sdp), Some(ice), Some(pkt)) = (
+        stats.sessions_peer_created,
+        stats.sessions_sdp_exchanged,
+        stats.sessions_ice_connected,
+        stats.sessions_first_packet,
+    ) {
+        writeln!(
+            out,
+            "  Stages: {peer} peer, {sdp} SDP, {ice} ICE, {pkt} first packet"
+        )
+        .unwrap();
+    }
+    writeln!(
+        out,
         "  Packets: {}, bytes: {} ({:.2} MB)",
         stats.total_packets,
         stats.total_bytes,
         stats.total_bytes as f64 / 1_000_000.0
-    );
+    )
+    .unwrap();
     if stats.total_errors > 0 {
-        println!("  Media write errors: {}", stats.total_errors);
+        writeln!(out, "  Media write errors: {}", stats.total_errors).unwrap();
     }
     if stats.total_nack_count > 0 || stats.total_pli_count > 0 {
-        println!(
+        writeln!(
+            out,
             "  RTCP feedback: {} NACK, {} PLI",
             stats.total_nack_count, stats.total_pli_count
-        );
+        )
+        .unwrap();
     }
     if stats.sessions_connected > 0 {
         let avg = stats.total_connected_duration / stats.sessions_connected as u32;
-        println!("  Avg connected duration: {avg:.1?}");
+        writeln!(out, "  Avg connected duration: {avg:.1?}").unwrap();
     }
-    println!("══════════════════════════════════════════════\n");
+    writeln!(out, "══════════════════════════════════════════════\n").unwrap();
+    out
+}
+
+fn print_stats(kind: &str, stats: &livetwo::loadtest::LoadtestStats) {
+    print!("{}", format_stats(kind, stats));
 }
 
 fn print_report(
@@ -385,6 +415,7 @@ async fn run_whep(args: WhepArgs, acceptance: AcceptanceArgs) -> Result<bool> {
         ice_servers: args.ice.to_rtc_ice_servers(),
         ice_addrs: args.ice.resolve_ice_addrs(),
         verify_window: args.verify_window.map(Duration::from_secs),
+        control_channel: args.control_channel,
     };
 
     let config = livetwo::loadtest::LoadtestConfig {
@@ -424,5 +455,42 @@ fn print_verify_stats(verify: &livetwo::loadtest::whep::VerifyStats) {
     println!("    Frames decoded: {}", verify.frames_decoded);
     if let Some(error) = &verify.last_error {
         println!("    Last error: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_stats_prints_stages_only_when_present() {
+        let whep_stats = livetwo::loadtest::LoadtestStats {
+            sessions_total: 10,
+            sessions_peer_created: Some(10),
+            sessions_sdp_exchanged: Some(9),
+            sessions_ice_connected: Some(8),
+            sessions_first_packet: Some(7),
+            ..Default::default()
+        };
+
+        let whep_report = format_stats("WHEP subscribe", &whep_stats);
+        assert!(whep_report.contains("Stages: 10 peer, 9 SDP, 8 ICE, 7 first packet"));
+        let whep_json = serde_json::to_value(&whep_stats).unwrap();
+        assert_eq!(whep_json["sessions_peer_created"], 10);
+        assert_eq!(whep_json["sessions_sdp_exchanged"], 9);
+        assert_eq!(whep_json["sessions_ice_connected"], 8);
+        assert_eq!(whep_json["sessions_first_packet"], 7);
+
+        let whip_stats = livetwo::loadtest::LoadtestStats {
+            sessions_total: 10,
+            ..Default::default()
+        };
+        let whip_report = format_stats("WHIP publish", &whip_stats);
+        assert!(!whip_report.contains("Stages:"));
+        let whip_json = serde_json::to_value(&whip_stats).unwrap();
+        assert!(whip_json.get("sessions_peer_created").is_none());
+        assert!(whip_json.get("sessions_sdp_exchanged").is_none());
+        assert!(whip_json.get("sessions_ice_connected").is_none());
+        assert!(whip_json.get("sessions_first_packet").is_none());
     }
 }

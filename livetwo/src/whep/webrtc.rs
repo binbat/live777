@@ -1,6 +1,6 @@
 use std::io::Cursor;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use anyhow::{Result, anyhow};
 use libwish::Client;
@@ -13,8 +13,8 @@ use webrtc::data_channel::DataChannel;
 use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 use webrtc::peer_connection::{
     MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
-    RTCConfigurationBuilder, RTCIceGatheringState, RTCIceServer, RTCPeerConnectionState,
-    RTCSessionDescription, Registry,
+    RTCConfigurationBuilder, RTCIceConnectionState, RTCIceGatheringState, RTCIceServer,
+    RTCPeerConnectionState, RTCSessionDescription, Registry,
 };
 use webrtc::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit};
 
@@ -108,6 +108,38 @@ impl OwdTracker {
     }
 }
 
+/// Setup and media milestones reached by a WHEP client session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum WhepSessionStage {
+    PeerCreated = 1,
+    SdpExchanged = 2,
+    IceConnected = 3,
+    FirstPacket = 4,
+}
+
+/// Monotonic setup/media progress shared with callers that need diagnostics.
+#[derive(Debug, Clone, Default)]
+pub struct WhepSessionProgress(Arc<AtomicU8>);
+
+impl WhepSessionProgress {
+    pub fn snapshot(&self) -> u8 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub fn reached_in(snapshot: u8, stage: WhepSessionStage) -> bool {
+        snapshot >= stage as u8
+    }
+
+    pub fn reached(&self, stage: WhepSessionStage) -> bool {
+        Self::reached_in(self.snapshot(), stage)
+    }
+
+    pub(crate) fn advance(&self, stage: WhepSessionStage) {
+        self.0.fetch_max(stage as u8, Ordering::AcqRel);
+    }
+}
+
 /// Connection-level options for an outgoing WHEP peer.
 #[derive(Clone)]
 pub struct WhepPeerOptions {
@@ -134,6 +166,8 @@ pub struct WhepPeerOptions {
     /// Bound offer/answer setup so a failed or timed-out POST can be cleaned
     /// up while the peer is still available.
     pub setup_timeout: Option<std::time::Duration>,
+    /// Optional monotonic progress reporter used by load tests and probes.
+    pub progress: Option<WhepSessionProgress>,
 }
 
 impl Default for WhepPeerOptions {
@@ -146,6 +180,7 @@ impl Default for WhepPeerOptions {
             control_channel: true,
             cable_label: DEFAULT_CABLE_LABEL.to_string(),
             setup_timeout: None,
+            progress: None,
         }
     }
 }
@@ -181,6 +216,7 @@ pub async fn setup_whep_peer(
     };
 
     let setup_timeout = options.setup_timeout;
+    let progress = options.progress.clone();
     let reader_ct = ct.child_token();
     let setup_complete = Arc::new(AtomicBool::new(false));
     let peer = create_peer(
@@ -197,6 +233,9 @@ pub async fn setup_whep_peer(
         video_mime_tx,
     )
     .await?;
+    if let Some(progress) = &progress {
+        progress.advance(WhepSessionStage::PeerCreated);
+    }
 
     let answer = tokio::select! {
         answer = async {
@@ -220,6 +259,9 @@ pub async fn setup_whep_peer(
     let answer = match answer {
         Ok(answer) => {
             setup_complete.store(true, Ordering::Release);
+            if let Some(progress) = &progress {
+                progress.advance(WhepSessionStage::SdpExchanged);
+            }
             answer
         }
         Err(error) => {
@@ -313,12 +355,28 @@ struct WhepTrackHandler {
     /// Cable plumbing (present when `control_channel` is on): accepted
     /// server-created cable channels are bridged like the self-created one.
     cable: Option<(mpsc::UnboundedSender<Vec<u8>>, CableRouter)>,
+    progress: Option<WhepSessionProgress>,
 }
 
 #[async_trait::async_trait]
 impl PeerConnectionEventHandler for WhepTrackHandler {
+    async fn on_ice_connection_state_change(&self, state: RTCIceConnectionState) {
+        if matches!(
+            state,
+            RTCIceConnectionState::Connected | RTCIceConnectionState::Completed
+        ) && let Some(progress) = &self.progress
+        {
+            progress.advance(WhepSessionStage::IceConnected);
+        }
+    }
+
     async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
         info!("WHEP connection state changed: {}", state);
+        if state == RTCPeerConnectionState::Connected
+            && let Some(progress) = &self.progress
+        {
+            progress.advance(WhepSessionStage::IceConnected);
+        }
         if let Some(tx) = &self.state_tx {
             let _ = tx.send(state);
         }
@@ -388,9 +446,11 @@ impl PeerConnectionEventHandler for WhepTrackHandler {
             };
             let on_track_codec = on_track_codec.clone();
             let ct = self.reader_ct.clone();
+            let progress = self.progress.clone();
             tokio::spawn(async move {
                 let mut buf = [0u8; 1500];
                 let mut first_packet = true;
+                let mut first_packet_forwarded = false;
                 let mut owd = OwdTracker::new(
                     kind,
                     on_track_codec
@@ -443,7 +503,14 @@ impl PeerConnectionEventHandler for WhepTrackHandler {
                                         continue;
                                     }
                                     match sender.try_send(buf[..size].to_vec()) {
-                                        Ok(()) => {}
+                                        Ok(()) => {
+                                            if !first_packet_forwarded {
+                                                first_packet_forwarded = true;
+                                                if let Some(progress) = &progress {
+                                                    progress.advance(WhepSessionStage::FirstPacket);
+                                                }
+                                            }
+                                        }
                                         Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                                             // Decoder cannot keep up; drop the packet to
                                             // avoid unbounded memory growth.
@@ -553,6 +620,7 @@ async fn create_peer(
         video_drop_count: Arc::new(AtomicU64::new(0)),
         audio_drop_count: Arc::new(AtomicU64::new(0)),
         cable: cable.clone(),
+        progress: options.progress.clone(),
     });
 
     let config = RTCConfigurationBuilder::new()
@@ -680,5 +748,19 @@ mod tests {
         let mut tracker = OwdTracker::new(RtpCodecKind::Video, 90000);
         tracker.update_sr(ntp(1_700_000_000.0), 900_000);
         assert_eq!(tracker.owd_ms(899_000, 1_700_000_000.0), None);
+    }
+
+    #[test]
+    fn session_progress_is_monotonic() {
+        let progress = WhepSessionProgress::default();
+        assert!(!progress.reached(WhepSessionStage::PeerCreated));
+
+        progress.advance(WhepSessionStage::IceConnected);
+        progress.advance(WhepSessionStage::SdpExchanged);
+
+        assert!(progress.reached(WhepSessionStage::PeerCreated));
+        assert!(progress.reached(WhepSessionStage::SdpExchanged));
+        assert!(progress.reached(WhepSessionStage::IceConnected));
+        assert!(!progress.reached(WhepSessionStage::FirstPacket));
     }
 }

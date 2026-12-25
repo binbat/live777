@@ -297,6 +297,7 @@ impl WhepSource {
                 control_channel: false,
                 cable_label: String::new(),
                 setup_timeout: None,
+                progress: None,
             },
             None,
             None,

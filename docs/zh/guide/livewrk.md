@@ -61,7 +61,7 @@ just livewrk-whep 100 60 load-0
 | `-t`, `--token` | 无 | 认证使用的 Bearer token |
 | `--sessions` | `100` | 并发会话数 |
 | `--ramp-ms` | `10` | 每个会话启动之间的间隔（毫秒，爬坡） |
-| `--duration` | `60` | 总运行时长（秒），到期后会话停止 |
+| `--duration` | `60` | 所有会话启动后的观察时长（秒），到期后会话停止 |
 | `--output` | `human` | 报告格式：`human` 或 `json` |
 | `--min-connected` | `0` | 成功所需的最少已连接会话数 |
 | `--min-packets` | `0` | 成功所需的最少聚合包数 |
@@ -93,6 +93,7 @@ just livewrk-whep 100 60 load-0
 |------|--------|------|
 | `--verify-window` | 无 | 启用旋转解码验证（每个窗口的秒数） |
 | `--verify-tolerant` | `false` | 只报告验证失败，不让整个运行失败 |
+| `--control-channel` | `false` | 为每个订阅会话协商 DataChannel/SCTP 控制通道 |
 | `--ice-server` | 无 | ICE 收集使用的服务器，可重复指定；格式 `<url>[,<username>[,<credential>]]`。默认为空——仅使用 host candidate（WHIP/WHEP 端点会通过 Link 头通告自己的 ICE 服务器） |
 
 ### 旋转解码验证
@@ -111,13 +112,16 @@ just livewrk-whep 100 60 load-0
 ══════════════════════════════════════════════
   whep loadtest results
   Sessions: 100 total, 100 connected, 0 failed, 0 cancelled, 0 aborted
+  Stages: 100 peer, 100 SDP, 100 ICE, 100 first packet
   Packets: 152340, bytes: 52428800 (52.43 MB)
   Avg connected duration: 58.9s
 ══════════════════════════════════════════════
 ```
 
 媒体写入错误和 RTCP 反馈（NACK/PLI）在非零时显示；`whip` 运行统计发送的包数，
-`whep` 运行统计接收的包数。
+`whep` 运行统计接收的包数。`Stages:` 阶段统计行及
+`sessions_peer_created`、`sessions_sdp_exchanged`、`sessions_ice_connected` 和
+`sessions_first_packet` JSON 计数字段仅用于 `whep`，在 `whip` 报告中省略。
 
 使用 `--output json` 时，stdout 只包含一个 JSON 报告，日志写入 stderr。报告包含以下
 顶层字段（成功和失败的运行都会输出相同字段）：
@@ -126,6 +130,10 @@ just livewrk-whep 100 60 load-0
 {
   "stats": {
     "sessions_total": 2,
+    "sessions_peer_created": 2,
+    "sessions_sdp_exchanged": 2,
+    "sessions_ice_connected": 2,
+    "sessions_first_packet": 2,
     "sessions_connected": 2,
     "sessions_failed": 0,
     "sessions_cancelled": 0,

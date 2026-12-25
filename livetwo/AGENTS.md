@@ -30,7 +30,8 @@ When you change behavior documented here, update this file.
   `CableRouter` retargets the outbound queue to the currently open channel).
   On the WHIP leg the "control" DataChannel is opt-in (`whipinto
   --cable-url`) because it adds an `m=application` section to the offer; the
-  WHEP leg creates it unless `WhepPeerOptions::control_channel` is disabled.
+  WHEP leg creates it unless `WhepPeerOptions::control_channel` is disabled
+  (as `livewrk whep` does by default unless `--control-channel` is passed).
 - `src/transport/multicast.rs` (`livetwo::transport::multicast`, `multicast`
   feature) — multicast sender/receiver socket builders, interface resolution
   (v4 address vs v6 index/name via `if_nametoindex`) and the dual-stack RTCP
