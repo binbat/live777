@@ -10,7 +10,7 @@ use tracing::{error, info, info_span};
 
 use crate::admin::{authorize, token};
 use crate::config::{Config, UpdateMode};
-use crate::service::database::DatabaseService;
+use crate::service::{cluster_state::ClusterState, database::DatabaseService};
 use crate::store::{Node, NodeKind, Storage};
 
 #[cfg(feature = "webui")]
@@ -100,6 +100,8 @@ where
     };
 
     let store = Storage::new(client_mem.build().unwrap());
+    let cluster = ClusterState::new(database_service.get_connection().clone())
+        .with_session_route_ttl_secs(cfg.cluster_state.session_route_ttl_secs);
     let cancel = CancellationToken::new();
     let nodes = store.get_map_nodes_mut();
     for v in cfg.nodes.clone() {
@@ -285,15 +287,79 @@ where
         client: client_req.build().unwrap(),
         storage: store,
         database: database_service,
-        record_sync_cursor: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+        cluster: cluster.clone(),
         cancel: cancel.clone(),
         whep_locks: Arc::new(std::sync::RwLock::new(HashMap::new())),
         #[cfg(feature = "recorder")]
         file_storage,
     };
 
+    {
+        let cluster = cluster.clone();
+        let cancel = cancel.clone();
+        let lifecycle = cfg.cluster_state.clone();
+        tokio::spawn(async move {
+            let mut interval =
+                tokio::time::interval(Duration::from_secs(lifecycle.cleanup_interval_secs));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Allow startup state sync before the first sweep.
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return,
+                    _ = interval.tick() => {
+                        let now = match cluster.db_now_millis().await {
+                            Ok(now) => now,
+                            Err(error) => {
+                                cluster.record_cleanup_failure();
+                                error!(
+                                    ?error,
+                                    "failed to read database clock for cluster state cleanup"
+                                );
+                                continue;
+                            }
+                        };
+                        let ttl_ms = lifecycle
+                            .session_route_ttl_secs
+                            .saturating_mul(1000)
+                            .min(i64::MAX as u64) as i64;
+                        let route_cutoff = now.saturating_sub(ttl_ms);
+                        match cluster
+                            .cleanup_expired_before(route_cutoff, lifecycle.cleanup_batch_size)
+                            .await
+                        {
+                            Ok(stats) if stats.skipped => {
+                                tracing::debug!(
+                                    "cluster state cleanup skipped; another replica owns the sweep"
+                                );
+                            }
+                            Ok(stats) if stats.routes_deleted > 0 => {
+                                tracing::info!(
+                                    routes_deleted = stats.routes_deleted,
+                                    "cluster state cleanup completed"
+                                );
+                            }
+                            Ok(_) => {
+                                tracing::debug!(
+                                    "cluster state cleanup completed; no expired routes"
+                                );
+                            }
+                            Err(error) => {
+                                cluster.record_cleanup_failure();
+                                error!(?error, "cluster state cleanup failed");
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     #[cfg(feature = "usage")]
-    usage::spawn(app_state.clone());
+    let usage_leader_task = Some(usage::spawn(app_state.clone()));
+    #[cfg(not(feature = "usage"))]
+    let usage_leader_task: Option<tokio::task::JoinHandle<()>> = None;
     let app = Router::new()
         .merge(
             route::proxy::route()
@@ -345,12 +411,35 @@ where
 
     tokio::spawn(route::cascade::cascade_supervisor(app_state.clone()));
 
-    tokio::spawn(tick::auto_record_check(app_state.clone()));
+    let recorder_leader_task = if cfg.auto_record.enabled || cfg.record_sync.enabled {
+        let lease_ttl_ms = (cfg.cluster_state.leader_lease_ttl_secs.saturating_mul(1000))
+            .min(i64::MAX as u64) as i64;
+        let state = app_state.clone();
+        let handle = tokio::spawn(crate::service::cluster_state::run_leader_lease_loop(
+            app_state.cluster.clone(),
+            app_state.cancel.clone(),
+            crate::service::cluster_state::RECORDER_LEADER_ROLE,
+            lease_ttl_ms,
+            move |recorder_leader| {
+                let check_handle = tokio::spawn(tick::auto_record_check(
+                    state.clone(),
+                    recorder_leader.clone(),
+                ));
+                let rotate_handle = tokio::spawn(tick::auto_record_rotate(
+                    state.clone(),
+                    recorder_leader.clone(),
+                ));
+                let sync_handle = tokio::spawn(tick::record_sync(state, recorder_leader));
+                vec![check_handle, rotate_handle, sync_handle]
+            },
+        ));
+        Some(handle)
+    } else {
+        info!("auto_record and record_sync are disabled, skip recorder leader lease");
+        None
+    };
 
-    tokio::spawn(tick::auto_record_rotate(app_state.clone()));
-
-    tokio::spawn(tick::record_sync(app_state.clone()));
-
+    let serve_cancel = app_state.cancel.clone();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             signal.await;
@@ -358,6 +447,20 @@ where
         })
         .await
         .unwrap_or_else(|e| error!("Application error: {e}"));
+    serve_cancel.cancel();
+
+    for (role, task) in [
+        ("recorder", recorder_leader_task),
+        ("usage", usage_leader_task),
+    ] {
+        if let Some(handle) = task {
+            match tokio::time::timeout(Duration::from_secs(4), handle).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => error!(role, ?error, "leader loop exited with error"),
+                Err(_) => error!(role, "timed out waiting for leader lease release"),
+            }
+        }
+    }
 }
 
 #[cfg(feature = "webui")]
@@ -388,7 +491,7 @@ struct AppState {
     client: reqwest::Client,
     storage: Storage,
     database: DatabaseService,
-    record_sync_cursor: Arc<tokio::sync::RwLock<HashMap<String, i64>>>,
+    cluster: ClusterState,
     /// Shutdown signal shared with long-lived per-request tasks (the
     /// dashboard SSE loop), so graceful shutdown is not held open by a
     /// streaming response that never ends on its own.

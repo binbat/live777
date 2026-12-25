@@ -48,3 +48,9 @@ pub async fn index(State(mut state): State<AppState>) -> Result<Json<Vec<Node>>>
             .collect(),
     ))
 }
+
+pub async fn cluster_state(
+    State(state): State<AppState>,
+) -> Result<Json<crate::service::cluster_state::ClusterStateSnapshot>> {
+    Ok(Json(state.cluster.snapshot().await?))
+}

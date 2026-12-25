@@ -740,6 +740,160 @@ async fn test_liveman_streams_sse() {
     assert_eq!(stream["statsScope"], "node");
 }
 
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn test_liveman_cluster_state_and_ha_leader_failover() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let record_hits = Arc::new(AtomicUsize::new(0));
+    let record_hits_handler = record_hits.clone();
+    let mock_router = axum::Router::new()
+        .route(
+            "/api/streams/",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!([{
+                    "id": "cam-ha",
+                    "createdAt": 1,
+                    "publish": { "leaveAt": 0, "sessions": [] },
+                    "subscribe": { "leaveAt": 0, "sessions": [] },
+                    "codecs": []
+                }]))
+            }),
+        )
+        .route(
+            "/api/record/{stream}",
+            axum::routing::get(move || {
+                let hits = record_hits_handler.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(serde_json::json!({ "recording": true }))
+                }
+            }),
+        );
+    let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let mock_listener = TcpListener::bind(SocketAddr::new(ip, 0)).await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_router).await;
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_url = format!("sqlite://{}?mode=rwc", dir.path().join("ha.db").display());
+    let make_cfg = |listen: SocketAddr, tick_ms: u64| {
+        let mut cfg = liveman::config::Config::default();
+        cfg.http.listen = listen;
+        cfg.database.url = db_url.clone();
+        cfg.cluster_state.leader_lease_ttl_secs = 4;
+        cfg.auto_record.enabled = true;
+        cfg.auto_record.auto_streams = vec!["*".to_string()];
+        cfg.auto_record.tick_ms = tick_ms;
+        cfg.auto_record.max_recording_seconds = 0;
+        cfg.record_sync.enabled = false;
+        cfg.nodes = vec![liveman::config::Node {
+            alias: "node0".to_string(),
+            url: format!("http://{mock_addr}"),
+            ..Default::default()
+        }];
+        cfg.validate().unwrap();
+        cfg
+    };
+
+    let listener_a = TcpListener::bind(SocketAddr::new(ip, 0)).await.unwrap();
+    let addr_a = listener_a.local_addr().unwrap();
+    let (stop_a_tx, stop_a_rx) = tokio::sync::oneshot::channel::<()>();
+    let handle_a = tokio::spawn(liveman::serve(
+        make_cfg(addr_a, 100),
+        listener_a,
+        async move {
+            let _ = stop_a_rx.await;
+        },
+    ));
+
+    let client = reqwest::Client::new();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if record_hits.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "replica A did not acquire recorder leader lease and poll node"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    let snap_a: serde_json::Value = client
+        .get(format!("http://{addr_a}/api/cluster-state"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(snap_a["sessionRouteCount"], 0);
+    assert_eq!(snap_a["cascadeIntentCount"], 0);
+
+    let listener_b = TcpListener::bind(SocketAddr::new(ip, 0)).await.unwrap();
+    let addr_b = listener_b.local_addr().unwrap();
+    let (stop_b_tx, stop_b_rx) = tokio::sync::oneshot::channel::<()>();
+    let handle_b = tokio::spawn(liveman::serve(
+        make_cfg(addr_b, 100),
+        listener_b,
+        async move {
+            let _ = stop_b_rx.await;
+        },
+    ));
+
+    let snap_b_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Ok(resp) = client
+            .get(format!("http://{addr_b}/api/cluster-state"))
+            .send()
+            .await
+            && resp.status().is_success()
+        {
+            let snap_b: serde_json::Value = resp.json().await.unwrap();
+            assert_eq!(snap_b["sessionRouteCount"], 0);
+            assert_eq!(snap_b["cascadeIntentCount"], 0);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < snap_b_deadline,
+            "replica B did not serve /api/cluster-state"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    // Graceful shutdown of replica A must release the recorder lease promptly
+    // so replica B takes over well before the 4s lease TTL expires.
+    let _ = stop_a_tx.send(());
+    tokio::time::timeout(std::time::Duration::from_secs(5), handle_a)
+        .await
+        .expect("replica A did not shut down promptly")
+        .unwrap();
+    let hits_after_a = record_hits.load(Ordering::SeqCst);
+    let failover_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if record_hits.load(Ordering::SeqCst) > hits_after_a {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < failover_deadline,
+            "replica B did not take over recorder lease promptly after replica A stopped"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    let _ = stop_b_tx.send(());
+    tokio::time::timeout(std::time::Duration::from_secs(5), handle_b)
+        .await
+        .expect("replica B did not shut down promptly")
+        .unwrap();
+}
+
 #[tokio::test]
 async fn test_liveion_ipv6() {
     let cfg = liveion::config::Config::default();

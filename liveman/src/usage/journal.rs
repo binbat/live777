@@ -74,36 +74,60 @@ impl Journal {
             "CREATE TABLE IF NOT EXISTS usage_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS usage_totals (node_id TEXT NOT NULL, stream_id TEXT NOT NULL, measure_key TEXT NOT NULL, total BIGINT NOT NULL, PRIMARY KEY (node_id,stream_id,measure_key))",
         ];
-        for s in schema {
-            db.execute(Statement::from_string(backend, s)).await?;
-        }
-        let journal = Self {
-            db,
-            identity: String::new().into(),
-        };
-        let identity: String = match journal
-            .query(
-                "SELECT value FROM usage_state WHERE key=?1",
-                vec![v_str("journal-id".into())],
-            )
-            .await?
-            .first()
-        {
-            Some(row) => row.try_get("", "value")?,
-            None => {
-                let id = uuid::Uuid::new_v4().to_string();
-                journal
-                    .exec(
-                        "INSERT INTO usage_state VALUES(?1,?2)",
-                        vec![v_str("journal-id".into()), v_str(id.clone())],
-                    )
-                    .await?;
-                id
+        let candidate_id = uuid::Uuid::new_v4().to_string();
+        let identity: String = if backend == DbBackend::Postgres {
+            let txn = db.begin().await?;
+            txn.execute(Statement::from_string(
+                DbBackend::Postgres,
+                "SELECT pg_advisory_xact_lock(7778893)".to_string(),
+            ))
+            .await?;
+            for s in schema {
+                txn.execute(Statement::from_string(backend, s)).await?;
             }
+            txn.execute(Statement::from_sql_and_values(
+                backend,
+                placeholders(
+                    backend,
+                    "INSERT INTO usage_state (key,value) VALUES(?1,?2) ON CONFLICT(key) DO NOTHING",
+                ),
+                sea_orm::Values(vec![v_str("journal-id".into()), v_str(candidate_id)]),
+            ))
+            .await?;
+            let row = txn
+                .query_one(Statement::from_sql_and_values(
+                    backend,
+                    placeholders(backend, "SELECT value FROM usage_state WHERE key=?1"),
+                    sea_orm::Values(vec![v_str("journal-id".into())]),
+                ))
+                .await?
+                .context("usage_state journal-id missing after bootstrap")?;
+            let id: String = row.try_get("", "value")?;
+            txn.commit().await?;
+            id
+        } else {
+            for s in schema {
+                db.execute(Statement::from_string(backend, s)).await?;
+            }
+            db.execute(Statement::from_sql_and_values(
+                backend,
+                "INSERT INTO usage_state (key,value) VALUES(?1,?2) ON CONFLICT(key) DO NOTHING",
+                sea_orm::Values(vec![v_str("journal-id".into()), v_str(candidate_id)]),
+            ))
+            .await?;
+            let row = db
+                .query_one(Statement::from_sql_and_values(
+                    backend,
+                    "SELECT value FROM usage_state WHERE key=?1",
+                    sea_orm::Values(vec![v_str("journal-id".into())]),
+                ))
+                .await?
+                .context("usage_state journal-id missing after bootstrap")?;
+            row.try_get("", "value")?
         };
         Ok(Self {
+            db,
             identity: identity.into(),
-            ..journal
         })
     }
     pub async fn set_state(&self, key: &str, value: &str) -> Result<()> {
@@ -165,6 +189,9 @@ impl Journal {
         records: Vec<Record>,
         state: Vec<(String, String)>,
     ) -> Result<()> {
+        if records.is_empty() && state.is_empty() {
+            return Ok(());
+        }
         let txn = self.db.begin().await?;
         let backend = self.db.get_database_backend();
         let stmt = |sql: &str, values: Vec<Value>| {
@@ -174,6 +201,29 @@ impl Journal {
                 sea_orm::Values(values),
             )
         };
+        // Accepted writes already serialize on this sequence row. Lock it
+        // before reading records so concurrent first imports of the same id
+        // cannot both calculate a delta from an absent row.
+        if backend == DbBackend::Postgres {
+            txn.query_one(stmt(
+                "SELECT id FROM usage_meta WHERE id=1 FOR UPDATE",
+                vec![],
+            ))
+            .await?
+            .context("usage_meta row missing")?;
+        } else if backend == DbBackend::Sqlite {
+            // Promote SQLite's `BEGIN DEFERRED` transaction to a RESERVED
+            // write lock before any SELECT so concurrent pooled writers wait
+            // on `busy_timeout` instead of failing with SQLITE_BUSY_SNAPSHOT.
+            let touched = txn
+                .execute(stmt(
+                    "UPDATE usage_meta SET sequence=sequence WHERE id=1",
+                    vec![],
+                ))
+                .await?
+                .rows_affected();
+            ensure!(touched == 1, "usage_meta row missing");
+        }
         for (key, value) in state {
             txn.execute(stmt(
                 "INSERT INTO usage_state VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -190,11 +240,13 @@ impl Journal {
                 "invalid usage record identity"
             );
             record.context.validate()?;
+            let select_sql = if backend == DbBackend::Postgres {
+                "SELECT revision,body FROM usage_records WHERE id=?1 FOR UPDATE"
+            } else {
+                "SELECT revision,body FROM usage_records WHERE id=?1"
+            };
             let old = txn
-                .query_one(stmt(
-                    "SELECT revision,body FROM usage_records WHERE id=?1",
-                    vec![v_str(record.id.clone())],
-                ))
+                .query_one(stmt(select_sql, vec![v_str(record.id.clone())]))
                 .await?;
             let old_revision = old
                 .as_ref()
@@ -251,7 +303,7 @@ impl Journal {
         }
         for ((node_id, stream_id, measure_key), total) in deltas {
             txn.execute(stmt(
-                "INSERT INTO usage_totals VALUES(?1,?2,?3,?4) ON CONFLICT(node_id,stream_id,measure_key) DO UPDATE SET total=total+excluded.total",
+                "INSERT INTO usage_totals VALUES(?1,?2,?3,?4) ON CONFLICT(node_id,stream_id,measure_key) DO UPDATE SET total=usage_totals.total+excluded.total",
                 vec![
                     v_str(node_id),
                     v_str(stream_id),
@@ -478,5 +530,114 @@ mod tests {
         assert!(db.import_with_state(bad, vec![]).await.is_err());
         let after: u64 = db.totals().await.unwrap().iter().map(|t| t.total).sum();
         assert_eq!(after, 200);
+    }
+
+    #[tokio::test]
+    async fn sqlite_concurrent_pool_imports_do_not_double_count_or_fail_busy_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = crate::service::database::normalize_sqlite_url(&format!(
+            "sqlite://{}?mode=rwc",
+            dir.path().join("journal.db").display()
+        ))
+        .unwrap();
+        let mut opt = sea_orm::ConnectOptions::new(url);
+        opt.max_connections(4);
+        let db = Database::connect(opt).await.unwrap();
+        let journal = Journal::open(db).await.unwrap();
+
+        let (j1, j2, j3, j4) = (
+            journal.clone(),
+            journal.clone(),
+            journal.clone(),
+            journal.clone(),
+        );
+        tokio::try_join!(
+            j1.import(vec![metered("s1", 1, 100)]),
+            j2.import(vec![metered("s1", 1, 100)]),
+            j3.import(vec![metered("s1", 1, 100)]),
+            j4.import(vec![metered("s1", 1, 100)]),
+        )
+        .unwrap();
+        let totals = journal.totals().await.unwrap();
+        assert_eq!(totals.len(), 1);
+        assert_eq!(totals[0].total, 100);
+
+        tokio::try_join!(
+            j1.import(vec![metered("s1", 2, 160)]),
+            j2.import(vec![metered("s1", 2, 160)]),
+            j3.import(vec![metered("s1", 2, 160)]),
+            j4.import(vec![metered("s1", 2, 160)]),
+        )
+        .unwrap();
+        let totals = journal.totals().await.unwrap();
+        assert_eq!(totals.len(), 1);
+        assert_eq!(totals[0].total, 160);
+    }
+}
+
+#[cfg(all(test, feature = "postgres"))]
+mod postgres_tests {
+    use super::*;
+    use sea_orm::Database;
+
+    #[tokio::test]
+    async fn postgres_concurrent_open_and_delta_import_work() {
+        let Some(admin_url) = std::env::var("LIVEMAN_TEST_DATABASE_URL")
+            .ok()
+            .filter(|v| !v.is_empty())
+        else {
+            return;
+        };
+        let (database_url, db_name) =
+            crate::service::database::create_test_postgres_database(&admin_url)
+                .await
+                .unwrap();
+
+        let handle = tokio::spawn(async move {
+            let db_a = Database::connect(&database_url).await.unwrap();
+            let db_b = Database::connect(&database_url).await.unwrap();
+            let (ja, jb) = tokio::try_join!(Journal::open(db_a), Journal::open(db_b)).unwrap();
+            assert_eq!(ja.identity, jb.identity);
+
+            let mut r1 = Record {
+                id: "s1".into(),
+                revision: 1,
+                node_id: "edge".into(),
+                stream_id: "cam".into(),
+                ..Default::default()
+            };
+            r1.measurements
+                .insert("sfu.transport.ingress.bytes".into(), 100);
+            tokio::try_join!(
+                ja.import_with_state(vec![r1.clone()], vec![]),
+                jb.import_with_state(vec![r1.clone()], vec![])
+            )
+            .unwrap();
+
+            let totals = ja.totals().await.unwrap();
+            assert_eq!(totals.len(), 1);
+            assert_eq!(totals[0].total, 100);
+
+            r1.revision = 2;
+            r1.measurements
+                .insert("sfu.transport.ingress.bytes".into(), 160);
+            tokio::try_join!(
+                ja.import_with_state(vec![r1.clone()], vec![]),
+                jb.import_with_state(vec![r1], vec![])
+            )
+            .unwrap();
+
+            let totals = ja.totals().await.unwrap();
+            assert_eq!(totals.len(), 1);
+            assert_eq!(totals[0].total, 160);
+        });
+
+        let result = handle.await;
+        crate::service::database::drop_test_postgres_database(&admin_url, &db_name)
+            .await
+            .unwrap();
+        if let Err(err) = result {
+            std::panic::resume_unwind(err.into_panic());
+        }
     }
 }

@@ -39,6 +39,25 @@ max_connections = 10
 connect_timeout = 30
 ```
 
+### 集群状态与多副本选主租约
+
+Liveman 在配置的数据库中持久化共享 HA 状态（节点策略、会话路由、级联意图、选主租约以及持久化的 `record_sync` 游标）。多副本通过数据库租约（`liveman_leader_leases`）协调单例后台任务（`recorder` 角色负责 `auto_record_check` / `auto_record_rotate` / `record_sync`，`usage` 角色负责节点与 TURN 用量采集）。优雅停机时，当前主副本会先排空后台任务再释放租约，避免备用副本重叠执行。
+
+```toml
+[cluster_state]
+# 复制会话路由保留时长（秒，默认 604800 = 7 天）
+session_route_ttl_secs = 604800
+
+# 过期会话路由清理间隔（秒，默认 60）
+cleanup_interval_secs = 60
+
+# 单次清理删除的最大过期行数（默认 500）
+cleanup_batch_size = 500
+
+# 单例后台任务选主租约 TTL（秒，默认 30）
+leader_lease_ttl_secs = 30
+```
+
 ## 录制索引与存储
 
 录制系统在数据库中存储日期索引（manifest 位置），实际媒体文件保存在配置的存储后端（文件系统或 S3）中。
