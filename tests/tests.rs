@@ -2154,6 +2154,7 @@ async fn test_stream_scoped_jwt_session_and_layer_auth() {
                     .as_secs()
                     + 3600,
                 mode,
+                sub: None,
             })
             .unwrap()
     };
@@ -2413,6 +2414,16 @@ async fn test_stream_scoped_jwt_session_and_layer_auth() {
 }
 
 fn auth_test_jwt(secret: &str, id: &str, mode: u8, expires_in: u64) -> String {
+    auth_test_jwt_with_sub(secret, id, mode, expires_in, None)
+}
+
+fn auth_test_jwt_with_sub(
+    secret: &str,
+    id: &str,
+    mode: u8,
+    expires_in: u64,
+    sub: Option<&str>,
+) -> String {
     auth::Keys::new(secret.as_bytes())
         .token(auth::claims::Claims {
             id: id.to_string(),
@@ -2422,6 +2433,7 @@ fn auth_test_jwt(secret: &str, id: &str, mode: u8, expires_in: u64) -> String {
                 .as_secs()
                 + expires_in,
             mode,
+            sub: sub.map(str::to_string),
         })
         .unwrap()
 }
@@ -2633,15 +2645,41 @@ async fn test_stream_scoped_jwt_enforces_session_ownership() {
             http::StatusCode::FORBIDDEN
         );
     }
+    for method in [http::Method::GET, http::Method::POST, http::Method::DELETE] {
+        assert_eq!(
+            auth_test_request(
+                &client,
+                method,
+                &format!("{subscriber_url}/layer"),
+                &other_r_token,
+            )
+            .await,
+            http::StatusCode::FORBIDDEN
+        );
+    }
+    // Nonexistent session IDs must not bypass ownership to leak stream layers.
+    assert_eq!(
+        auth_test_request(
+            &client,
+            http::Method::GET,
+            &format!(
+                "http://{addr}{}",
+                api::path::session_layer("cam1", "nonexistent")
+            ),
+            &other_r_token,
+        )
+        .await,
+        http::StatusCode::NOT_FOUND
+    );
     assert_eq!(
         auth_test_request(
             &client,
             http::Method::POST,
-            &format!("{subscriber_url}/layer"),
+            &format!("http://{addr}{}", api::path::session("cam1", "nonexistent")),
             &other_r_token,
         )
         .await,
-        http::StatusCode::FORBIDDEN
+        http::StatusCode::NOT_FOUND
     );
     assert_eq!(
         auth_test_request(
@@ -2687,6 +2725,96 @@ async fn test_stream_scoped_jwt_enforces_session_ownership() {
         http::StatusCode::NO_CONTENT
     );
 
+    // Distinct `sub` claims isolate viewers sharing the same `exp`, and a
+    // refreshed token with the same `sub` keeps ownership of the session.
+    let sub_a_v1 = auth_test_jwt_with_sub(secret, "cam1", 4, 3600, Some("viewer-a"));
+    let sub_a_v2 = auth_test_jwt_with_sub(secret, "cam1", 4, 7200, Some("viewer-a"));
+    let sub_b_v1 = auth_test_jwt_with_sub(secret, "cam1", 4, 3600, Some("viewer-b"));
+    let (sub_pub, sub_pub_loc) = publish_auth_test_peer(
+        format!("http://{addr}{}", api::path::whip("cam1")),
+        &w_token,
+    )
+    .await;
+    let (sub_viewer, sub_viewer_loc) = subscribe_auth_test_peer(
+        format!("http://{addr}{}", api::path::whep("cam1")),
+        &sub_a_v1,
+    )
+    .await;
+    let sub_viewer_url = format!("http://{addr}{sub_viewer_loc}");
+    assert_eq!(
+        auth_test_request(&client, http::Method::DELETE, &sub_viewer_url, &sub_b_v1).await,
+        http::StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        auth_test_request(&client, http::Method::PATCH, &sub_viewer_url, &sub_a_v2).await,
+        http::StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        auth_test_request(&client, http::Method::DELETE, &sub_viewer_url, &sub_a_v2).await,
+        http::StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        auth_test_request(
+            &client,
+            http::Method::DELETE,
+            &format!("http://{addr}{sub_pub_loc}"),
+            &w_token,
+        )
+        .await,
+        http::StatusCode::NO_CONTENT
+    );
+    sub_pub.close().await.unwrap();
+    sub_viewer.close().await.unwrap();
+
+    // UTF-8 and literal-percent stream IDs round-trip cleanly with encoded headers.
+    for stream_id in ["摄像头", "%63am1"] {
+        let pub_tok = auth_test_jwt(secret, stream_id, 2, 3600);
+        let sub_tok = auth_test_jwt(secret, stream_id, 4, 3600);
+        let other_tok = auth_test_jwt(secret, stream_id, 4, 3601);
+        let (spub, spub_loc) = publish_auth_test_peer(
+            format!("http://{addr}{}", api::path::whip(stream_id)),
+            &pub_tok,
+        )
+        .await;
+        let expected_prefix = format!("/session/{}/", api::path::encode_segment(stream_id));
+        assert!(
+            spub_loc.starts_with(&expected_prefix),
+            "unexpected Location {spub_loc} for stream {stream_id}"
+        );
+        let (ssub, ssub_loc) = subscribe_auth_test_peer(
+            format!("http://{addr}{}", api::path::whep(stream_id)),
+            &sub_tok,
+        )
+        .await;
+        assert!(ssub_loc.starts_with(&expected_prefix));
+        let ssub_url = format!("http://{addr}{ssub_loc}");
+        let spub_url = format!("http://{addr}{spub_loc}");
+        assert_eq!(
+            auth_test_request(&client, http::Method::PATCH, &ssub_url, &sub_tok).await,
+            http::StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            auth_test_request(&client, http::Method::DELETE, &ssub_url, &other_tok).await,
+            http::StatusCode::FORBIDDEN
+        );
+        if stream_id == "%63am1" {
+            assert_eq!(
+                auth_test_request(&client, http::Method::DELETE, &spub_url, &x_token).await,
+                http::StatusCode::FORBIDDEN
+            );
+        }
+        assert_eq!(
+            auth_test_request(&client, http::Method::DELETE, &ssub_url, &sub_tok).await,
+            http::StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            auth_test_request(&client, http::Method::DELETE, &spub_url, &pub_tok).await,
+            http::StatusCode::NO_CONTENT
+        );
+        spub.close().await.unwrap();
+        ssub.close().await.unwrap();
+    }
+
     let (managed_publisher, managed_location) = publish_auth_test_peer(
         format!("http://{addr}{}", api::path::whip("cam1")),
         &w_token,
@@ -2708,6 +2836,7 @@ async fn test_stream_scoped_jwt_enforces_session_ownership() {
     managed_publisher.close().await.unwrap();
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn test_liveman_stream_scoped_jwt_enforces_session_ownership() {
     let secret = "liveman-session-owner-secret";
@@ -2792,15 +2921,30 @@ async fn test_liveman_stream_scoped_jwt_enforces_session_ownership() {
             http::StatusCode::FORBIDDEN
         );
     }
+    for method in [http::Method::GET, http::Method::POST, http::Method::DELETE] {
+        assert_eq!(
+            auth_test_request(
+                &client,
+                method,
+                &format!("{subscriber_url}/layer"),
+                &other_r_token,
+            )
+            .await,
+            http::StatusCode::FORBIDDEN
+        );
+    }
     assert_eq!(
         auth_test_request(
             &client,
-            http::Method::POST,
-            &format!("{subscriber_url}/layer"),
+            http::Method::GET,
+            &format!(
+                "http://{liveman_addr}{}",
+                api::path::session_layer("cam1", "nonexistent")
+            ),
             &other_r_token,
         )
         .await,
-        http::StatusCode::FORBIDDEN
+        http::StatusCode::NOT_FOUND
     );
     assert_eq!(
         auth_test_request(
@@ -2813,6 +2957,17 @@ async fn test_liveman_stream_scoped_jwt_enforces_session_ownership() {
         http::StatusCode::FORBIDDEN
     );
 
+    // Owner DELETE on `/layer` must not evict the active session route.
+    assert_eq!(
+        auth_test_request(
+            &client,
+            http::Method::DELETE,
+            &format!("{subscriber_url}/layer"),
+            &r_token,
+        )
+        .await,
+        http::StatusCode::OK
+    );
     assert_eq!(
         auth_test_request(&client, http::Method::PATCH, &subscriber_url, &r_token,).await,
         http::StatusCode::NO_CONTENT
@@ -2825,6 +2980,101 @@ async fn test_liveman_stream_scoped_jwt_enforces_session_ownership() {
         auth_test_request(&client, http::Method::DELETE, &publisher_url, &w_token,).await,
         http::StatusCode::NO_CONTENT
     );
+
+    // Subject-based ownership refresh and isolation through liveman.
+    let sub_a_v1 = auth_test_jwt_with_sub(secret, "cam1", 4, 3600, Some("viewer-a"));
+    let sub_a_v2 = auth_test_jwt_with_sub(secret, "cam1", 4, 7200, Some("viewer-a"));
+    let sub_b_v1 = auth_test_jwt_with_sub(secret, "cam1", 4, 3600, Some("viewer-b"));
+    let (sub_pub, sub_pub_loc) = publish_auth_test_peer(
+        format!(
+            "http://{liveman_addr}{}",
+            api::path::whip_with_node("cam1", "edge0")
+        ),
+        &w_token,
+    )
+    .await;
+    let (sub_viewer, sub_viewer_loc) = subscribe_auth_test_peer(
+        format!(
+            "http://{liveman_addr}{}",
+            api::path::whep_with_node("cam1", "edge0")
+        ),
+        &sub_a_v1,
+    )
+    .await;
+    let sub_viewer_url = format!("http://{liveman_addr}{sub_viewer_loc}");
+    assert_eq!(
+        auth_test_request(&client, http::Method::DELETE, &sub_viewer_url, &sub_b_v1).await,
+        http::StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        auth_test_request(&client, http::Method::PATCH, &sub_viewer_url, &sub_a_v2).await,
+        http::StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        auth_test_request(&client, http::Method::DELETE, &sub_viewer_url, &sub_a_v2).await,
+        http::StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        auth_test_request(
+            &client,
+            http::Method::DELETE,
+            &format!("http://{liveman_addr}{sub_pub_loc}"),
+            &w_token,
+        )
+        .await,
+        http::StatusCode::NO_CONTENT
+    );
+    sub_pub.close().await.unwrap();
+    sub_viewer.close().await.unwrap();
+
+    // UTF-8 and literal-percent stream IDs through node-pinned liveman routes.
+    for stream_id in ["摄像头", "%63am1"] {
+        let pub_tok = auth_test_jwt(secret, stream_id, 2, 3600);
+        let sub_tok = auth_test_jwt(secret, stream_id, 4, 3600);
+        let other_tok = auth_test_jwt(secret, stream_id, 4, 3601);
+        let (spub, spub_loc) = publish_auth_test_peer(
+            format!(
+                "http://{liveman_addr}{}",
+                api::path::whip_with_node(stream_id, "edge0")
+            ),
+            &pub_tok,
+        )
+        .await;
+        let expected_prefix = format!("/session/{}/", api::path::encode_segment(stream_id));
+        assert!(
+            spub_loc.starts_with(&expected_prefix),
+            "unexpected Location {spub_loc} for stream {stream_id}"
+        );
+        let (ssub, ssub_loc) = subscribe_auth_test_peer(
+            format!(
+                "http://{liveman_addr}{}",
+                api::path::whep_with_node(stream_id, "edge0")
+            ),
+            &sub_tok,
+        )
+        .await;
+        assert!(ssub_loc.starts_with(&expected_prefix));
+        let ssub_url = format!("http://{liveman_addr}{ssub_loc}");
+        let spub_url = format!("http://{liveman_addr}{spub_loc}");
+        assert_eq!(
+            auth_test_request(&client, http::Method::PATCH, &ssub_url, &sub_tok).await,
+            http::StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            auth_test_request(&client, http::Method::DELETE, &ssub_url, &other_tok).await,
+            http::StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            auth_test_request(&client, http::Method::DELETE, &ssub_url, &sub_tok).await,
+            http::StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            auth_test_request(&client, http::Method::DELETE, &spub_url, &pub_tok).await,
+            http::StatusCode::NO_CONTENT
+        );
+        spub.close().await.unwrap();
+        ssub.close().await.unwrap();
+    }
 
     publisher.close().await.unwrap();
     subscriber.close().await.unwrap();

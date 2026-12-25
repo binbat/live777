@@ -160,6 +160,7 @@ name = "api"
 version = "0.10.2"
 dependencies = [
  "http 1.6.0",
+ "percent-encoding",
  "serde",
  "serde_html_form 0.4.2",
  "serde_json",

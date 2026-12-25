@@ -13,7 +13,7 @@ use crate::AppState;
 use crate::route::sdp::maybe_filter_codecs;
 
 pub fn route() -> Router<AppState> {
-    Router::new().route(&api::path::whep("{stream}"), post(whep))
+    Router::new().route(api::path::route::WHEP, post(whep))
 }
 async fn whep(
     State(state): State<AppState>,
@@ -37,7 +37,7 @@ async fn whep(
     debug!("offer: {}", offer.sdp);
     let (answer, session) = match state
         .stream_manager
-        .subscribe_with_owner(
+        .subscribe(
             stream.clone(),
             offer,
             principal.map(|principal| principal.0),

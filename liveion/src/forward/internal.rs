@@ -1581,6 +1581,14 @@ impl PeerForwardInternal {
             .any(|track| matches!(track, PublishTrackRemote::Virtual(_)))
     }
 
+    pub(crate) async fn has_subscribe_session(&self, id: &str) -> bool {
+        self.subscribe_group
+            .read()
+            .await
+            .iter()
+            .any(|subscribe| subscribe.id == id)
+    }
+
     pub(crate) async fn is_session_owner(
         &self,
         id: &str,
@@ -2089,18 +2097,7 @@ impl PeerForwardInternal {
 
     /// Register a publish session. Returns the new session ID and its
     /// cancellation token (cancelled on drop when the session is removed).
-    #[allow(dead_code)]
     pub(crate) async fn set_publish(
-        &self,
-        peer: Arc<dyn PeerConnection>,
-        cascade: Option<CascadeInfo>,
-        connection_state_rx: watch::Receiver<RTCPeerConnectionState>,
-    ) -> Result<(String, CancellationToken)> {
-        self.set_publish_with_owner(peer, cascade, connection_state_rx, None)
-            .await
-    }
-
-    pub(crate) async fn set_publish_with_owner(
         &self,
         peer: Arc<dyn PeerConnection>,
         cascade: Option<CascadeInfo>,
@@ -2935,27 +2932,7 @@ impl PeerForwardInternal {
     /// Register a subscribe session. `session_id` is allocated by
     /// [`Self::new_subscription_peer`] and returned on success along with its
     /// cancellation token (cancelled on drop when the session is removed).
-    #[allow(dead_code)]
     pub async fn add_subscribe(
-        &self,
-        peer: Arc<dyn PeerConnection>,
-        cascade: Option<CascadeInfo>,
-        media_info: MediaInfo,
-        connection_state_rx: watch::Receiver<RTCPeerConnectionState>,
-        session_id: String,
-    ) -> Result<(String, CancellationToken)> {
-        self.add_subscribe_with_owner(
-            peer,
-            cascade,
-            media_info,
-            connection_state_rx,
-            session_id,
-            None,
-        )
-        .await
-    }
-
-    pub async fn add_subscribe_with_owner(
         &self,
         peer: Arc<dyn PeerConnection>,
         cascade: Option<CascadeInfo>,
@@ -3156,11 +3133,10 @@ impl PeerForwardInternal {
         let subscribe_group = self.subscribe_group.read().await;
         for subscribe in subscribe_group.iter() {
             if subscribe.id == id {
-                subscribe.select_kind_rid(kind, rid)?;
-                break;
+                return subscribe.select_kind_rid(kind, rid);
             }
         }
-        Ok(())
+        Err(AppError::session_not_found("session not exists"))
     }
 
     pub(crate) async fn subscribe_data_channel(
@@ -4073,7 +4049,7 @@ mod dc_tests {
 
             assert!(
                 internal
-                    .set_publish(peer.clone(), None, state_rx.clone())
+                    .set_publish(peer.clone(), None, state_rx.clone(), None)
                     .await
                     .is_err(),
                 "set_publish must reject a peer already in {terminal}"
@@ -4094,6 +4070,7 @@ mod dc_tests {
                         media_info,
                         state_rx,
                         "sess-pre-reg".to_string(),
+                        None,
                     )
                     .await
                     .is_err(),

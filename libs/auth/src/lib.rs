@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use anyhow::Error;
 use headers::authorization::{Bearer, Credentials};
 use http::{StatusCode, header};
-use ring::digest::{SHA256, digest};
+use ring::digest::{Context, SHA256};
 
 use axum::{
     extract::{Request, State},
@@ -24,12 +24,25 @@ pub struct AuthPrincipal([u8; 32]);
 
 impl AuthPrincipal {
     pub fn from_token(token: &str) -> Self {
-        Self(
-            digest(&SHA256, token.as_bytes())
-                .as_ref()
-                .try_into()
-                .unwrap(),
-        )
+        Self::hash_with_domain(b"token\0", token.as_bytes())
+    }
+
+    pub fn from_subject(sub: &str) -> Self {
+        Self::hash_with_domain(b"jwt-sub\0", sub.as_bytes())
+    }
+
+    pub fn from_claims_or_token(claims: &Claims, raw_token: &str) -> Self {
+        match claims.sub.as_deref().filter(|sub| !sub.is_empty()) {
+            Some(sub) => Self::from_subject(sub),
+            None => Self::from_token(raw_token),
+        }
+    }
+
+    fn hash_with_domain(domain: &[u8], value: &[u8]) -> Self {
+        let mut ctx = Context::new(&SHA256);
+        ctx.update(domain);
+        ctx.update(value);
+        Self(ctx.finish().as_ref().try_into().unwrap())
     }
 }
 
@@ -75,6 +88,7 @@ pub async fn validate_middleware(
                 id: ANY_ID.to_string(),
                 exp: 0,
                 mode: 7,
+                sub: None,
             });
             return true;
         }
@@ -82,17 +96,20 @@ pub async fn validate_middleware(
         if let Some(auth_header) = request.headers().get(header::AUTHORIZATION)
             && let Some(bearer) = Bearer::decode(auth_header)
         {
-            let principal = AuthPrincipal::from_token(bearer.token());
             if state.tokens.contains(bearer.token()) {
-                request.extensions_mut().insert(principal);
+                request
+                    .extensions_mut()
+                    .insert(AuthPrincipal::from_token(bearer.token()));
                 request.extensions_mut().insert(Claims {
                     id: ANY_ID.to_string(),
                     exp: 0,
                     mode: 7,
+                    sub: None,
                 });
                 return true;
             }
             if let Ok(claims) = jwt::decode(bearer.token(), &state.secret) {
+                let principal = AuthPrincipal::from_claims_or_token(&claims, bearer.token());
                 request.extensions_mut().insert(principal);
                 request.extensions_mut().insert(claims);
                 return true;
@@ -108,5 +125,47 @@ pub async fn validate_middleware(
             .status(StatusCode::UNAUTHORIZED)
             .body(axum::body::Body::default())
             .unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn claims(exp: u64, sub: Option<&str>) -> Claims {
+        Claims {
+            id: "cam1".to_string(),
+            exp,
+            mode: 4,
+            sub: sub.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn principal_derives_from_non_empty_subject_with_domain_separation() {
+        let a_v1 = claims(2_000_000_000, Some("viewer-a"));
+        let a_v2 = claims(2_000_000_600, Some("viewer-a"));
+        let b_v1 = claims(2_000_000_000, Some("viewer-b"));
+
+        let pa1 = AuthPrincipal::from_claims_or_token(&a_v1, "tok-a1");
+        let pa2 = AuthPrincipal::from_claims_or_token(&a_v2, "tok-a2");
+        let pb1 = AuthPrincipal::from_claims_or_token(&b_v1, "tok-b1");
+
+        assert_eq!(pa1, pa2);
+        assert_ne!(pa1, pb1);
+        assert_ne!(pa1, AuthPrincipal::from_token("viewer-a"));
+    }
+
+    #[test]
+    fn principal_falls_back_to_raw_token_when_subject_absent_or_empty() {
+        let none_sub = claims(2_000_000_000, None);
+        let empty_sub = claims(2_000_000_000, Some(""));
+
+        let p1 = AuthPrincipal::from_claims_or_token(&none_sub, "tok-1");
+        let p2 = AuthPrincipal::from_claims_or_token(&empty_sub, "tok-2");
+
+        assert_eq!(p1, AuthPrincipal::from_token("tok-1"));
+        assert_eq!(p2, AuthPrincipal::from_token("tok-2"));
+        assert_ne!(p1, p2);
     }
 }

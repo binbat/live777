@@ -35,24 +35,18 @@ pub struct QueryExtract {
 
 pub fn route() -> Router<AppState> {
     Router::new()
-        .route(&api::path::whip("{stream}"), post(whip))
-        .route(&api::path::whep("{stream}"), post(whep))
+        .route(api::path::route::WHIP, post(whip))
+        .route(api::path::route::WHEP, post(whep))
         .route(
-            &api::path::session("{stream}", "{session}"),
+            api::path::route::SESSION,
             post(session).patch(session).delete(session),
         )
         .route(
-            &api::path::session_layer("{stream}", "{session}"),
-            get(session).post(session).delete(session),
+            api::path::route::SESSION_LAYER,
+            get(session_layer).post(session_layer).delete(session_layer),
         )
-        .route(
-            &api::path::whip_with_node("{stream}", "{alias}"),
-            post(api_whip),
-        )
-        .route(
-            &api::path::whep_with_node("{stream}", "{alias}"),
-            post(api_whep),
-        )
+        .route(api::path::route::WHIP_WITH_NODE, post(api_whip))
+        .route(api::path::route::WHEP_WITH_NODE, post(api_whep))
         .route("/api/nodes/", get(node::index))
         .route("/api/streams/", get(stream::index))
         .route("/api/streams/{stream}", get(stream::show))
@@ -64,14 +58,22 @@ pub fn route() -> Router<AppState> {
         .merge(storage::route())
 }
 
+fn rewrite_upstream_path(req: &mut Request, path: String) -> Result<()> {
+    let uri = match req.uri().query() {
+        Some(query) => format!("{path}?{query}"),
+        None => path,
+    };
+    *req.uri_mut() = Uri::try_from(uri).map_err(|e| AppError::InternalServerError(e.into()))?;
+    Ok(())
+}
+
 async fn api_whip(
     State(state): State<AppState>,
     Path((alias, stream)): Path<(String, String)>,
     mut req: Request,
 ) -> Result<Response> {
     let owner = req.extensions().get::<AuthPrincipal>().copied();
-    let uri = format!("/whip/{stream}");
-    *req.uri_mut() = Uri::try_from(uri).unwrap();
+    rewrite_upstream_path(&mut req, api::path::whip(&stream))?;
 
     match state.storage.get_map_server().get(&alias).cloned() {
         Some(server) => {
@@ -90,8 +92,7 @@ async fn api_whep(
     mut req: Request,
 ) -> Result<Response> {
     let owner = req.extensions().get::<AuthPrincipal>().copied();
-    let uri = format!("/whep/{stream}");
-    *req.uri_mut() = Uri::try_from(uri).unwrap();
+    rewrite_upstream_path(&mut req, api::path::whep(&stream))?;
 
     match state.storage.get_map_server().get(&alias).cloned() {
         Some(server) => {
@@ -303,14 +304,34 @@ async fn whep(
 }
 
 async fn session(
-    State(mut state): State<AppState>,
+    State(state): State<AppState>,
     Path((stream, session)): Path<(String, String)>,
     req: Request,
+) -> Result<Response> {
+    let evict_on_delete = req.method() == http::Method::DELETE;
+    proxy_session(state, stream, session, req, evict_on_delete).await
+}
+
+async fn session_layer(
+    State(state): State<AppState>,
+    Path((stream, session)): Path<(String, String)>,
+    req: Request,
+) -> Result<Response> {
+    // DELETE /session/{stream}/{session}/layer un-selects the layer; the
+    // session itself remains active in the routing table.
+    proxy_session(state, stream, session, req, false).await
+}
+
+async fn proxy_session(
+    mut state: AppState,
+    stream: String,
+    session: String,
+    req: Request,
+    evict_on_delete: bool,
 ) -> Result<Response> {
     let claims = req.extensions().get::<Claims>().cloned();
     let principal = req.extensions().get::<AuthPrincipal>().copied();
     let session_path = api::path::session(&stream, &session);
-    let is_delete = req.method() == http::Method::DELETE;
     match state.storage.session_get(session_path.clone()).await {
         Ok((server, owner)) => {
             let management = claims
@@ -322,7 +343,7 @@ async fn session(
             let res = request_proxy(state.clone(), req, &server).await?;
             // A deleted session leaves the routing table immediately; the
             // node snapshot (SSE or poll) only converges later.
-            if is_delete && res.status().is_success() {
+            if evict_on_delete && res.status().is_success() {
                 state.storage.session_remove(&session_path).await?;
             }
             Ok(res)

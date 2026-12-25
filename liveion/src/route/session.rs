@@ -17,13 +17,13 @@ use crate::{constant, forward};
 pub fn route() -> Router<AppState> {
     Router::new()
         .route(
-            &api::path::session("{stream}", "{session}"),
+            api::path::route::SESSION,
             post(change_resource)
                 .patch(add_ice_candidate)
                 .delete(remove_stream_session),
         )
         .route(
-            &api::path::session_layer("{stream}", "{session}"),
+            api::path::route::SESSION_LAYER,
             get(get_layer).post(select_layer).delete(un_select_layer),
         )
 }
@@ -143,7 +143,7 @@ async fn get_layer(
     Ok(Json(
         state
             .stream_manager
-            .layers(stream)
+            .session_layers(stream, &session)
             .await?
             .into_iter()
             .map(|layer| layer.into())

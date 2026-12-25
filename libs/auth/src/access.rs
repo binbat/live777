@@ -96,10 +96,25 @@ fn record_object_path_matches(path: &str, id: &str) -> bool {
     let Some(path) = path.strip_prefix("/api/record/object/") else {
         return false;
     };
-    decoded_segment(path).is_some_and(|path| {
-        path.split('/')
-            .next()
-            .is_some_and(|stream| !stream.is_empty() && stream == id)
+    decoded_segment(path).is_some_and(|decoded| {
+        if decoded.contains('\\') || decoded.contains('\0') {
+            return false;
+        }
+        let mut segments = decoded.split('/');
+        let Some(first) = segments.next() else {
+            return false;
+        };
+        if first.is_empty() || first == "." || first == ".." || first != id {
+            return false;
+        }
+        let mut has_object_segment = false;
+        for seg in segments {
+            if seg.is_empty() || seg == "." || seg == ".." {
+                return false;
+            }
+            has_object_segment = true;
+        }
+        has_object_segment
     })
 }
 
@@ -205,6 +220,7 @@ mod tests {
             id: id.to_string(),
             exp: 0,
             mode,
+            sub: None,
         }
     }
 
@@ -516,6 +532,21 @@ mod tests {
             &Method::GET,
             "/api/record/object/cam1%2Ffoo/1/manifest.mpd"
         ));
+        for traversal in [
+            "/api/record/object/cam1/%2e%2e/cam2/1/manifest.mpd",
+            "/api/record/object/cam1/../cam2/1/manifest.mpd",
+            "/api/record/object/cam1%2F..%2Fcam2/1/manifest.mpd",
+            "/api/record/object/cam1/./1/manifest.mpd",
+            "/api/record/object/cam1//1/manifest.mpd",
+            "/api/record/object/cam1/",
+            "/api/record/object/cam1",
+            "/api/record/object/cam1%5C..%5Ccam2/1/manifest.mpd",
+        ] {
+            assert!(
+                !allowed(&claims("cam1", R), &Method::GET, traversal),
+                "expected traversal path to be rejected: {traversal}"
+            );
+        }
         assert!(allowed(
             &claims("cam1", X),
             &Method::POST,

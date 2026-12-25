@@ -9,6 +9,7 @@ authors.workspace = true
 crate-type = ["lib"]
 
 [dependencies]
+percent-encoding = "2.3"
 serde = { workspace = true, features = ["serde_derive"] }
 serde_html_form = "0.4"
 tracing = { workspace = true }

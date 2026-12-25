@@ -681,6 +681,7 @@ async fn test_cable_messages_auth_scopes() {
                     .as_secs()
                     + 3600,
                 mode,
+                sub: None,
             })
             .unwrap()
     };

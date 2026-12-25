@@ -7,6 +7,8 @@ pub struct Claims {
     pub id: String,
     pub exp: u64,
     pub mode: Mode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub: Option<String>,
 }
 
 impl Display for Claims {

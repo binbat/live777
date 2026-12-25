@@ -350,6 +350,10 @@ impl PeerForward {
         self.internal.remove_peer(session).await
     }
 
+    pub async fn has_subscribe_session(&self, session: &str) -> bool {
+        self.internal.has_subscribe_session(session).await
+    }
+
     pub async fn is_session_owner(
         &self,
         session: &str,
@@ -479,7 +483,7 @@ fn parse_twcc_ext_id_from_sdp(sdp: &str) -> u8 {
 
 // publish
 impl PeerForward {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub async fn set_publish(
         &self,
         offer: RTCSessionDescription,
@@ -533,7 +537,7 @@ impl PeerForward {
 
             let (session, _) = self
                 .internal
-                .set_publish_with_owner(peer.clone(), None, connection_state_rx, owner)
+                .set_publish(peer.clone(), None, connection_state_rx, owner)
                 .await?;
 
             // Server-side cable channels are created on the session's first
@@ -638,7 +642,12 @@ impl PeerForward {
                 .await?;
             let (session_id, session_cancel) = self
                 .internal
-                .set_publish(peer.clone(), Some(cascade), prepared.connection_state_rx)
+                .set_publish(
+                    peer.clone(),
+                    Some(cascade),
+                    prepared.connection_state_rx,
+                    None,
+                )
                 .await?;
             Ok(CommittedCascadeSession {
                 peer: peer.clone(),
@@ -984,15 +993,7 @@ impl PeerForward {
         lines.join("\r\n") + "\r\n"
     }
 
-    #[allow(dead_code)]
     pub async fn add_subscribe(
-        &self,
-        offer: RTCSessionDescription,
-    ) -> Result<(RTCSessionDescription, String)> {
-        self.add_subscribe_with_owner(offer, None).await
-    }
-
-    pub async fn add_subscribe_with_owner(
         &self,
         mut offer: RTCSessionDescription,
         owner: Option<AuthPrincipal>,
@@ -1018,7 +1019,7 @@ impl PeerForward {
             let has_data_channel = media_info.has_data_channel;
             let (session, _) = self
                 .internal
-                .add_subscribe_with_owner(
+                .add_subscribe(
                     peer.clone(),
                     None,
                     media_info,
@@ -1117,6 +1118,7 @@ impl PeerForward {
                     prepared.media_info,
                     prepared.connection_state_rx,
                     prepared.session_id,
+                    None,
                 )
                 .await?;
             // Propagate a bad answer instead of reporting an established
@@ -1167,6 +1169,9 @@ impl PeerForward {
     }
 
     pub async fn select_layer(&self, session: String, layer: Option<Layer>) -> Result<()> {
+        if !self.internal.has_subscribe_session(&session).await {
+            return Err(AppError::session_not_found("session not exists"));
+        }
         let rid = if let Some(layer) = layer {
             layer.encoding_id
         } else {
@@ -2319,6 +2324,7 @@ a=end-of-candidates";
                     session_url: None,
                 }),
                 connection_state_rx,
+                None,
             )
             .await?;
 
@@ -2380,6 +2386,7 @@ a=end-of-candidates";
                         session_url: None,
                     }),
                     connection_state_rx,
+                    None,
                 )
                 .await
                 .map(|(id, _)| id);

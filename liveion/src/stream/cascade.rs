@@ -1033,7 +1033,9 @@ mod tests {
         let _dc = pub_peer.create_data_channel("probe", None).await?;
         let offer = pub_peer.create_offer(None).await?;
         pub_peer.set_local_description(offer.clone()).await?;
-        let (_answer, _session_id) = manager.publish(stream.to_string(), offer).await?;
+        let (_answer, _session_id) = manager
+            .publish_with_owner(stream.to_string(), offer, None)
+            .await?;
         Ok(pub_peer)
     }
 
@@ -1110,7 +1112,9 @@ mod tests {
             .await
             .expect("publisher ICE gather");
         let offer_sdp = pub_peer.local_description().await.unwrap();
-        let (answer, _pub_session) = manager.publish(stream.to_string(), offer_sdp).await?;
+        let (answer, _pub_session) = manager
+            .publish_with_owner(stream.to_string(), offer_sdp, None)
+            .await?;
         pub_peer.set_remote_description(answer).await?;
         tokio::time::timeout(Duration::from_secs(5), async {
             while *state_rx.borrow() != RTCPeerConnectionState::Connected {
@@ -1225,7 +1229,7 @@ mod tests {
             );
             let offer = RTCSessionDescription::offer(offer_sdp).expect("parse offer");
             let (answer, _) = down_clone
-                .publish("cascade-push-auth-down".to_string(), offer)
+                .publish_with_owner("cascade-push-auth-down".to_string(), offer, None)
                 .await
                 .expect("downstream publish");
             let resp = format!(
@@ -1328,7 +1332,7 @@ mod tests {
                 );
                 let offer = RTCSessionDescription::offer(offer_sdp).expect("parse offer");
                 let (answer, _) = down_clone
-                    .publish(down_stream_srv, offer)
+                    .publish_with_owner(down_stream_srv, offer, None)
                     .await
                     .expect("downstream publish");
                 let resp = format!(
@@ -1406,7 +1410,7 @@ mod tests {
             );
             let offer = RTCSessionDescription::offer(offer_sdp).expect("parse offer");
             let (answer, _) = up_clone
-                .subscribe("cascade-pull-auth-up".to_string(), offer)
+                .subscribe("cascade-pull-auth-up".to_string(), offer, None)
                 .await
                 .expect("upstream subscribe");
             let resp = format!(
@@ -1509,7 +1513,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
             let offer = RTCSessionDescription::offer(offer_sdp).expect("parse offer");
             let (answer, _) = down_clone
-                .publish("cascade-push-idem-down".to_string(), offer)
+                .publish_with_owner("cascade-push-idem-down".to_string(), offer, None)
                 .await
                 .expect("downstream publish");
             let resp = format!(
@@ -1570,7 +1574,7 @@ mod tests {
             let (_post_line, _post_auth, offer_sdp) = read_http_request(&mut sock).await;
             let offer = RTCSessionDescription::offer(offer_sdp).expect("parse offer");
             let (answer, _) = down_clone
-                .publish("cascade-push-orphan-down".to_string(), offer)
+                .publish_with_owner("cascade-push-orphan-down".to_string(), offer, None)
                 .await
                 .expect("downstream publish");
             // Simulate stream deletion racing with the remote WHIP 201 response.
@@ -1699,7 +1703,7 @@ mod tests {
             let (_post_line, _post_auth, offer_sdp) = read_http_request(&mut sock).await;
             let offer = RTCSessionDescription::offer(offer_sdp).expect("parse offer");
             let (answer, _) = up_clone
-                .subscribe("cascade-pull-idem-up".to_string(), offer)
+                .subscribe("cascade-pull-idem-up".to_string(), offer, None)
                 .await
                 .expect("upstream subscribe");
             let resp = format!(
@@ -1758,7 +1762,7 @@ mod tests {
             let (_post_line, _post_auth, offer_sdp) = read_http_request(&mut sock).await;
             let offer = RTCSessionDescription::offer(offer_sdp.clone()).expect("parse offer");
             let (answer, _) = down_clone
-                .publish("cascade-push-h264-down".to_string(), offer)
+                .publish_with_owner("cascade-push-h264-down".to_string(), offer, None)
                 .await
                 .expect("downstream publish");
             let resp = format!(
@@ -2019,7 +2023,7 @@ mod tests {
         let sub_offer = sub_peer.create_offer(None).await?;
         sub_peer.set_local_description(sub_offer.clone()).await?;
         let (_answer, sub_id) = manager
-            .subscribe("recover-stream".to_string(), sub_offer)
+            .subscribe("recover-stream".to_string(), sub_offer, None)
             .await?;
 
         let infos = manager.info(vec!["recover-stream".to_string()]).await;
@@ -2127,7 +2131,7 @@ mod tests {
             let (_post_line, _post_auth, offer_sdp) = read_http_request(&mut sock).await;
             let offer = RTCSessionDescription::offer(offer_sdp).expect("parse offer");
             let (answer, _) = down_clone
-                .publish("cascade-shutdown-down".to_string(), offer)
+                .publish_with_owner("cascade-shutdown-down".to_string(), offer, None)
                 .await
                 .expect("downstream publish");
             let resp = format!(

@@ -953,11 +953,6 @@ impl Manager {
         emit_stream_deleted(&self.event_sender, &stream, StreamDeleteReason::ApiDeleted);
     }
 
-    #[allow(dead_code)]
-    pub async fn publish(&self, stream: String, offer: RTCSessionDescription) -> Result<Response> {
-        self.publish_with_owner(stream, offer, None).await
-    }
-
     pub async fn publish_with_owner(
         &self,
         stream: String,
@@ -996,16 +991,7 @@ impl Manager {
         }
     }
 
-    #[allow(dead_code)]
     pub async fn subscribe(
-        &self,
-        stream: String,
-        offer: RTCSessionDescription,
-    ) -> Result<Response> {
-        self.subscribe_with_owner(stream, offer, None).await
-    }
-
-    pub async fn subscribe_with_owner(
         &self,
         stream: String,
         offer: RTCSessionDescription,
@@ -1030,7 +1016,7 @@ impl Manager {
             .await;
 
         if let Some(forward) = forward {
-            Ok(forward.add_subscribe_with_owner(offer, owner).await?)
+            Ok(forward.add_subscribe(offer, owner).await?)
         } else {
             Err(AppError::stream_not_found("stream not exists"))
         }
@@ -1182,6 +1168,19 @@ impl Manager {
         } else {
             Err(AppError::stream_not_found("stream not exists"))
         }
+    }
+
+    pub async fn session_layers(&self, stream: String, session: &str) -> Result<Vec<Layer>> {
+        let stream_map = self.stream_map.read().await;
+        let forward = stream_map.get(&stream).cloned();
+        drop(stream_map);
+        let Some(forward) = forward else {
+            return Err(AppError::stream_not_found("stream not exists"));
+        };
+        if !forward.has_subscribe_session(session).await {
+            return Err(AppError::session_not_found("session not exists"));
+        }
+        forward.layers().await
     }
 
     /// Inject a message into a stream's cable. Without `session` the message
@@ -3330,7 +3329,9 @@ mod tests {
                 "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=test\r\nt=0 0\r\n".to_string(),
             )
             .unwrap();
-            let err = manager.publish("od".to_string(), offer).await;
+            let err = manager
+                .publish_with_owner("od".to_string(), offer, None)
+                .await;
             assert!(
                 matches!(err, Err(AppError::StreamSourceActive(_))),
                 "publish onto a source-active stream must be a source-active conflict: {err:?}"

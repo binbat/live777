@@ -13,7 +13,7 @@ use crate::AppState;
 use crate::route::sdp::maybe_filter_codecs;
 
 pub fn route() -> Router<AppState> {
-    Router::new().route(&api::path::whip("{stream}"), post(whip))
+    Router::new().route(api::path::route::WHIP, post(whip))
 }
 
 async fn whip(
