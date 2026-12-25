@@ -54,7 +54,7 @@ async fn upstream(
         .unwrap_or("test");
     Response::builder()
         .status(StatusCode::CREATED)
-        .header(header::LOCATION, format!("/session/{stream}/s1"))
+        .header(header::LOCATION, api::path::session(stream, "s1"))
         .header("x-upstream-node", state.alias)
         .body(Body::from("answer"))
         .unwrap()
@@ -72,6 +72,7 @@ async fn boot_upstream(
     let app = Router::new()
         .route("/api/streams/", get(streams))
         .route("/whip/{*path}", any(upstream))
+        .route("/whep/{*path}", any(upstream))
         .route("/session/{*path}", any(upstream))
         .with_state(UpstreamState {
             alias,
@@ -1156,4 +1157,355 @@ async fn unpinned_whip_republish_escapes_empty_cascade_shell_and_draining_nodes(
         .unwrap();
     assert_eq!(redirected.status(), StatusCode::CREATED);
     assert_eq!(redirected.headers()["x-upstream-node"], "a");
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn cross_replica_session_ownership_enforces_auth_principal() {
+    use auth::{Keys, claims::Claims};
+
+    let directory = tempfile::tempdir().unwrap();
+    let database_url = sqlite_file_url(&directory, "liveman.db");
+    let (a, _calls_a) = boot_upstream("a", "token-a").await;
+    let secret = "ha-ownership-secret";
+    let admin_token = "static-admin-token";
+
+    let boot_auth_liveman = |db_url: String| async move {
+        let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut cfg = liveman::config::Config::default();
+        cfg.http.listen = addr;
+        cfg.database.url = db_url;
+        cfg.auth.secret = secret.to_string();
+        cfg.auth.tokens = vec![admin_token.to_string()];
+        cfg.nodes = vec![node("a", a, "token-a")];
+        cfg.validate().unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        tokio::spawn(liveman::serve(cfg, listener, async {
+            let _ = rx.await;
+        }));
+        (addr, tx)
+    };
+
+    let client = reqwest::Client::new();
+    let wait_ready = |liveman: SocketAddr| {
+        let client = client.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Ok(resp) = client
+                        .get(format!("http://{liveman}/api/nodes/"))
+                        .bearer_auth(admin_token)
+                        .send()
+                        .await
+                        && let Ok(value) = resp.json::<Value>().await
+                        && value[0]["status"] == "running"
+                    {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+    };
+
+    // Let replica A finish SQLite migrations before starting replica B.
+    let (replica_a, _shutdown_a) = boot_auth_liveman(database_url.clone()).await;
+    wait_ready(replica_a).await;
+    let (replica_b, _shutdown_b) = boot_auth_liveman(database_url).await;
+    wait_ready(replica_b).await;
+
+    let mint = |sub: &str, exp: u64, mode: u8| {
+        Keys::new(secret.as_bytes())
+            .token(Claims {
+                id: "room".to_string(),
+                exp,
+                mode,
+                sub: Some(sub.to_string()),
+            })
+            .unwrap()
+    };
+    let viewer_a_v1 = mint("viewer-a", 4_102_444_800, 4);
+    let viewer_a_v2 = mint("viewer-a", 4_102_445_400, 4);
+    let viewer_b = mint("viewer-b", 4_102_444_800, 4);
+
+    let created = client
+        .post(format!("http://{replica_a}/api/whep/a/room"))
+        .bearer_auth(&viewer_a_v1)
+        .body("offer")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+
+    // Different principal on replica B must be rejected with 403.
+    let denied_patch = client
+        .patch(format!("http://{replica_b}/session/room/s1"))
+        .bearer_auth(&viewer_b)
+        .body("candidate")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied_patch.status(), StatusCode::FORBIDDEN);
+    let denied_delete = client
+        .delete(format!("http://{replica_b}/session/room/s1"))
+        .bearer_auth(&viewer_b)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied_delete.status(), StatusCode::FORBIDDEN);
+
+    // Renewed token with the same `sub` succeeds on replica B.
+    let allowed_patch = client
+        .patch(format!("http://{replica_b}/session/room/s1"))
+        .bearer_auth(&viewer_a_v2)
+        .body("candidate")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(allowed_patch.status(), StatusCode::CREATED);
+
+    // Management token may tear down any session on replica B.
+    let admin_delete = client
+        .delete(format!("http://{replica_b}/session/room/s1"))
+        .bearer_auth(admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert!(admin_delete.status().is_success());
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn explicit_multi_destination_cascade_and_recording_lease_work() {
+    let directory = tempfile::tempdir().unwrap();
+    let database_url = sqlite_file_url(&directory, "liveman.db");
+    let (a, _calls_a) = boot_upstream("a", "token-a").await;
+    let (b, _calls_b) = boot_upstream("b", "token-b").await;
+    let (c, _calls_c) = boot_upstream("c", "token-c").await;
+    let dead_listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .unwrap();
+    let offline_addr = dead_listener.local_addr().unwrap();
+    drop(dead_listener);
+
+    let (liveman, _shutdown) = boot_liveman_with_database(
+        vec![
+            node("a", a, "token-a"),
+            node("b", b, "token-b"),
+            node("c", c, "token-c"),
+            node("offline", offline_addr, "token-off"),
+        ],
+        &database_url,
+    )
+    .await;
+    let client = reqwest::Client::new();
+    wait_for_nodes(&client, liveman).await;
+
+    let same_node = client
+        .put(format!("http://{liveman}/api/cascades/room/a"))
+        .json(&serde_json::json!({ "sourceNode": "a" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(same_node.status(), StatusCode::BAD_REQUEST);
+
+    let missing_node = client
+        .put(format!("http://{liveman}/api/cascades/room/ghost"))
+        .json(&serde_json::json!({ "sourceNode": "a" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_node.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let offline_node = client
+        .put(format!("http://{liveman}/api/cascades/room/offline"))
+        .json(&serde_json::json!({ "sourceNode": "a" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(offline_node.status(), StatusCode::BAD_GATEWAY);
+
+    let first = client
+        .put(format!("http://{liveman}/api/cascades/room/b"))
+        .json(&serde_json::json!({ "sourceNode": "a", "recordingRequired": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::NO_CONTENT);
+
+    let second = client
+        .put(format!("http://{liveman}/api/cascades/room/c"))
+        .json(&serde_json::json!({ "sourceNode": "a", "recordingRequired": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status(), StatusCode::NO_CONTENT);
+
+    let db_cfg = liveman::config::Database {
+        url: database_url,
+        ..Default::default()
+    };
+    let db = liveman::service::database::DatabaseService::new(&db_cfg)
+        .await
+        .unwrap();
+    let cluster = liveman::service::cluster_state::ClusterState::new(db.get_connection().clone());
+    let intents = cluster.cascade_intents().await.unwrap();
+    assert_eq!(intents.len(), 2);
+    assert!(
+        cluster
+            .cascade_intent("room", "b")
+            .await
+            .unwrap()
+            .unwrap()
+            .recording_required
+    );
+    assert!(
+        !cluster
+            .cascade_intent("room", "c")
+            .await
+            .unwrap()
+            .unwrap()
+            .recording_required
+    );
+
+    let released = client
+        .delete(format!("http://{liveman}/api/cascades/room/b/recording"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(released.status(), StatusCode::NO_CONTENT);
+    assert!(
+        !cluster
+            .cascade_intent("room", "b")
+            .await
+            .unwrap()
+            .unwrap()
+            .recording_required
+    );
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn push_cascade_mints_stream_scoped_jwt_for_internal_whip_and_session_delete() {
+    use axum::Json;
+    use tokio::sync::Mutex as AsyncMutex;
+
+    let captured_token = Arc::new(AsyncMutex::new(None::<String>));
+    let captured_handler = captured_token.clone();
+    let src_listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .unwrap();
+    let src_addr = src_listener.local_addr().unwrap();
+    let src_app = Router::new().route("/api/streams/", get(streams)).route(
+        "/api/cascade/{stream}",
+        axum::routing::post(move |Json(payload): Json<api::request::Cascade>| {
+            let captured = captured_handler.clone();
+            async move {
+                *captured.lock().await = payload.token;
+                StatusCode::NO_CONTENT
+            }
+        }),
+    );
+    tokio::spawn(async move {
+        axum::serve(src_listener, src_app).await.unwrap();
+    });
+    let (dst_addr, _calls_dst) = boot_upstream("b", "token-b").await;
+
+    let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .unwrap();
+    let liveman = listener.local_addr().unwrap();
+    let mut cfg = liveman::config::Config::default();
+    cfg.http.listen = liveman;
+    cfg.database.url = "sqlite::memory:".to_string();
+    cfg.auth.secret = "internal-cascade-secret".to_string();
+    cfg.auth.tokens = vec!["admin-token".to_string()];
+    cfg.cascade.mode = liveman::config::CascadeMode::Push;
+    cfg.nodes = vec![
+        node("a", src_addr, "token-a"),
+        node("b", dst_addr, "token-b"),
+    ];
+    cfg.validate().unwrap();
+    let (tx, rx) = oneshot::channel::<()>();
+    tokio::spawn(liveman::serve(cfg, listener, async {
+        let _ = rx.await;
+    }));
+    let _shutdown = tx;
+
+    let client = reqwest::Client::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let value: Value = client
+                .get(format!("http://{liveman}/api/nodes/"))
+                .bearer_auth("admin-token")
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if value
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|n| n["status"] == "running")
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let created_intent = client
+        .put(format!("http://{liveman}/api/cascades/room/b"))
+        .bearer_auth("admin-token")
+        .json(&serde_json::json!({ "sourceNode": "a" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created_intent.status(), StatusCode::NO_CONTENT);
+
+    let cascade_jwt = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(token) = captured_token.lock().await.clone() {
+                return token;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("push cascade did not issue internal token");
+
+    let forbidden_other = client
+        .post(format!("http://{liveman}/api/whip/b/other"))
+        .bearer_auth(&cascade_jwt)
+        .body("offer")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden_other.status(), StatusCode::FORBIDDEN);
+
+    let whip = client
+        .post(format!("http://{liveman}/api/whip/b/room"))
+        .bearer_auth(&cascade_jwt)
+        .body("offer")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(whip.status(), StatusCode::CREATED);
+
+    let delete = client
+        .delete(format!("http://{liveman}/session/room/s1"))
+        .bearer_auth(&cascade_jwt)
+        .send()
+        .await
+        .unwrap();
+    assert!(delete.status().is_success());
 }

@@ -289,13 +289,20 @@ ones.
 - `livetwo` — WHIP publish core, isolated FFmpeg decode workers, multicast
   transport, client DataChannel bridges →
   [livetwo/AGENTS.md](livetwo/AGENTS.md).
-- `liveman/src/route/` — proxy/cascade/admin routes. Session routes are backed
-  by shared `liveman_session_routes` (reconciled from authoritative node
-  snapshots, rolled back on write/`extra_ice` errors, preserving `http.public`
-  mount prefixes and stripping upstream `Host`). Node-pinned routes
-  (`/api/whip|whep/{alias}/{stream}`, `?nodes={alias}`) fail strictly with
-  plain-text `422`/`502`/`503`/`404` without cross-node fallback, and
-  `PUT /api/nodes/{alias}/state` persists node drain policies across replicas.
+- `liveman/src/` — layered around `node/` (`NodeRegistry`, `NodeClient`,
+  background poll/SSE/info/net4mqtt `collector`), `cascade.rs`
+  (`CascadeCoordinator`, multi-destination `(stream, dst)` intents synced with
+  `liveman_cascade_intents`, `recordingRequired` leases, and stream-scoped
+  Push cascade JWTs), `router.rs` (`SessionRouter`, strict node pinning,
+  cross-replica `liveman_session_routes` + `AuthPrincipal` session ownership,
+  rollback, `http.public` prefixing for `Location` and WHEP layer `Link`
+  headers, and snapshot reconciliation), and thin `route/` handlers.
+  Node-pinned routes (`/api/whip|whep/{alias}/{stream}`, `?nodes={alias}`) fail
+  strictly with plain-text `422`/`502`/`503`/`404`/`403` without cross-node
+  fallback, `PUT /api/nodes/{alias}/state` persists node drain policies across
+  replicas, and `PUT /api/cascades/{stream}/{destination}` /
+  `DELETE /api/cascades/{stream}/{destination}/recording` manage explicit
+  multi-destination cascade intents.
   The dashboard's streams
   table is SSE-pushed like liveion's: `GET /api/sse/streams`
   (`route/stream.rs::sse`, same `?nodes=` filter as `GET /api/streams/`)

@@ -175,6 +175,33 @@ Response: [200] `application/json`
 
 返回 Liveman 共享状态的聚合计数与清理遥测信息（`sessionRouteCount`、`cascadeIntentCount`、`oldestSessionRouteUpdatedAtMs`、`oldestSessionRouteAgeMs`、`lastCleanupStartedAtMs`、`lastSuccessAtMs`、`lastRoutesDeleted`、`cleanupSkippedTotal`、`cleanupFailuresTotal`），不暴露任何会话 ID 或流名称。
 
+## 多目标级联意图
+
+Liveman 在 `liveman_cascade_intents` 中按 `(stream, destination)` 管理级联目标，使排空中的旧节点与多个显式扇出目标能够安全并存。
+
+### 创建或更新级联意图
+
+`PUT` `/api/cascades/{stream}/{destination}`
+
+请求体:
+
+```json
+{
+  "sourceNode": "edge-0",
+  "recordingRequired": true
+}
+```
+
+- `recordingRequired`（可选布尔值）：设为 `true` 时，即使目标节点当前没有观众，空闲回收器也不会拆除该跳点。
+- 流级 JWT 需要与 `{stream}` 匹配的管理权限（`x`）。
+- 响应 `204 No Content`；参数非法（`sourceNode == destination`）返回 `400`，未知节点返回 `422`，离线节点返回 `502`。
+
+### 释放级联意图的录制租约
+
+`DELETE` `/api/cascades/{stream}/{destination}/recording`
+
+清除 `recordingRequired` 且不刷新需求时间戳，以便在无观众时由空闲回收器自然回收该跳点。流级 JWT 需要与 `{stream}` 匹配的管理权限（`x`）。响应 `204 No Content`。
+
 ## Source
 
 源管理接口按节点代理（`{alias}`）：liveman 将请求改写为对应节点上的相同路径，并注入该节点的 bearer token 转发，因此集群客户端只需通过 liveman 管理各节点的源。请求/响应体即为节点的 liveion 源 API —— 参见 [live777 API / 媒体源](/zh/guide/live777-api)。别名不存在时返回 [503]。

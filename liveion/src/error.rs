@@ -14,6 +14,7 @@ pub enum AppError {
     #[cfg_attr(not(feature = "source"), allow(dead_code))]
     StreamSourceActive(String),
     SessionNotFound(String),
+    Forbidden,
     /// The request conflicts with the object's current state but may
     /// succeed later (e.g. a datachannel that is still connecting); maps to
     /// 409 so callers know a retry is meaningful.
@@ -132,6 +133,7 @@ impl IntoResponse for AppError {
             AppError::StreamProvisioned(err) => (StatusCode::CONFLICT, err).into_response(),
             AppError::StreamSourceActive(err) => (StatusCode::CONFLICT, err).into_response(),
             AppError::SessionNotFound(err) => (StatusCode::NOT_FOUND, err).into_response(),
+            AppError::Forbidden => (StatusCode::FORBIDDEN, "Don't permission").into_response(),
             AppError::Conflict(err) => (StatusCode::CONFLICT, err).into_response(),
             #[cfg(feature = "target")]
             AppError::TargetNotFound(err) => (StatusCode::NOT_FOUND, err).into_response(),

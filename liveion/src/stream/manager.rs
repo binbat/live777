@@ -12,6 +12,7 @@ use crate::event::{Event, StreamDeleteReason};
 
 use crate::result::Result;
 
+use auth::AuthPrincipal;
 use chrono::{DateTime, Utc};
 use std::time::Duration;
 
@@ -952,7 +953,12 @@ impl Manager {
         emit_stream_deleted(&self.event_sender, &stream, StreamDeleteReason::ApiDeleted);
     }
 
-    pub async fn publish(&self, stream: String, offer: RTCSessionDescription) -> Result<Response> {
+    pub async fn publish_with_owner(
+        &self,
+        stream: String,
+        offer: RTCSessionDescription,
+        owner: Option<AuthPrincipal>,
+    ) -> Result<Response> {
         trace!(
             "Publishing to stream: {}, offer type: {:?}",
             stream, offer.sdp_type
@@ -980,7 +986,7 @@ impl Manager {
             .await;
 
         match forward {
-            Some(forward) => forward.set_publish(offer).await,
+            Some(forward) => forward.set_publish_with_owner(offer, owner).await,
             None => Err(AppError::stream_not_found("stream not exists")),
         }
     }
@@ -989,6 +995,7 @@ impl Manager {
         &self,
         stream: String,
         offer: RTCSessionDescription,
+        owner: Option<AuthPrincipal>,
     ) -> Result<Response> {
         trace!(
             "Subscribing to stream: {}, offer SDP length: {}",
@@ -1009,7 +1016,7 @@ impl Manager {
             .await;
 
         if let Some(forward) = forward {
-            Ok(forward.add_subscribe(offer).await?)
+            Ok(forward.add_subscribe(offer, owner).await?)
         } else {
             Err(AppError::stream_not_found("stream not exists"))
         }
@@ -1052,6 +1059,19 @@ impl Manager {
             self.init_stream_forward(stream, &forward).await;
         }
         Some(forward)
+    }
+
+    pub async fn is_session_owner(
+        &self,
+        stream: &str,
+        session: &str,
+        owner: Option<&AuthPrincipal>,
+    ) -> Option<bool> {
+        let forward = self.stream_map.read().await.get(stream).cloned();
+        match forward {
+            Some(forward) => forward.is_session_owner(session, owner).await,
+            None => None,
+        }
     }
 
     pub async fn add_ice_candidate(
@@ -1148,6 +1168,19 @@ impl Manager {
         } else {
             Err(AppError::stream_not_found("stream not exists"))
         }
+    }
+
+    pub async fn session_layers(&self, stream: String, session: &str) -> Result<Vec<Layer>> {
+        let stream_map = self.stream_map.read().await;
+        let forward = stream_map.get(&stream).cloned();
+        drop(stream_map);
+        let Some(forward) = forward else {
+            return Err(AppError::stream_not_found("stream not exists"));
+        };
+        if !forward.has_subscribe_session(session).await {
+            return Err(AppError::session_not_found("session not exists"));
+        }
+        forward.layers().await
     }
 
     /// Inject a message into a stream's cable. Without `session` the message
@@ -3296,7 +3329,9 @@ mod tests {
                 "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=test\r\nt=0 0\r\n".to_string(),
             )
             .unwrap();
-            let err = manager.publish("od".to_string(), offer).await;
+            let err = manager
+                .publish_with_owner("od".to_string(), offer, None)
+                .await;
             assert!(
                 matches!(err, Err(AppError::StreamSourceActive(_))),
                 "publish onto a source-active stream must be a source-active conflict: {err:?}"

@@ -178,7 +178,7 @@ pub(crate) async fn credentials(state: &AppState, r: CredentialsRequest) -> Resu
         TurnProvider::Cloudflare {
             key_id, key_token, ..
         } => {
-            let response=state.client.post(format!("https://rtc.live.cloudflare.com/v1/turn/keys/{key_id}/credentials/generate-ice-servers"))
+            let response=state.node_client.request_client().post(format!("https://rtc.live.cloudflare.com/v1/turn/keys/{key_id}/credentials/generate-ice-servers"))
                 .bearer_auth(key_token).json(&json!({"ttl":ttl,"customIdentifier":scope.id})).send().await?;
             ensure!(
                 response.status().is_success(),
@@ -615,7 +615,8 @@ async fn collect_nodes(
 ) -> Result<()> {
     let m = &s.usage;
     let mut failed = false;
-    for (alias, node) in s.storage.get_map_nodes() {
+    for node in s.nodes.nodes() {
+        let alias = node.alias.clone();
         if s.cancel.is_cancelled() || !leader.is_valid() {
             return Ok(());
         }
@@ -632,7 +633,7 @@ async fn collect_nodes(
                 if s.cancel.is_cancelled() || !leader.is_valid() {
                     return Ok::<_, anyhow::Error>(());
                 }
-                let request = s.client.get(format!("{}/api/usage", node.url.trim_end_matches('/'))).bearer_auth(&node.token);
+                let request = s.node_client.request_client().get(format!("{}/api/usage", node.url.trim_end_matches('/'))).bearer_auth(&node.token);
                 let mut params = vec![("cursor", cursor.to_string())];
                 if let Some(journal_id) = &previous {
                     params.push(("ack", cursor.to_string()));
@@ -651,7 +652,7 @@ async fn collect_nodes(
                 if previous.as_deref() != Some(page.journal_id.as_str()) {
                     // Never apply an old-generation cursor as an ack. First contact already fetched from zero.
                     if previous.is_some() || cursor != 0 {
-                        let response = s.client.get(format!("{}/api/usage", node.url.trim_end_matches('/')))
+                        let response = s.node_client.request_client().get(format!("{}/api/usage", node.url.trim_end_matches('/')))
                             .bearer_auth(&node.token).send().await?;
                         ensure!(response.status().is_success(), "node usage unavailable");
                         page = response.json().await?;
@@ -746,7 +747,7 @@ async fn collect_cloudflare(
             let to = chrono::DateTime::from_timestamp_millis(now_ms())
                 .context("invalid time")?
                 .to_rfc3339();
-            let response=s.client.post("https://api.cloudflare.com/client/v4/graphql").bearer_auth(analytics_token).json(&json!({"query":"query($account:String!,$from:Time!,$to:Time!,$key:String!){viewer{accounts(filter:{accountTag:$account}){callsTurnUsageAdaptiveGroups(limit:10000,filter:{datetime_geq:$from,datetime_leq:$to,keyId:$key}){dimensions{customIdentifier}sum{egressBytes ingressBytes}}}}}","variables":{"account":account_id,"from":from,"to":to,"key":key_id}})).send().await?;
+            let response=s.node_client.request_client().post("https://api.cloudflare.com/client/v4/graphql").bearer_auth(analytics_token).json(&json!({"query":"query($account:String!,$from:Time!,$to:Time!,$key:String!){viewer{accounts(filter:{accountTag:$account}){callsTurnUsageAdaptiveGroups(limit:10000,filter:{datetime_geq:$from,datetime_leq:$to,keyId:$key}){dimensions{customIdentifier}sum{egressBytes ingressBytes}}}}}","variables":{"account":account_id,"from":from,"to":to,"key":key_id}})).send().await?;
             ensure!(response.status().is_success(), "TURN analytics unavailable");
             let body: Value = response.json().await?;
             ensure!(

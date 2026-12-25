@@ -72,6 +72,7 @@ mod tests {
             id: "test".to_string(),
             exp: 4102444800, // 2100-01-01
             mode: 7,
+            sub: None,
         }
     }
 
@@ -87,6 +88,16 @@ mod tests {
         assert_eq!(decoded.id, "test");
         assert_eq!(decoded.exp, 4102444800);
         assert_eq!(decoded.mode, 7);
+        assert_eq!(decoded.sub, None);
+    }
+
+    #[test]
+    fn roundtrip_with_subject() {
+        let mut with_sub = claims();
+        with_sub.sub = Some("viewer-1".to_string());
+        let token = encode(&with_sub, SECRET).unwrap();
+        let decoded = decode(&token, SECRET).unwrap();
+        assert_eq!(decoded.sub.as_deref(), Some("viewer-1"));
     }
 
     #[test]

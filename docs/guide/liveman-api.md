@@ -176,6 +176,33 @@ Response: [200] `application/json`
 
 Returns aggregate counts and cleanup telemetry for replicated Liveman state (`sessionRouteCount`, `cascadeIntentCount`, `oldestSessionRouteUpdatedAtMs`, `oldestSessionRouteAgeMs`, `lastCleanupStartedAtMs`, `lastSuccessAtMs`, `lastRoutesDeleted`, `cleanupSkippedTotal`, `cleanupFailuresTotal`). No session IDs or stream names are exposed.
 
+## Multi-Destination Cascade Intents
+
+Liveman tracks desired cascade hops by `(stream, destination)` in `liveman_cascade_intents`, allowing draining destinations and multiple explicit fan-out targets to coexist without colliding.
+
+### Create or update a cascade intent
+
+`PUT` `/api/cascades/{stream}/{destination}`
+
+Request:
+
+```json
+{
+  "sourceNode": "edge-0",
+  "recordingRequired": true
+}
+```
+
+- `recordingRequired` (optional boolean): when `true`, prevents the idle reaper from tearing down the hop even with zero active viewers.
+- Stream-scoped JWTs require management scope (`x`) matching `{stream}`.
+- Returns `204 No Content`, or plain-text `400` (`sourceNode == destination`), `422` (unknown node), or `502` (offline node).
+
+### Release a recording lease on a cascade intent
+
+`DELETE` `/api/cascades/{stream}/{destination}/recording`
+
+Clears `recordingRequired` without refreshing demand timestamp so the idle reaper can reclaim the hop once viewers leave. Requires management scope (`x`) matching `{stream}`. Returns `204 No Content`.
+
 ## Source
 
 Source management is proxied to a named node (`{alias}`): liveman rewrites each request to the same path on that node and forwards it with the node's bearer token injected, so cluster clients manage per-node sources through liveman only. Request/response bodies are the node's liveion source API — see [live777 API / Source](/guide/live777-api#source). An unknown alias fails with [503].

@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use auth::AuthPrincipal;
 use chrono::Utc;
 use rtc::rtp_transceiver::PayloadType;
 use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodec, RtpCodecKind};
@@ -74,11 +75,13 @@ struct SubscribeForwardChannel {
 pub(crate) struct SubscribeRuntime {
     pub(crate) connection_state_rx: watch::Receiver<RTCPeerConnectionState>,
     pub(crate) generation_id: u64,
+    pub(crate) owner: Option<AuthPrincipal>,
 }
 
 pub(crate) struct SubscribeRTCPeerConnection {
     pub(crate) id: String,
     pub(crate) cascade: Option<CascadeInfo>,
+    pub(crate) owner: Option<AuthPrincipal>,
     pub(crate) peer: Arc<dyn PeerConnection>,
     pub(crate) create_at: i64,
     select_layer_sender: broadcast::Sender<SelectLayerBody>,
@@ -118,6 +121,7 @@ impl SubscribeRTCPeerConnection {
         runtime: SubscribeRuntime,
     ) -> Self {
         let select_layer_sender = new_broadcast_channel!(1);
+        let owner = runtime.owner;
         let connection_state_rx = runtime.connection_state_rx;
         let track_binding_publish_rid = Arc::new(RwLock::new(HashMap::new()));
         let stats = Arc::new(MediaStats::new());
@@ -182,6 +186,7 @@ impl SubscribeRTCPeerConnection {
         Self {
             id,
             cascade,
+            owner,
             peer,
             create_at: Utc::now().timestamp_millis(),
             select_layer_sender,

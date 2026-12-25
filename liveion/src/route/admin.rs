@@ -16,12 +16,12 @@ use crate::result::Result;
 
 pub fn route() -> Router<AppState> {
     let router = Router::new().route(
-        &api::path::stream_cable_messages("{stream}", "{label}"),
+        api::path::route::STREAM_CABLE_MESSAGES,
         post(cable_inject).get(cable_messages),
     );
     #[cfg(feature = "cascade")]
     {
-        router.route(&api::path::cascade("{stream}"), post(cascade))
+        router.route(api::path::route::CASCADE, post(cascade))
     }
     #[cfg(not(feature = "cascade"))]
     {

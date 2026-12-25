@@ -1,3 +1,4 @@
+use auth::AuthPrincipal;
 use rtc::rtp_transceiver::rtp_sender::RtpCodecKind;
 use std::io::Cursor;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -349,6 +350,18 @@ impl PeerForward {
         self.internal.remove_peer(session).await
     }
 
+    pub async fn has_subscribe_session(&self, session: &str) -> bool {
+        self.internal.has_subscribe_session(session).await
+    }
+
+    pub async fn is_session_owner(
+        &self,
+        session: &str,
+        owner: Option<&AuthPrincipal>,
+    ) -> Option<bool> {
+        self.internal.is_session_owner(session, owner).await
+    }
+
     /// `true` while a new publisher is mid-handshake in `set_publish`, which
     /// holds `publish_lock` for the whole SDP/ICE setup (potentially
     /// seconds).
@@ -470,9 +483,18 @@ fn parse_twcc_ext_id_from_sdp(sdp: &str) -> u8 {
 
 // publish
 impl PeerForward {
+    #[cfg(test)]
     pub async fn set_publish(
         &self,
+        offer: RTCSessionDescription,
+    ) -> Result<(RTCSessionDescription, String)> {
+        self.set_publish_with_owner(offer, None).await
+    }
+
+    pub async fn set_publish_with_owner(
+        &self,
         mut offer: RTCSessionDescription,
+        owner: Option<AuthPrincipal>,
     ) -> Result<(RTCSessionDescription, String)> {
         // Held for the whole displace-and-handshake: serializes publishes
         // against each other and keeps `publish_setup_in_progress` true, so
@@ -515,7 +537,7 @@ impl PeerForward {
 
             let (session, _) = self
                 .internal
-                .set_publish(peer.clone(), None, connection_state_rx)
+                .set_publish(peer.clone(), None, connection_state_rx, owner)
                 .await?;
 
             // Server-side cable channels are created on the session's first
@@ -620,7 +642,12 @@ impl PeerForward {
                 .await?;
             let (session_id, session_cancel) = self
                 .internal
-                .set_publish(peer.clone(), Some(cascade), prepared.connection_state_rx)
+                .set_publish(
+                    peer.clone(),
+                    Some(cascade),
+                    prepared.connection_state_rx,
+                    None,
+                )
                 .await?;
             Ok(CommittedCascadeSession {
                 peer: peer.clone(),
@@ -969,6 +996,7 @@ impl PeerForward {
     pub async fn add_subscribe(
         &self,
         mut offer: RTCSessionDescription,
+        owner: Option<AuthPrincipal>,
     ) -> Result<(RTCSessionDescription, String)> {
         offer.sdp = strip_unusable_remote_ice_candidates(&offer.sdp);
         let media_info = MediaInfo::try_from(unmarshal_sdp(&offer.sdp)?)?;
@@ -997,6 +1025,7 @@ impl PeerForward {
                     media_info,
                     connection_state_rx,
                     session_id,
+                    owner,
                 )
                 .await?;
 
@@ -1089,6 +1118,7 @@ impl PeerForward {
                     prepared.media_info,
                     prepared.connection_state_rx,
                     prepared.session_id,
+                    None,
                 )
                 .await?;
             // Propagate a bad answer instead of reporting an established
@@ -1139,6 +1169,9 @@ impl PeerForward {
     }
 
     pub async fn select_layer(&self, session: String, layer: Option<Layer>) -> Result<()> {
+        if !self.internal.has_subscribe_session(&session).await {
+            return Err(AppError::session_not_found("session not exists"));
+        }
         let rid = if let Some(layer) = layer {
             layer.encoding_id
         } else {
@@ -2291,6 +2324,7 @@ a=end-of-candidates";
                     session_url: None,
                 }),
                 connection_state_rx,
+                None,
             )
             .await?;
 
@@ -2352,6 +2386,7 @@ a=end-of-candidates";
                         session_url: None,
                     }),
                     connection_state_rx,
+                    None,
                 )
                 .await
                 .map(|(id, _)| id);

@@ -4,7 +4,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{AppState, error::AppError, result::Result, store};
+use crate::{AppState, error::AppError, node::NodeDashboardView, result::Result};
 
 #[derive(Default, Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NodeState {
@@ -30,9 +30,6 @@ pub struct Node {
     egress_bps: u64,
     last_seen_at: Option<i64>,
     duration: String,
-    /// The node's own `GET /api/info` (version/git hash/build
-    /// time/features), cached by `tick::node_info_check`; absent until the
-    /// first successful fetch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     info: Option<api::response::ServerInfo>,
 }
@@ -42,41 +39,40 @@ pub struct StateUpdate {
     accepting: bool,
 }
 
-fn view(alias: String, node: store::Node) -> Node {
+fn view(snapshot: NodeDashboardView) -> Node {
     Node {
-        alias,
-        url: node.url.clone(),
-        status: if node.online {
+        alias: snapshot.handle.alias,
+        url: snapshot.handle.url,
+        status: if snapshot.handle.online {
             NodeState::Running
         } else {
             NodeState::Stopped
         },
-        accepting: node.accepting,
-        draining: !node.accepting,
-        peer_connection_count: node.peer_connection_count(),
-        peer_connection_limit: node.max_peer_connections,
-        active_stream_count: node.active_stream_count(),
-        ingress_bps: node.ingress_bps(),
-        egress_bps: node.egress_bps(),
-        last_seen_at: node.last_seen_at,
-        duration: node
+        accepting: snapshot.handle.accepting,
+        draining: !snapshot.handle.accepting,
+        peer_connection_count: snapshot.peer_connection_count,
+        peer_connection_limit: snapshot.handle.max_peer_connections,
+        active_stream_count: snapshot.active_stream_count,
+        ingress_bps: snapshot.ingress_bps,
+        egress_bps: snapshot.egress_bps,
+        last_seen_at: snapshot.last_seen_at,
+        duration: snapshot
             .duration
             .map(|value| format!("{}ms", value.as_millis()))
             .unwrap_or_else(|| "-".to_string()),
-        info: node.info,
+        info: snapshot.info,
     }
 }
 
-pub async fn index(State(mut state): State<AppState>) -> Result<Json<Vec<Node>>> {
-    crate::sync_node_policies(&state.cluster, &state.storage).await;
-    state.storage.nodes().await;
-    let mut nodes: Vec<Node> = state
-        .storage
-        .get_map_nodes()
+pub async fn index(State(state): State<AppState>) -> Result<Json<Vec<Node>>> {
+    crate::sync_node_policies(&state.cluster, &state.nodes).await;
+    state.nodes.ensure_poll_fresh(&state.node_client).await;
+    let nodes = state
+        .nodes
+        .dashboard_nodes()
         .into_iter()
-        .map(|(alias, node)| view(alias, node))
+        .map(view)
         .collect();
-    nodes.sort_by(|a, b| a.alias.cmp(&b.alias));
     Ok(Json(nodes))
 }
 
@@ -91,17 +87,14 @@ pub async fn update_state(
     Path(alias): Path<String>,
     Json(update): Json<StateUpdate>,
 ) -> Result<Json<Node>> {
-    state
-        .storage
-        .server_by_alias(&alias)
-        .map_err(|_| AppError::UnknownNode)?;
+    state.nodes.node(&alias).ok_or(AppError::UnknownNode)?;
     state
         .cluster
         .set_node_accepting(&alias, update.accepting)
         .await?;
-    let node = state
-        .storage
-        .node_set_accepting(&alias, update.accepting)
+    let snapshot = state
+        .nodes
+        .set_accepting(&alias, update.accepting)
         .map_err(|_| AppError::UnknownNode)?;
-    Ok(Json(view(alias, node)))
+    Ok(Json(view(snapshot)))
 }
