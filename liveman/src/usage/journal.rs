@@ -535,10 +535,11 @@ mod tests {
     #[tokio::test]
     async fn sqlite_concurrent_pool_imports_do_not_double_count_or_fail_busy_snapshot() {
         let dir = tempfile::tempdir().unwrap();
-        let url = format!(
+        let url = crate::service::database::normalize_sqlite_url(&format!(
             "sqlite://{}?mode=rwc",
             dir.path().join("journal.db").display()
-        );
+        ))
+        .unwrap();
         let mut opt = sea_orm::ConnectOptions::new(url);
         opt.max_connections(4);
         let db = Database::connect(opt).await.unwrap();
