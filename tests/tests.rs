@@ -2071,3 +2071,270 @@ async fn liveman_coturn_credentials_are_scoped_and_allocation_usage_is_imported(
         http::StatusCode::BAD_REQUEST
     );
 }
+
+#[tokio::test]
+async fn test_stream_scoped_jwt_session_and_layer_auth() {
+    const W: u8 = 2;
+    const R: u8 = 4;
+    const X: u8 = 1;
+
+    let secret = "stream-jwt-secret";
+    let addr = common::start_liveion_with(Some("admin-token"), |cfg| {
+        cfg.auth.secret = secret.to_string();
+    })
+    .await;
+    let client = reqwest::Client::new();
+
+    let jwt = |id: &str, mode: u8| {
+        auth::Keys::new(secret.as_bytes())
+            .token(auth::claims::Claims {
+                id: id.to_string(),
+                exp: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs()
+                    + 3600,
+                mode,
+            })
+            .unwrap()
+    };
+
+    let w_token = jwt("cam1", W);
+    let r_token = jwt("cam1", R);
+    let x_token = jwt("cam1", X);
+
+    let assert_auth_passed = |status: http::StatusCode, label: &str| {
+        assert_ne!(
+            status,
+            http::StatusCode::UNAUTHORIZED,
+            "{label}: unexpectedly rejected as 401"
+        );
+        assert_ne!(
+            status,
+            http::StatusCode::FORBIDDEN,
+            "{label}: unexpectedly rejected as 403"
+        );
+    };
+
+    let cam1_session = format!("http://{addr}{}", api::path::session("cam1", "nonexistent"));
+    let cam2_session = format!("http://{addr}{}", api::path::session("cam2", "nonexistent"));
+
+    // PATCH and DELETE on /session/{stream}/{session}: allowed for both w and r on cam1.
+    for token in [&w_token, &r_token] {
+        let patch = client
+            .patch(&cam1_session)
+            .bearer_auth(token)
+            .header(
+                http::header::CONTENT_TYPE,
+                "application/trickle-ice-sdpfrag",
+            )
+            .body("")
+            .send()
+            .await
+            .unwrap();
+        assert_auth_passed(patch.status(), "PATCH /session/cam1/nonexistent");
+
+        let delete = client
+            .delete(&cam1_session)
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        assert_auth_passed(delete.status(), "DELETE /session/cam1/nonexistent");
+    }
+
+    // x-only token and cross-stream requests are forbidden for PATCH/DELETE.
+    assert_eq!(
+        client
+            .patch(&cam1_session)
+            .bearer_auth(&x_token)
+            .header(
+                http::header::CONTENT_TYPE,
+                "application/trickle-ice-sdpfrag"
+            )
+            .body("")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        http::StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .delete(&cam1_session)
+            .bearer_auth(&x_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        http::StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .patch(&cam2_session)
+            .bearer_auth(&w_token)
+            .header(
+                http::header::CONTENT_TYPE,
+                "application/trickle-ice-sdpfrag"
+            )
+            .body("")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        http::StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .delete(&cam2_session)
+            .bearer_auth(&r_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        http::StatusCode::FORBIDDEN
+    );
+
+    // POST /session/{stream}/{session} (WHEP subscriber mute): r only on cam1.
+    let mute_body = serde_json::json!({ "kind": "video", "enabled": false });
+    let post = client
+        .post(&cam1_session)
+        .bearer_auth(&r_token)
+        .json(&mute_body)
+        .send()
+        .await
+        .unwrap();
+    assert_auth_passed(post.status(), "POST /session/cam1/nonexistent");
+    for token in [&w_token, &x_token] {
+        assert_eq!(
+            client
+                .post(&cam1_session)
+                .bearer_auth(token)
+                .json(&mute_body)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            http::StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(
+        client
+            .post(&cam2_session)
+            .bearer_auth(&r_token)
+            .json(&mute_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        http::StatusCode::FORBIDDEN
+    );
+
+    // GET/POST/DELETE /session/{stream}/{session}/layer: r only on cam1.
+    let cam1_layer = format!(
+        "http://{addr}{}",
+        api::path::session_layer("cam1", "nonexistent")
+    );
+    let cam2_layer = format!(
+        "http://{addr}{}",
+        api::path::session_layer("cam2", "nonexistent")
+    );
+    let layer_body = serde_json::json!({ "encodingId": "h" });
+
+    assert_auth_passed(
+        client
+            .get(&cam1_layer)
+            .bearer_auth(&r_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        "GET /session/cam1/nonexistent/layer",
+    );
+    assert_auth_passed(
+        client
+            .post(&cam1_layer)
+            .bearer_auth(&r_token)
+            .json(&layer_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        "POST /session/cam1/nonexistent/layer",
+    );
+    assert_auth_passed(
+        client
+            .delete(&cam1_layer)
+            .bearer_auth(&r_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        "DELETE /session/cam1/nonexistent/layer",
+    );
+
+    for token in [&w_token, &x_token] {
+        assert_eq!(
+            client
+                .get(&cam1_layer)
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            http::StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client
+                .post(&cam1_layer)
+                .bearer_auth(token)
+                .json(&layer_body)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            http::StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client
+                .delete(&cam1_layer)
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            http::StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(
+        client
+            .get(&cam2_layer)
+            .bearer_auth(&r_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        http::StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .post(&cam2_layer)
+            .bearer_auth(&r_token)
+            .json(&layer_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        http::StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .delete(&cam2_layer)
+            .bearer_auth(&r_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        http::StatusCode::FORBIDDEN
+    );
+}

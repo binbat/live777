@@ -36,7 +36,63 @@ fn allowed(claims: &Claims, method: &Method, path: &str) -> bool {
             Access::from(claims.mode).x
         }
         (id, &Method::POST, path) if path == api::path::whip(id) => Access::from(claims.mode).w,
+        // Node-pinned Liveman WHIP: `/api/whip/{alias}/{stream}`.
+        (id, &Method::POST, path)
+            if path
+                .strip_prefix("/api/whip/")
+                .and_then(|rest| rest.split_once('/'))
+                .is_some_and(|(alias, stream)| {
+                    !alias.is_empty() && !stream.is_empty() && !stream.contains('/') && stream == id
+                }) =>
+        {
+            Access::from(claims.mode).w
+        }
         (id, &Method::POST, path) if path == api::path::whep(id) => Access::from(claims.mode).r,
+        // Node-pinned Liveman WHEP: `/api/whep/{alias}/{stream}`.
+        (id, &Method::POST, path)
+            if path
+                .strip_prefix("/api/whep/")
+                .and_then(|rest| rest.split_once('/'))
+                .is_some_and(|(alias, stream)| {
+                    !alias.is_empty() && !stream.is_empty() && !stream.contains('/') && stream == id
+                }) =>
+        {
+            Access::from(claims.mode).r
+        }
+        // Session trickle ICE (`PATCH`), teardown (`DELETE`), and WHEP
+        // subscriber mute (`POST`).
+        (id, method, path)
+            if path
+                .strip_prefix("/session/")
+                .and_then(|rest| rest.split_once('/'))
+                .is_some_and(|(stream, session)| {
+                    stream == id && !session.is_empty() && !session.contains('/')
+                }) =>
+        {
+            match *method {
+                Method::PATCH | Method::DELETE => {
+                    Access::from(claims.mode).r || Access::from(claims.mode).w
+                }
+                Method::POST => Access::from(claims.mode).r,
+                _ => false,
+            }
+        }
+        // WHEP Simulcast/SVC layer selection extension
+        // (`urn:ietf:params:whep:ext:core:layer`).
+        (id, method, path)
+            if path
+                .strip_prefix("/session/")
+                .and_then(|rest| rest.split_once('/'))
+                .and_then(|(stream, rest)| {
+                    rest.strip_suffix("/layer").map(|session| (stream, session))
+                })
+                .is_some_and(|(stream, session)| {
+                    stream == id && !session.is_empty() && !session.contains('/')
+                }) =>
+        {
+            matches!(*method, Method::GET | Method::POST | Method::DELETE)
+                && Access::from(claims.mode).r
+        }
         (id, &Method::POST, path) if path == api::path::cascade(id) => Access::from(claims.mode).x,
         // Cable messages: both directions need the `x` scope. POST
         // injects into peers; the GET exposes every peer's messages
@@ -213,5 +269,153 @@ mod tests {
         assert!(allowed(&claims("cam1", 2), &Method::POST, "/whip/cam1"));
         assert!(allowed(&claims("cam1", R), &Method::POST, "/whep/cam1"));
         assert!(!allowed(&claims("cam1", X), &Method::POST, "/whep/cam1"));
+    }
+
+    #[test]
+    fn node_pinned_whip_and_whep_allow_stream_scoped_tokens() {
+        const W: u8 = 2;
+
+        // Node-pinned WHIP requires write scope on the exact stream.
+        assert!(allowed(
+            &claims("cam1", W),
+            &Method::POST,
+            "/api/whip/edge0/cam1"
+        ));
+        for mode in [R, X, 0] {
+            assert!(!allowed(
+                &claims("cam1", mode),
+                &Method::POST,
+                "/api/whip/edge0/cam1"
+            ));
+        }
+        assert!(!allowed(
+            &claims("cam1", W),
+            &Method::POST,
+            "/api/whip/edge0/cam2"
+        ));
+        assert!(!allowed(
+            &claims("cam1", W),
+            &Method::POST,
+            "/api/whip//cam1"
+        ));
+        assert!(!allowed(
+            &claims("cam1", W),
+            &Method::POST,
+            "/api/whip/edge0/cam1/extra"
+        ));
+        assert!(!allowed(
+            &claims("cam1", W),
+            &Method::GET,
+            "/api/whip/edge0/cam1"
+        ));
+
+        // Node-pinned WHEP requires read scope on the exact stream.
+        assert!(allowed(
+            &claims("cam1", R),
+            &Method::POST,
+            "/api/whep/edge0/cam1"
+        ));
+        for mode in [W, X, 0] {
+            assert!(!allowed(
+                &claims("cam1", mode),
+                &Method::POST,
+                "/api/whep/edge0/cam1"
+            ));
+        }
+        assert!(!allowed(
+            &claims("cam1", R),
+            &Method::POST,
+            "/api/whep/edge0/cam2"
+        ));
+        assert!(!allowed(
+            &claims("cam1", R),
+            &Method::POST,
+            "/api/whep//cam1"
+        ));
+        assert!(!allowed(
+            &claims("cam1", R),
+            &Method::POST,
+            "/api/whep/edge0/cam1/extra"
+        ));
+        assert!(!allowed(
+            &claims("cam1", R),
+            &Method::DELETE,
+            "/api/whep/edge0/cam1"
+        ));
+    }
+
+    #[test]
+    fn session_and_layer_routes_enforce_stream_and_scope() {
+        const W: u8 = 2;
+
+        // PATCH/DELETE allow read or write on the exact stream session.
+        for method in [Method::PATCH, Method::DELETE] {
+            assert!(allowed(&claims("cam1", R), &method, "/session/cam1/s1"));
+            assert!(allowed(&claims("cam1", W), &method, "/session/cam1/s1"));
+            assert!(!allowed(&claims("cam1", X), &method, "/session/cam1/s1"));
+            assert!(!allowed(&claims("cam1", 0), &method, "/session/cam1/s1"));
+            assert!(!allowed(&claims("cam1", R), &method, "/session/cam2/s1"));
+            assert!(!allowed(&claims("cam1", W), &method, "/session/cam1/"));
+        }
+
+        // POST (subscriber mute) requires read scope on the exact stream session.
+        assert!(allowed(
+            &claims("cam1", R),
+            &Method::POST,
+            "/session/cam1/s1"
+        ));
+        for mode in [W, X, 0] {
+            assert!(!allowed(
+                &claims("cam1", mode),
+                &Method::POST,
+                "/session/cam1/s1"
+            ));
+        }
+        assert!(!allowed(
+            &claims("cam1", R),
+            &Method::POST,
+            "/session/cam2/s1"
+        ));
+        assert!(!allowed(
+            &claims("cam1", 7),
+            &Method::GET,
+            "/session/cam1/s1"
+        ));
+
+        // Simulcast/SVC layer selection requires read scope on the exact stream session.
+        for method in [Method::GET, Method::POST, Method::DELETE] {
+            assert!(allowed(
+                &claims("cam1", R),
+                &method,
+                "/session/cam1/s1/layer"
+            ));
+            for mode in [W, X, 0] {
+                assert!(!allowed(
+                    &claims("cam1", mode),
+                    &method,
+                    "/session/cam1/s1/layer"
+                ));
+            }
+            assert!(!allowed(
+                &claims("cam1", R),
+                &method,
+                "/session/cam2/s1/layer"
+            ));
+            assert!(!allowed(
+                &claims("cam1", R),
+                &method,
+                "/session/cam1//layer"
+            ));
+            assert!(!allowed(
+                &claims("cam1", R),
+                &method,
+                "/session/cam1/s1/layer/extra"
+            ));
+        }
+        assert!(!allowed(
+            &claims("cam1", R),
+            &Method::PATCH,
+            "/session/cam1/s1/layer"
+        ));
     }
 }
