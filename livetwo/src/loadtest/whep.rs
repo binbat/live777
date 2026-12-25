@@ -62,6 +62,23 @@ pub struct WhepLoadParams {
     /// switches to the next live session every interval. Requires the
     /// `rsmpeg` feature.
     pub verify_window: Option<Duration>,
+    /// Negotiate a DataChannel/SCTP control channel for each WHEP session.
+    /// `false` (the CLI default) avoids negotiating an unused SCTP/DataChannel
+    /// association during media-only fan-out tests.
+    pub control_channel: bool,
+}
+
+fn peer_options(
+    params: &WhepLoadParams,
+    progress: crate::whep::WhepSessionProgress,
+) -> crate::whep::WhepPeerOptions {
+    crate::whep::WhepPeerOptions {
+        ice_servers: params.ice_servers.clone(),
+        ice_addrs: params.ice_addrs.clone(),
+        control_channel: params.control_channel,
+        progress: Some(progress),
+        ..Default::default()
+    }
 }
 
 /// Aggregate stats of the rotating decode verifier.
@@ -100,16 +117,59 @@ pub async fn collect(
     let verifier = VerifierHandle::start(params.verify_window, &session_ct)?;
     let session_verify = verifier.session_verify();
 
+    let progresses: Arc<std::sync::Mutex<Vec<crate::whep::WhepSessionProgress>>> =
+        Default::default();
+    let progresses_ref = progresses.clone();
+
     let run_ct = session_ct.clone();
     let sessions = async {
-        let result = run_sessions(config, session_ct.clone(), move |i| {
+        let mut result = run_sessions(config, session_ct.clone(), move |i| {
             let params = params.clone();
             let verify = session_verify.clone();
             let run_ct = run_ct.child_token();
-            async move { run_one(i, params, verify, run_ct).await }
+            let progress = crate::whep::WhepSessionProgress::default();
+            progresses_ref
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(progress.clone());
+            async move { run_one(i, params, verify, run_ct, progress).await }
         })
         .await;
         session_ct.cancel();
+        if let Ok(stats) = &mut result {
+            let list = progresses.lock().unwrap_or_else(|e| e.into_inner());
+            let (mut peer, mut sdp, mut ice, mut pkt) = (0u64, 0u64, 0u64, 0u64);
+            for p in list.iter() {
+                let snap = p.snapshot();
+                peer += u64::from(crate::whep::WhepSessionProgress::reached_in(
+                    snap,
+                    crate::whep::WhepSessionStage::PeerCreated,
+                ));
+                sdp += u64::from(crate::whep::WhepSessionProgress::reached_in(
+                    snap,
+                    crate::whep::WhepSessionStage::SdpExchanged,
+                ));
+                ice += u64::from(crate::whep::WhepSessionProgress::reached_in(
+                    snap,
+                    crate::whep::WhepSessionStage::IceConnected,
+                ));
+                pkt += u64::from(crate::whep::WhepSessionProgress::reached_in(
+                    snap,
+                    crate::whep::WhepSessionStage::FirstPacket,
+                ));
+            }
+            stats.sessions_peer_created = Some(peer);
+            stats.sessions_sdp_exchanged = Some(sdp);
+            stats.sessions_ice_connected = Some(ice);
+            stats.sessions_first_packet = Some(pkt);
+            info!(
+                sessions_peer_created = peer,
+                sessions_sdp_exchanged = sdp,
+                sessions_ice_connected = ice,
+                sessions_first_packet = pkt,
+                "WHEP loadtest stage summary"
+            );
+        }
         result
     };
     // The verifier is a directly owned future, not a spawned task. If collect
@@ -125,12 +185,21 @@ async fn run_one(
     params: WhepLoadParams,
     verify: Option<SessionVerify>,
     ct: CancellationToken,
+    progress: crate::whep::WhepSessionProgress,
 ) -> (SessionMetrics, Result<SessionOutcome>) {
     let packets = Arc::new(AtomicU64::new(0));
     let bytes = Arc::new(AtomicU64::new(0));
 
-    let (connected_duration, result) =
-        run_session(index, &params, verify, ct, packets.clone(), bytes.clone()).await;
+    let (connected_duration, result) = run_session(
+        index,
+        &params,
+        verify,
+        ct,
+        packets.clone(),
+        bytes.clone(),
+        progress,
+    )
+    .await;
 
     // Metrics are returned even on failure so traffic from sessions that die
     // mid-run still counts towards the aggregate.
@@ -150,6 +219,7 @@ async fn run_session(
     ct: CancellationToken,
     packets: Arc<AtomicU64>,
     bytes: Arc<AtomicU64>,
+    progress: crate::whep::WhepSessionProgress,
 ) -> (Duration, Result<SessionOutcome>) {
     const MEDIA_CHANNEL_CAPACITY: usize = 512;
 
@@ -172,11 +242,7 @@ async fn run_session(
         video_tx,
         audio_tx,
         codec_info,
-        crate::whep::WhepPeerOptions {
-            ice_servers: params.ice_servers.clone(),
-            ice_addrs: params.ice_addrs.clone(),
-            ..Default::default()
-        },
+        peer_options(params, progress),
         Some(state_tx),
         verify.is_some().then_some(video_mime_tx),
     )
@@ -260,6 +326,16 @@ async fn run_session(
     ));
 
     let stop_reason = wait_for_stop(ct.clone(), peer_ct.clone(), state_rx).await;
+    // Capture the Location ID before teardown to correlate this client's
+    // failure with the matching Live777 subscriber state transitions.
+    let session_id = client
+        .session_url
+        .as_deref()
+        .and_then(|url| url.split('?').next())
+        .and_then(|url| url.rsplit('/').next())
+        .filter(|id| !id.is_empty())
+        .unwrap_or("unknown")
+        .to_owned();
     // Unregister before teardown so the verifier cannot pick a session that
     // is already shutting down.
     drop(active_guard);
@@ -282,7 +358,7 @@ async fn run_session(
         return (
             connected_duration,
             Err(anyhow!(
-                "WHEP subscriber peer ended unexpectedly: state={state}, packets={packets}, bytes={bytes}, url={}",
+                "WHEP subscriber peer ended unexpectedly: state={state}, session={session_id}, packets={packets}, bytes={bytes}, url={}",
                 params.whep_url
             )),
         );
@@ -296,7 +372,7 @@ async fn run_session(
         return (
             connected_duration,
             Err(anyhow!(
-                "WHEP subscriber received no media packets from {}",
+                "WHEP subscriber received no media packets: session={session_id}, url={}",
                 params.whep_url
             )),
         );
@@ -1039,5 +1115,99 @@ mod tests {
             wait.await.unwrap(),
             StopReason::PeerEnded(RTCPeerConnectionState::Disconnected)
         ));
+    }
+
+    #[test]
+    fn synthetic_subscribers_do_not_negotiate_a_control_channel() {
+        let mut params = WhepLoadParams {
+            whep_url: "http://example.test/whep/stream".to_string(),
+            token: None,
+            ice_servers: Vec::new(),
+            ice_addrs: api::webrtc::IceClientAddrs::default(),
+            verify_window: None,
+            control_channel: false,
+        };
+        let options = peer_options(&params, crate::whep::WhepSessionProgress::default());
+        assert!(!options.control_channel);
+
+        params.control_channel = true;
+        let enabled = peer_options(&params, crate::whep::WhepSessionProgress::default());
+        assert!(enabled.control_channel);
+    }
+
+    #[test]
+    fn whep_progress_snapshot_is_monotonic() {
+        let progress = crate::whep::WhepSessionProgress::default();
+        progress.advance(crate::whep::WhepSessionStage::IceConnected);
+        let snap = progress.snapshot();
+        assert!(crate::whep::WhepSessionProgress::reached_in(
+            snap,
+            crate::whep::WhepSessionStage::PeerCreated
+        ));
+        assert!(crate::whep::WhepSessionProgress::reached_in(
+            snap,
+            crate::whep::WhepSessionStage::SdpExchanged
+        ));
+        assert!(crate::whep::WhepSessionProgress::reached_in(
+            snap,
+            crate::whep::WhepSessionStage::IceConnected
+        ));
+        assert!(!crate::whep::WhepSessionProgress::reached_in(
+            snap,
+            crate::whep::WhepSessionStage::FirstPacket
+        ));
+    }
+
+    #[tokio::test]
+    async fn collect_reports_stage_counts_on_http_404() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let config = LoadtestConfig {
+            session_count: 2,
+            spawn_interval: Duration::ZERO,
+            duration: Some(Duration::from_secs(5)),
+        };
+        let params = WhepLoadParams {
+            whep_url: format!("http://{addr}/whep/missing"),
+            token: None,
+            ice_servers: Vec::new(),
+            ice_addrs: api::webrtc::IceClientAddrs::loopback_udp(),
+            verify_window: None,
+            control_channel: false,
+        };
+        let (stats, verify) = collect(&config, params, CancellationToken::new())
+            .await
+            .unwrap();
+        server.abort();
+        let _ = server.await;
+
+        assert!(verify.is_none());
+        assert_eq!(stats.sessions_total, 2);
+        assert_eq!(stats.sessions_failed, 2);
+        assert_eq!(stats.sessions_peer_created, Some(2));
+        assert_eq!(stats.sessions_sdp_exchanged, Some(0));
+        assert_eq!(stats.sessions_ice_connected, Some(0));
+        assert_eq!(stats.sessions_first_packet, Some(0));
     }
 }

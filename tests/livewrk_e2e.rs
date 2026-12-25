@@ -309,6 +309,7 @@ async fn whip_whep_publish_and_subscribe_with_verification() {
         "12",
         "--verify-window",
         "2",
+        "--control-channel",
         "--ice-server",
         "",
         "--ice-addr",
@@ -327,6 +328,10 @@ async fn whip_whep_publish_and_subscribe_with_verification() {
     let report = parse_json_report(&stdout_single, &stderr_single);
     assert_eq!(report["success"], true, "report:\n{stdout_single}");
     assert_eq!(report["stats"]["sessions_connected"], 2);
+    assert_eq!(report["stats"]["sessions_peer_created"], 2);
+    assert_eq!(report["stats"]["sessions_sdp_exchanged"], 2);
+    assert_eq!(report["stats"]["sessions_ice_connected"], 2);
+    assert_eq!(report["stats"]["sessions_first_packet"], 2);
     assert_eq!(report["stats"]["sessions_failed"], 0);
     assert!(report["stats"]["total_packets"].as_u64().unwrap() > 0);
     assert!(report["stats"]["total_bytes"].as_u64().unwrap() > 0);
@@ -344,6 +349,10 @@ async fn whip_whep_publish_and_subscribe_with_verification() {
     );
     assert!(
         stdout_multi.contains("3 connected, 0 failed"),
+        "stdout:\n{stdout_multi}\nstderr:\n{stderr_multi}"
+    );
+    assert!(
+        stdout_multi.contains("Stages: 3 peer, 3 SDP, 3 ICE, 3 first packet"),
         "stdout:\n{stdout_multi}\nstderr:\n{stderr_multi}"
     );
     assert!(
@@ -505,6 +514,10 @@ async fn whip_whep_publish_and_subscribe_with_verification() {
         "stdout:\n{stdout_multi}\nstderr:\n{stderr_multi}"
     );
     assert!(
+        !stdout_multi.contains("Stages:"),
+        "stdout:\n{stdout_multi}\nstderr:\n{stderr_multi}"
+    );
+    assert!(
         packets_total(&stdout_multi, &stderr_multi) > 0,
         "multi-stream publisher sent no media:\nstdout:\n{stdout_multi}\nstderr:\n{stderr_multi}"
     );
@@ -565,6 +578,10 @@ async fn whip_whep_fail_when_server_unreachable() {
     let report = parse_json_report(&stdout, &stderr);
     assert_eq!(report["success"], false);
     assert_eq!(report["stats"]["sessions_connected"], 0);
+    assert_eq!(report["stats"]["sessions_peer_created"], 2);
+    assert_eq!(report["stats"]["sessions_sdp_exchanged"], 0);
+    assert_eq!(report["stats"]["sessions_ice_connected"], 0);
+    assert_eq!(report["stats"]["sessions_first_packet"], 0);
     assert!(!report["failures"].as_array().unwrap().is_empty());
 
     let whip = whip
@@ -581,6 +598,7 @@ async fn whip_whep_fail_when_server_unreachable() {
     let report = parse_json_report(&stdout, &stderr);
     assert_eq!(report["success"], false);
     assert_eq!(report["stats"]["sessions_connected"], 0);
+    assert!(report["stats"].get("sessions_peer_created").is_none());
     assert!(!report["failures"].as_array().unwrap().is_empty());
 }
 
