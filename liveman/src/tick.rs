@@ -5,6 +5,7 @@ use tracing::{error, info, warn};
 
 use api::recorder::{
     AckRecordingsRequest, DeleteRecordingsRequest, PullRecordingsRequest, RecordingKey,
+    RecordingStatus,
 };
 
 use crate::service::cluster_state::LeaderState;
@@ -148,7 +149,7 @@ pub async fn auto_record_rotate(state: AppState, leader: Arc<LeaderState>) {
     }
 }
 
-/// Pull recording index from liveion nodes and ack after syncing to DB.
+/// Pull recording indexes from liveion nodes and ACK terminal sessions after syncing them to DB.
 pub async fn record_sync(state: AppState, leader: Arc<LeaderState>) {
     if !state.config.record_sync.enabled {
         info!("record_sync is disabled, skip record_sync loop");
@@ -231,6 +232,11 @@ async fn do_record_sync(state: &AppState, leader: &LeaderState) -> Result<()> {
             .await
             {
                 error!("{err}");
+                continue;
+            }
+            // Keep active sessions visible to the delete safety check until
+            // stopping the recorder writes a terminal status.
+            if matches!(session.status, RecordingStatus::Active) {
                 continue;
             }
             ack_records.push(RecordingKey {

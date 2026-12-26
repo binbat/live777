@@ -390,7 +390,7 @@ pub async fn cable_messages(
     }
 
     let (tx, rx) = tokio::sync::mpsc::channel::<String>(64);
-    let cancel = state.cancel.clone();
+    let cancel = state.cancel.child_token();
     for resp in upstreams {
         let tx = tx.clone();
         let cancel = cancel.clone();
@@ -439,7 +439,12 @@ pub async fn cable_messages(
     }
     drop(tx);
 
-    let sse = ReceiverStream::new(rx).map(|data| Ok(Event::default().data(data)));
+    // Dropping the response stream cancels idle upstream readers.
+    let cancel_guard = cancel.clone().drop_guard();
+    let sse = ReceiverStream::new(rx).map(move |data| {
+        let _ = &cancel_guard;
+        Ok(Event::default().data(data))
+    });
     Ok(Sse::new(sse).keep_alive(KeepAlive::default()))
 }
 
@@ -499,6 +504,116 @@ mod tests {
             #[cfg(feature = "recorder")]
             file_storage: None,
         }
+    }
+
+    #[tokio::test]
+    async fn cable_messages_drop_cancels_idle_upstreams() {
+        use std::convert::Infallible;
+        use std::pin::Pin;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use std::task::{Context, Poll};
+
+        use axum::body::{Body, Bytes};
+        use tokio_stream::Stream as TokioStream;
+
+        struct IdleUpstream {
+            open: Arc<AtomicUsize>,
+        }
+
+        impl TokioStream for IdleUpstream {
+            type Item = std::result::Result<Bytes, Infallible>;
+
+            fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+                Poll::Pending
+            }
+        }
+
+        impl Drop for IdleUpstream {
+            fn drop(&mut self) {
+                self.open.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        let open = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            api::path::route::STREAM_CABLE_MESSAGES,
+            axum::routing::get({
+                let open = open.clone();
+                move || {
+                    let open = open.clone();
+                    async move {
+                        open.fetch_add(1, Ordering::SeqCst);
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(http::header::CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from_stream(IdleUpstream { open }))
+                            .unwrap()
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let nodes = NodeRegistry::new();
+        nodes.upsert_node("a".into(), test_node(format!("http://{addr}")));
+        nodes.set_online("a", true, None);
+        nodes
+            .apply_snapshot(
+                "a",
+                vec![Stream {
+                    id: "room".into(),
+                    created_at: 1,
+                    publish: api::response::PubSub {
+                        leave_at: 0,
+                        sessions: vec![],
+                    },
+                    subscribe: api::response::PubSub {
+                        leave_at: 0,
+                        sessions: vec![],
+                    },
+                    codecs: vec![],
+                    provisioned: false,
+                    on_demand: false,
+                    stats: Default::default(),
+                    stats_scope: Default::default(),
+                    cables: vec![],
+                }],
+            )
+            .unwrap();
+        let db_cfg = crate::config::Database {
+            url: "sqlite::memory:".into(),
+            max_connections: 1,
+            ..Default::default()
+        };
+        let database = DatabaseService::new(&db_cfg).await.unwrap();
+        let cluster = ClusterState::new(database.connection.clone());
+        let state = test_state(nodes, cluster, database).await;
+
+        let response = cable_messages(
+            State(state),
+            Path(("room".into(), "events".into())),
+            Query(QueryExtract { nodes: vec![] }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(open.load(Ordering::SeqCst), 1);
+
+        drop(response);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while open.load(Ordering::SeqCst) != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        server.abort();
     }
 
     #[tokio::test]

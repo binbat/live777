@@ -2052,6 +2052,16 @@ async fn recorder_api_parity_start_range_and_delete_recordings() {
         .await
         .unwrap();
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    for query in ["nodes=a", "node=a"] {
+        let missing = client
+            .post(format!("http://{liveman}/api/record/missing?{query}"))
+            .json(&serde_json::json!({ "audio": true, "video": false }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    }
+    assert_eq!(start_calls_a.load(Ordering::SeqCst), 0);
 
     // Without `?nodes=`, prefer active publisher `b` over empty cascade shell `a`.
     let started: api::recorder::StartRecordResponse = client
@@ -2227,6 +2237,230 @@ async fn recorder_api_parity_start_range_and_delete_recordings() {
         *deleted_records.lock().unwrap(),
         vec![("room".to_string(), "1001".to_string())]
     );
+
+    let _ = shutdown_tx.send(());
+}
+
+#[cfg(all(feature = "sqlite", feature = "recorder"))]
+#[tokio::test]
+async fn recorder_sync_preserves_active_recordings_until_completion() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone, Copy)]
+    enum NodeRecording {
+        Active,
+        Completed,
+        Acked,
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let record_dir = dir.path().join("room/1001");
+    std::fs::create_dir_all(&record_dir).unwrap();
+    std::fs::write(record_dir.join("manifest.mpd"), b"<MPD/>").unwrap();
+    std::fs::write(record_dir.join("v_seg_0001.m4s"), b"media").unwrap();
+
+    let node_recording = Arc::new(Mutex::new(NodeRecording::Active));
+    let ack_calls = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route(
+            "/api/streams/",
+            get(|| async {
+                axum::Json(vec![api::response::Stream {
+                    id: "room".to_string(),
+                    created_at: 1,
+                    provisioned: false,
+                    on_demand: false,
+                    codecs: Vec::new(),
+                    cables: Vec::new(),
+                    publish: api::response::PubSub {
+                        leave_at: 0,
+                        sessions: vec![api::response::Session {
+                            id: "pub-1".to_string(),
+                            created_at: 1,
+                            leave_at: 0,
+                            state: api::response::RTCPeerConnectionState::Connected,
+                            cascade: None,
+                            has_data_channel: false,
+                            stats: Default::default(),
+                        }],
+                    },
+                    subscribe: api::response::PubSub {
+                        leave_at: 0,
+                        sessions: Vec::new(),
+                    },
+                    stats: Default::default(),
+                    stats_scope: Default::default(),
+                }])
+            }),
+        )
+        .route(
+            "/api/record/room",
+            get({
+                let node_recording = node_recording.clone();
+                move || {
+                    let node_recording = node_recording.clone();
+                    async move {
+                        axum::Json(api::recorder::RecordStatusResponse {
+                            recording: matches!(
+                                *node_recording.lock().unwrap(),
+                                NodeRecording::Active
+                            ),
+                            audio: Some(false),
+                            video: Some(true),
+                        })
+                    }
+                }
+            }),
+        )
+        .route(
+            "/api/recordings",
+            get({
+                let node_recording = node_recording.clone();
+                move || {
+                    let node_recording = node_recording.clone();
+                    async move {
+                        let (status, last_ts) = match *node_recording.lock().unwrap() {
+                            NodeRecording::Active => {
+                                (Some(api::recorder::RecordingStatus::Active), Some(1))
+                            }
+                            NodeRecording::Completed => {
+                                (Some(api::recorder::RecordingStatus::Completed), Some(2))
+                            }
+                            NodeRecording::Acked => (None, None),
+                        };
+                        let sessions = status
+                            .map(|status| {
+                                vec![api::recorder::RecordingSession {
+                                    id: Some("1001".to_string()),
+                                    stream: "room".to_string(),
+                                    start_ts: 1,
+                                    end_ts: None,
+                                    duration_ms: None,
+                                    mpd_path: "room/1001/manifest.mpd".to_string(),
+                                    status,
+                                }]
+                            })
+                            .unwrap_or_default();
+                        axum::Json(api::recorder::PullRecordingsResponse { sessions, last_ts })
+                    }
+                }
+            })
+            .patch({
+                let node_recording = node_recording.clone();
+                let ack_calls = ack_calls.clone();
+                move |axum::Json(req): axum::Json<api::recorder::AckRecordingsRequest>| {
+                    let node_recording = node_recording.clone();
+                    let ack_calls = ack_calls.clone();
+                    async move {
+                        *node_recording.lock().unwrap() = NodeRecording::Acked;
+                        ack_calls.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(api::recorder::AckRecordingsResponse {
+                            acked: req.records.len(),
+                        })
+                    }
+                }
+            })
+            .delete(|| async {
+                axum::Json(api::recorder::DeleteRecordingsResponse {
+                    deleted: 1,
+                    removed_dirs: 0,
+                })
+            }),
+        );
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .unwrap();
+    let liveman = listener.local_addr().unwrap();
+    let mut cfg = liveman::config::Config::default();
+    cfg.http.listen = liveman;
+    cfg.database.url = "sqlite::memory:".to_string();
+    cfg.recorder.storage = storage::StorageConfig::Fs {
+        root: dir.path().to_string_lossy().into_owned(),
+    };
+    cfg.record_sync.enabled = true;
+    cfg.record_sync.tick_ms = 20;
+    cfg.nodes = vec![node("a", addr, "token-a")];
+    cfg.validate().unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    tokio::spawn(liveman::serve(cfg, listener, async {
+        let _ = shutdown_rx.await;
+    }));
+
+    let client = reqwest::Client::new();
+    wait_for_nodes(&client, liveman).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let pulled: api::recorder::PullRecordingsResponse = client
+                .get(format!("http://{liveman}/api/recordings?limit=10"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if pulled
+                .sessions
+                .iter()
+                .any(|session| session.id.as_deref() == Some("1001"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(ack_calls.load(Ordering::SeqCst), 0);
+
+    let protected: api::recorder::DeleteRecordingsResponse = client
+        .delete(format!("http://{liveman}/api/recordings"))
+        .json(&serde_json::json!({
+            "records": [{ "stream": "room", "record": "1001" }],
+            "delete_files": true,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(protected.deleted, 0);
+    assert_eq!(protected.removed_dirs, 0);
+    assert!(record_dir.exists());
+
+    *node_recording.lock().unwrap() = NodeRecording::Completed;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while ack_calls.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let deleted: api::recorder::DeleteRecordingsResponse = client
+        .delete(format!("http://{liveman}/api/recordings"))
+        .json(&serde_json::json!({
+            "records": [{ "stream": "room", "record": "1001" }],
+            "delete_files": true,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(deleted.deleted, 1);
+    assert_eq!(deleted.removed_dirs, 1);
+    assert!(!record_dir.exists());
 
     let _ = shutdown_tx.send(());
 }

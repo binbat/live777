@@ -404,13 +404,7 @@ async fn start_record(
                     .into_iter()
                     .find(|node| requested.contains(&node.alias))
             })
-            .or_else(|| {
-                requested
-                    .iter()
-                    .filter_map(|alias| state.nodes.node(alias))
-                    .find(|node| node.online)
-            })
-            .ok_or(AppError::NoAvailableNode)?
+            .ok_or(AppError::ResourceNotFound)?
     } else {
         match state
             .nodes
