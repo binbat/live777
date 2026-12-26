@@ -585,7 +585,7 @@ impl NodeRegistry {
                                 .iter()
                                 .any(|session| session.state != RTCPeerConnectionState::Closed)
                     });
-            if !is_empty_shell {
+            if !is_empty_shell || pending.has_media_source {
                 active.insert(s.as_str());
             }
         }
@@ -842,7 +842,7 @@ impl NodeRegistry {
                             .iter()
                             .any(|session| session.state != RTCPeerConnectionState::Closed)
                 });
-            if !is_empty_shell || (require_media_source && pending.has_media_source) {
+            if !is_empty_shell || pending.has_media_source {
                 aliases.insert(alias.clone());
             }
         }
@@ -1357,10 +1357,29 @@ mod tests {
             vec!["eager", "live", "provisioned", "sourced"]
         );
 
+        assert_eq!(registry.active_pub_count_excluding("shell", "other"), 0);
         registry.register_eager_stream("shell", "cam", EagerStreamKind::Whip);
+        assert_eq!(registry.active_pub_count_excluding("shell", "other"), 1);
         assert_eq!(
             media_hosts(&registry),
             vec!["eager", "live", "provisioned", "shell", "sourced"]
+        );
+        let stream_hosts: Vec<String> = registry
+            .active_or_provisioned_stream_hosts("cam")
+            .into_iter()
+            .map(|host| host.alias)
+            .collect();
+        assert_eq!(
+            stream_hosts,
+            vec![
+                "created",
+                "eager",
+                "live",
+                "provisioned",
+                "shell",
+                "sourced",
+                "viewer"
+            ]
         );
     }
 
