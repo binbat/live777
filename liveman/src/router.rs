@@ -19,7 +19,7 @@ use crate::cascade::CascadeCoordinator;
 use crate::config::{Config, ExtraIce, UpdateMode};
 use crate::error::AppError;
 use crate::node::client::NodeClient;
-use crate::node::{NodeHandle, NodeRegistry};
+use crate::node::{EagerStreamKind, NodeHandle, NodeRegistry};
 use crate::result::Result;
 use crate::service::cluster_state::{
     ClusterState, SESSION_CLEANUP_BATCH_SIZE, SESSION_CLEANUP_INTERVAL, SESSION_ROUTE_TTL_SECS,
@@ -311,7 +311,7 @@ impl SessionRouter {
         let admission_lease = self.whep_locks.lease(stream);
         let _admission = admission_lease.lock.clone().lock_owned().await;
 
-        let active_hosts = self.nodes.active_or_provisioned_stream_hosts(stream);
+        let active_hosts = self.nodes.active_or_provisioned_media_hosts(stream);
         let mut servers = self.nodes.stream_hosts(stream);
         if !requested_nodes.is_empty() {
             servers.retain(|node| requested_nodes.contains(&node.alias));
@@ -322,14 +322,14 @@ impl SessionRouter {
         }
 
         let allow_publisherless = active_hosts.is_empty();
-        let target = match self.maximum_idle_node(servers, stream, allow_publisherless) {
+        let target = match self.maximum_idle_node(servers.clone(), stream, allow_publisherless) {
             Some(node) => node,
             None if !requested_nodes.is_empty() || allow_publisherless => {
                 return Err(AppError::NoAvailableNode);
             }
             None => {
                 self.cascade
-                    .allocate_destination(&active_hosts, stream)
+                    .allocate_destination(&servers, &active_hosts, stream)
                     .await?
             }
         };
@@ -557,7 +557,15 @@ impl SessionRouter {
             self.rollback_upstream_session(&location, node).await;
             return Err(error.into());
         }
-        self.nodes.register_eager_stream(&node.alias, stream);
+        self.nodes.register_eager_stream(
+            &node.alias,
+            stream,
+            if op == "WHIP" {
+                EagerStreamKind::Whip
+            } else {
+                EagerStreamKind::Whep
+            },
+        );
         if op == "WHEP" {
             self.nodes
                 .register_pending_sub(location, &node.alias, stream);

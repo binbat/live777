@@ -69,7 +69,9 @@ async fn create_source(
     )
     .await?;
     if res.status().is_success() {
-        state.nodes.register_eager_stream(&alias, &stream);
+        state
+            .nodes
+            .register_eager_stream(&alias, &stream, crate::node::EagerStreamKind::Source);
     }
     Ok(res)
 }

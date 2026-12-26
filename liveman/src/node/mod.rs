@@ -148,12 +148,31 @@ struct PendingSub {
     recorded_at: Instant,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum EagerStreamKind {
+    Create,
+    Whip,
+    Whep,
+    Source,
+}
+
+impl EagerStreamKind {
+    fn has_media_source(self) -> bool {
+        matches!(self, Self::Whip | Self::Source)
+    }
+}
+
+struct PendingStream {
+    recorded_at: Instant,
+    has_media_source: bool,
+}
+
 #[derive(Default)]
 struct RegistryState {
     nodes: HashMap<String, NodeEntry>,
-    /// Optimistic `(stream, alias) -> recorded_at` overlays written right after
-    /// WHIP/WHEP or runtime source creation before the next snapshot arrives.
-    pending_streams: HashMap<(String, String), Instant>,
+    /// Optimistic `(stream, alias) -> PendingStream` overlays written right after
+    /// stream creation, WHIP/WHEP or runtime source creation before the next snapshot arrives.
+    pending_streams: HashMap<(String, String), PendingStream>,
     /// Optimistic `session_path -> PendingSub` overlays for WHEP capacity
     /// accounting inside one snapshot window.
     pending_subs: HashMap<String, PendingSub>,
@@ -367,8 +386,8 @@ impl NodeRegistry {
                 })
                 .collect();
 
-            state.pending_streams.retain(|(stream_id, a), at| {
-                at.elapsed() < PENDING_OVERLAY_TTL
+            state.pending_streams.retain(|(stream_id, a), pending| {
+                pending.recorded_at.elapsed() < PENDING_OVERLAY_TTL
                     && (a != alias || !confirmed_streams.contains(stream_id))
             });
             state.pending_subs.retain(|key, sub| {
@@ -384,15 +403,24 @@ impl NodeRegistry {
         Ok(())
     }
 
-    pub(crate) fn register_eager_stream(&self, alias: &str, stream: &str) {
+    pub(crate) fn register_eager_stream(&self, alias: &str, stream: &str, kind: EagerStreamKind) {
         {
             let mut state = self.inner.state.write().unwrap();
             state
                 .pending_streams
-                .retain(|_, at| at.elapsed() < PENDING_OVERLAY_TTL);
+                .retain(|_, pending| pending.recorded_at.elapsed() < PENDING_OVERLAY_TTL);
+            let has_media_source = kind.has_media_source();
             state
                 .pending_streams
-                .insert((stream.to_string(), alias.to_string()), Instant::now());
+                .entry((stream.to_string(), alias.to_string()))
+                .and_modify(|pending| {
+                    pending.recorded_at = Instant::now();
+                    pending.has_media_source |= has_media_source;
+                })
+                .or_insert(PendingStream {
+                    recorded_at: Instant::now(),
+                    has_media_source,
+                });
         }
         self.notify_change();
     }
@@ -537,8 +565,11 @@ impl NodeRegistry {
                 }
             }
         }
-        for ((s, a), at) in &state.pending_streams {
-            if a != alias || s == exclude_stream || at.elapsed() >= PENDING_OVERLAY_TTL {
+        for ((s, a), pending) in &state.pending_streams {
+            if a != alias
+                || s == exclude_stream
+                || pending.recorded_at.elapsed() >= PENDING_OVERLAY_TTL
+            {
                 continue;
             }
             let is_empty_shell =
@@ -682,9 +713,9 @@ impl NodeRegistry {
                 aliases.insert(alias.clone());
             }
         }
-        for ((s, alias), at) in &state.pending_streams {
+        for ((s, alias), pending) in &state.pending_streams {
             if s == stream
-                && at.elapsed() < PENDING_OVERLAY_TTL
+                && pending.recorded_at.elapsed() < PENDING_OVERLAY_TTL
                 && state.nodes.get(alias).is_some_and(|n| n.online)
             {
                 aliases.insert(alias.clone());
@@ -739,8 +770,10 @@ impl NodeRegistry {
                 aliases.insert(alias.clone());
             }
         }
-        for ((s, alias), at) in &state.pending_streams {
-            if s == stream && at.elapsed() < PENDING_OVERLAY_TTL && state.nodes.contains_key(alias)
+        for ((s, alias), pending) in &state.pending_streams {
+            if s == stream
+                && pending.recorded_at.elapsed() < PENDING_OVERLAY_TTL
+                && state.nodes.contains_key(alias)
             {
                 aliases.insert(alias.clone());
             }
@@ -755,6 +788,21 @@ impl NodeRegistry {
     /// shell. Eagerly registered hosts not yet present in `node.streams` stay
     /// eligible.
     pub(crate) fn active_or_provisioned_stream_hosts(&self, stream: &str) -> Vec<NodeHandle> {
+        self.active_or_provisioned_stream_hosts_impl(stream, false)
+    }
+
+    /// Active or provisioned hosts that can source media. Stream creation and
+    /// WHEP overlays do not prove a media source exists; WHIP and runtime source
+    /// overlays remain valid until a snapshot confirms them.
+    pub(crate) fn active_or_provisioned_media_hosts(&self, stream: &str) -> Vec<NodeHandle> {
+        self.active_or_provisioned_stream_hosts_impl(stream, true)
+    }
+
+    fn active_or_provisioned_stream_hosts_impl(
+        &self,
+        stream: &str,
+        require_media_source: bool,
+    ) -> Vec<NodeHandle> {
         let state = self.inner.state.read().unwrap();
         let mut aliases: HashSet<String> = HashSet::new();
         for (alias, entry) in &state.nodes {
@@ -772,8 +820,11 @@ impl NodeRegistry {
                 }
             }
         }
-        for ((s, alias), at) in &state.pending_streams {
-            if s != stream || at.elapsed() >= PENDING_OVERLAY_TTL {
+        for ((s, alias), pending) in &state.pending_streams {
+            if s != stream
+                || pending.recorded_at.elapsed() >= PENDING_OVERLAY_TTL
+                || (require_media_source && !pending.has_media_source)
+            {
                 continue;
             }
             let Some(entry) = state.nodes.get(alias).filter(|n| n.online) else {
@@ -791,7 +842,7 @@ impl NodeRegistry {
                             .iter()
                             .any(|session| session.state != RTCPeerConnectionState::Closed)
                 });
-            if !is_empty_shell {
+            if !is_empty_shell || (require_media_source && pending.has_media_source) {
                 aliases.insert(alias.clone());
             }
         }
@@ -816,8 +867,8 @@ impl NodeRegistry {
                     .insert(alias.clone());
             }
         }
-        for ((stream, alias), at) in &state.pending_streams {
-            if at.elapsed() < PENDING_OVERLAY_TTL
+        for ((stream, alias), pending) in &state.pending_streams {
+            if pending.recorded_at.elapsed() < PENDING_OVERLAY_TTL
                 && state.nodes.get(alias).is_some_and(|n| n.online)
             {
                 map.entry(stream.clone()).or_default().insert(alias.clone());
@@ -1067,7 +1118,7 @@ mod tests {
         );
         registry.set_online("node-a", true, None);
         registry.register_pending_sub("/session/s/old".into(), "node-a", "s");
-        registry.register_eager_stream("node-a", "s");
+        registry.register_eager_stream("node-a", "s", EagerStreamKind::Create);
         registry
             .inner
             .state
@@ -1104,7 +1155,10 @@ mod tests {
             .pending_streams
             .insert(
                 ("s".to_string(), "node-a".to_string()),
-                Instant::now() - PENDING_OVERLAY_TTL - Duration::from_secs(1),
+                PendingStream {
+                    recorded_at: Instant::now() - PENDING_OVERLAY_TTL - Duration::from_secs(1),
+                    has_media_source: false,
+                },
             );
         registry.apply_snapshot("node-a", Vec::new()).unwrap();
         assert!(registry.stream_hosts("s").is_empty());
@@ -1118,7 +1172,7 @@ mod tests {
                 .is_empty()
         );
 
-        registry.register_eager_stream("node-a", "s");
+        registry.register_eager_stream("node-a", "s", EagerStreamKind::Create);
         let confirmed_stream: Stream = serde_json::from_value(serde_json::json!({
             "id": "s",
             "createdAt": 0,
@@ -1221,7 +1275,7 @@ mod tests {
     }
 
     #[test]
-    fn active_or_provisioned_stream_hosts_skips_empty_cascade_shells() {
+    fn active_host_queries_skip_shells_and_track_eager_media_sources() {
         let registry = NodeRegistry::new();
         for alias in ["shell", "provisioned", "live", "eager"] {
             registry.upsert_node(
@@ -1263,7 +1317,7 @@ mod tests {
             .apply_snapshot("live", vec![make_stream(false, true)])
             .unwrap();
         registry.apply_snapshot("eager", vec![]).unwrap();
-        registry.register_eager_stream("eager", "cam");
+        registry.register_eager_stream("eager", "cam", EagerStreamKind::Whip);
 
         let hosts: Vec<String> = registry
             .active_or_provisioned_stream_hosts("cam")
@@ -1271,6 +1325,43 @@ mod tests {
             .map(|h| h.alias)
             .collect();
         assert_eq!(hosts, vec!["eager", "live", "provisioned"]);
+
+        for (alias, kind) in [
+            ("created", EagerStreamKind::Create),
+            ("viewer", EagerStreamKind::Whep),
+            ("sourced", EagerStreamKind::Source),
+        ] {
+            registry.upsert_node(
+                alias.into(),
+                test_spec(&format!("http://127.0.0.1:7780/{alias}"), UpdateMode::Sse),
+            );
+            registry.set_online(alias, true, None);
+            registry.apply_snapshot(alias, vec![]).unwrap();
+            registry.register_eager_stream(alias, "cam", kind);
+        }
+        let media_hosts = |registry: &NodeRegistry| {
+            registry
+                .active_or_provisioned_media_hosts("cam")
+                .into_iter()
+                .map(|host| host.alias)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            media_hosts(&registry),
+            vec!["eager", "live", "provisioned", "sourced"]
+        );
+
+        registry.register_eager_stream("eager", "cam", EagerStreamKind::Whep);
+        assert_eq!(
+            media_hosts(&registry),
+            vec!["eager", "live", "provisioned", "sourced"]
+        );
+
+        registry.register_eager_stream("shell", "cam", EagerStreamKind::Whip);
+        assert_eq!(
+            media_hosts(&registry),
+            vec!["eager", "live", "provisioned", "shell", "sourced"]
+        );
     }
 
     #[test]
@@ -1300,7 +1391,7 @@ mod tests {
         }))
         .unwrap();
         registry.apply_snapshot("node-a", vec![cam]).unwrap();
-        registry.register_eager_stream("node-a", "cam");
+        registry.register_eager_stream("node-a", "cam", EagerStreamKind::Whip);
 
         registry.remove_eager_stream("node-a", "cam");
         assert!(
@@ -1327,7 +1418,7 @@ mod tests {
         assert_eq!(registry.known_stream_aliases("cam"), vec!["node-a"]);
 
         registry.set_online("node-a", true, None);
-        registry.register_eager_stream("node-a", "cam");
+        registry.register_eager_stream("node-a", "cam", EagerStreamKind::Whip);
         registry.remove_stream("node-a", "cam");
         assert!(registry.stream_hosts("cam").is_empty());
         assert!(registry.known_stream_aliases("cam").is_empty());

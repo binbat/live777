@@ -110,7 +110,11 @@ pub async fn create(
         .select_create_stream_node(&stream_id, &query.nodes)
         .await?;
     state.node_client.create_stream(&target, &stream_id).await?;
-    state.nodes.register_eager_stream(&target.alias, &stream_id);
+    state.nodes.register_eager_stream(
+        &target.alias,
+        &stream_id,
+        crate::node::EagerStreamKind::Create,
+    );
     Ok(Response::builder()
         .status(StatusCode::NO_CONTENT)
         .body(String::new())?)
@@ -711,7 +715,7 @@ mod tests {
         nodes.apply_snapshot("prov", vec![room.clone()]).unwrap();
         nodes.apply_snapshot("eager", vec![room.clone()]).unwrap();
         nodes.apply_snapshot("offline", vec![room]).unwrap();
-        nodes.register_eager_stream("eager", "room");
+        nodes.register_eager_stream("eager", "room", crate::node::EagerStreamKind::Whep);
         nodes.register_pending_sub("/session/room/p1".into(), "prov", "room");
         nodes.register_pending_sub("/session/room/e1".into(), "eager", "room");
 
