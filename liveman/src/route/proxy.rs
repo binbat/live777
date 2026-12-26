@@ -46,6 +46,10 @@ pub fn route() -> Router<AppState> {
         .route(api::path::route::STREAM, get(stream::show))
         .route(api::path::route::STREAM, post(stream::create))
         .route(api::path::route::STREAM, delete(stream::destroy))
+        .route(
+            api::path::route::STREAM_CABLE_MESSAGES,
+            post(stream::cable_inject).get(stream::cable_messages),
+        )
         .route(api::path::streams_sse(), get(stream::sse))
         .merge(recorder::route())
         .merge(source::route())

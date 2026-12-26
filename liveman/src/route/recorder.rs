@@ -1,3 +1,7 @@
+use std::collections::HashSet;
+
+#[cfg(feature = "recorder")]
+use axum::body::Body;
 use axum::{
     Router,
     extract::{Path, State},
@@ -7,9 +11,11 @@ use axum::{
 };
 use axum_extra::extract::Query;
 #[cfg(feature = "recorder")]
-use http::header;
+use http::{HeaderMap, header};
+use tracing::warn;
 
-use crate::{AppState, result::Result};
+use crate::service::recordings_index::RecordingsIndexService;
+use crate::{AppState, error::AppError, result::Result};
 
 pub fn route() -> Router<AppState> {
     Router::new()
@@ -21,70 +27,124 @@ pub fn route() -> Router<AppState> {
                 .get(get_record_status)
                 .delete(stop_record),
         )
+        .route(
+            api::path::recordings(),
+            get(pull_recordings)
+                .patch(ack_recordings)
+                .delete(delete_recordings),
+        )
         .route("/api/record/object/{*path}", get(get_segment))
 }
 
-async fn get_segment(State(state): State<AppState>, Path(path): Path<String>) -> Result<Response> {
-    #[cfg(feature = "recorder")]
-    {
-        if let Some(ref operator) = state.file_storage {
-            // Always proxy MPD manifest itself to keep relative segment URLs under our domain
-            let is_mpd = path.ends_with(".mpd");
+#[cfg(feature = "recorder")]
+async fn get_segment(
+    State(state): State<AppState>,
+    Path(path): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response> {
+    if path.contains('\\') || path.contains('\0') || path.split('/').any(|seg| seg == "..") {
+        return Err(AppError::BadRequest("invalid object path".to_string()));
+    }
 
-            // If enabled, try presigned redirect for non-MPD files (segments, init, etc.)
-            if !is_mpd && state.config.playback.signed_redirect {
-                use std::time::Duration as StdDuration;
+    let Some(ref operator) = state.file_storage else {
+        tracing::error!("File storage not configured for segment access");
+        return Ok((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "File storage not available",
+        )
+            .into_response());
+    };
 
-                let ttl = StdDuration::from_secs(state.config.playback.signed_ttl_seconds.max(1));
-                match operator.presign_read(&path, ttl).await {
-                    Ok(req) => {
-                        let uri = req.uri().to_string();
-                        return Ok((StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, uri)])
-                            .into_response());
-                    }
-                    Err(e) => {
-                        tracing::error!("Presign read failed for '{}': {}", path, e);
-                    }
-                }
+    // Always proxy MPD manifest itself to keep relative segment URLs under our domain
+    let is_mpd = path.ends_with(".mpd");
+
+    // If enabled, try presigned redirect for non-MPD files (segments, init, etc.)
+    if !is_mpd && state.config.playback.signed_redirect {
+        use std::time::Duration as StdDuration;
+
+        let ttl = StdDuration::from_secs(state.config.playback.signed_ttl_seconds.max(1));
+        match operator.presign_read(&path, ttl).await {
+            Ok(req) => {
+                let uri = req.uri().to_string();
+                return Ok(
+                    (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, uri)]).into_response()
+                );
             }
-
-            // Fallback: proxy bytes directly from storage
-            match operator.read(&path).await {
-                Ok(bytes) => {
-                    tracing::info!("Successfully served segment: {}", path);
-
-                    // Determine content type based on file extension and filename prefix
-                    let content_type = record_object_content_type(&path);
-
-                    Ok((
-                        StatusCode::OK,
-                        [("content-type", content_type)],
-                        bytes.to_vec(),
-                    )
-                        .into_response())
-                }
-                Err(e) => {
-                    tracing::error!("Failed to read segment file '{}': {}", path, e);
-                    Ok((StatusCode::NOT_FOUND, "Segment not found").into_response())
-                }
+            Err(e) => {
+                tracing::error!("Presign read failed for '{}': {}", path, e);
             }
-        } else {
-            tracing::error!("File storage not configured for segment access");
-            Ok((
-                StatusCode::SERVICE_UNAVAILABLE,
-                "File storage not available",
-            )
-                .into_response())
         }
     }
 
-    #[cfg(not(feature = "recorder"))]
-    {
-        // Avoid unused variable warnings
-        let _ = state;
-        let _ = path;
-        Ok((StatusCode::NOT_IMPLEMENTED, "Recorder feature not enabled").into_response())
+    let meta = match operator.stat(&path).await {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == opendal::ErrorKind::NotFound => {
+            return Ok((StatusCode::NOT_FOUND, "Segment not found").into_response());
+        }
+        Err(e) => {
+            tracing::error!("Failed to stat segment file '{}': {}", path, e);
+            return Err(AppError::InternalServerError(e.into()));
+        }
+    };
+    let size = meta.content_length();
+    let reader = match operator.reader(&path).await {
+        Ok(reader) => reader,
+        Err(e) if e.kind() == opendal::ErrorKind::NotFound => {
+            return Ok((StatusCode::NOT_FOUND, "Segment not found").into_response());
+        }
+        Err(e) => {
+            tracing::error!("Failed to open segment file '{}': {}", path, e);
+            return Err(AppError::InternalServerError(e.into()));
+        }
+    };
+
+    // RFC 7233 single-range support; a malformed or multi-range header is
+    // ignored and the whole object is served.
+    let range = headers
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| parse_bytes_range(value, size));
+
+    let (status, content_range, body_range) = match range {
+        Some(BytesRange::Unsatisfiable) => {
+            return Ok((
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                [(header::CONTENT_RANGE, format!("bytes */{size}"))],
+            )
+                .into_response());
+        }
+        Some(BytesRange::Satisfiable(range)) => (
+            StatusCode::PARTIAL_CONTENT,
+            Some(format!("bytes {}-{}/{}", range.start, range.end - 1, size)),
+            range,
+        ),
+        None => (StatusCode::OK, None, 0..size),
+    };
+
+    let body_len = body_range.end - body_range.start;
+    let stream = reader
+        .into_bytes_stream(body_range)
+        .await
+        .map_err(|e| AppError::InternalServerError(e.into()))?;
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, record_object_content_type(&path))
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, body_len);
+    if let Some(content_range) = content_range {
+        builder = builder.header(header::CONTENT_RANGE, content_range);
     }
+    builder
+        .body(Body::from_stream(stream))
+        .map_err(|e| AppError::InternalServerError(e.into()))
+}
+
+#[cfg(not(feature = "recorder"))]
+async fn get_segment(
+    State(_state): State<AppState>,
+    Path(_path): Path<String>,
+) -> Result<Response> {
+    Ok((StatusCode::NOT_IMPLEMENTED, "Recorder feature not enabled").into_response())
 }
 
 #[derive(serde::Serialize)]
@@ -128,16 +188,182 @@ async fn list_index_by_stream(
     Ok(Json(entries))
 }
 
+async fn pull_recordings(
+    State(state): State<AppState>,
+    Query(req): Query<api::recorder::PullRecordingsRequest>,
+) -> Result<Json<api::recorder::PullRecordingsResponse>> {
+    Ok(Json(
+        RecordingsIndexService::pull(state.database.get_connection(), &req).await?,
+    ))
+}
+
+async fn ack_recordings(
+    State(state): State<AppState>,
+    Json(req): Json<api::recorder::AckRecordingsRequest>,
+) -> Result<Json<api::recorder::AckRecordingsResponse>> {
+    let unique_keys: HashSet<(&str, &str)> = req
+        .records
+        .iter()
+        .map(|k| (k.stream.as_str(), k.record.as_str()))
+        .collect();
+    if unique_keys.is_empty() {
+        return Ok(Json(api::recorder::AckRecordingsResponse { acked: 0 }));
+    }
+
+    state.nodes.ensure_poll_fresh(&state.node_client).await;
+    let mut node_acked = 0usize;
+    for node in state.nodes.online_nodes() {
+        match state.node_client.ack_recordings_full(&node, &req).await {
+            Ok(resp) => node_acked += resp.acked,
+            Err(error) => {
+                warn!(node = %node.alias, ?error, "recordings ack forward failed");
+            }
+        }
+    }
+
+    let db_matched =
+        RecordingsIndexService::matching_keys(state.database.get_connection(), &req.records)
+            .await?;
+    let acked = node_acked.max(db_matched.len()).min(unique_keys.len());
+    Ok(Json(api::recorder::AckRecordingsResponse { acked }))
+}
+
+async fn delete_recordings(
+    State(state): State<AppState>,
+    Json(req): Json<api::recorder::DeleteRecordingsRequest>,
+) -> Result<Json<api::recorder::DeleteRecordingsResponse>> {
+    if req.records.is_empty() {
+        return Ok(Json(api::recorder::DeleteRecordingsResponse {
+            deleted: 0,
+            removed_dirs: 0,
+        }));
+    }
+
+    state.nodes.ensure_poll_fresh(&state.node_client).await;
+    let online_nodes = state.nodes.online_nodes();
+    let distinct_streams: Vec<String> = req
+        .records
+        .iter()
+        .map(|k| k.stream.clone())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+
+    // `liveion`'s `GET /api/recordings` lists only non-Acked entries (including
+    // active recordings). Protect those keys from deletion.
+    let mut unacked_on_nodes: HashSet<(String, String)> = HashSet::new();
+    for node in &online_nodes {
+        for stream in &distinct_streams {
+            let pull_req = api::recorder::PullRecordingsRequest {
+                stream: Some(stream.clone()),
+                since_ts: None,
+                limit: 10_000,
+            };
+            match state.node_client.pull_recordings(node, &pull_req).await {
+                Ok(resp) => {
+                    for session in resp.sessions {
+                        if let Some(id) = session.id {
+                            unacked_on_nodes.insert((session.stream, id));
+                        }
+                    }
+                }
+                Err(error) => {
+                    warn!(node = %node.alias, %stream, ?error, "recordings safety pull failed");
+                }
+            }
+        }
+    }
+
+    let eligible: Vec<api::recorder::RecordingKey> = req
+        .records
+        .into_iter()
+        .filter(|k| !unacked_on_nodes.contains(&(k.stream.clone(), k.record.clone())))
+        .collect();
+    if eligible.is_empty() {
+        return Ok(Json(api::recorder::DeleteRecordingsResponse {
+            deleted: 0,
+            removed_dirs: 0,
+        }));
+    }
+
+    let delete_req = api::recorder::DeleteRecordingsRequest {
+        records: eligible.clone(),
+        delete_files: req.delete_files,
+    };
+    let mut node_deleted = 0usize;
+    let mut node_removed_dirs = 0usize;
+    for node in &online_nodes {
+        match state
+            .node_client
+            .delete_recordings_full(node, &delete_req)
+            .await
+        {
+            Ok(resp) => {
+                node_deleted += resp.deleted;
+                node_removed_dirs += resp.removed_dirs;
+            }
+            Err(error) => {
+                warn!(node = %node.alias, ?error, "recordings delete forward failed");
+            }
+        }
+    }
+
+    let removed_rows =
+        RecordingsIndexService::delete_keys(state.database.get_connection(), &eligible).await?;
+    let deleted = removed_rows.len().max(node_deleted);
+    #[allow(unused_mut)]
+    let mut removed_dirs = node_removed_dirs;
+
+    #[cfg(feature = "recorder")]
+    if req.delete_files
+        && let Some(ref operator) = state.file_storage
+    {
+        let mut dirs = HashSet::new();
+        for row in &removed_rows {
+            if let Some(dir) = safe_record_dir_from_mpd(&row.mpd_path)
+                && dirs.insert(dir.clone())
+            {
+                let exists = !operator
+                    .list(&format!("{dir}/"))
+                    .await
+                    .unwrap_or_default()
+                    .is_empty();
+                if exists {
+                    match operator.remove_all(&dir).await {
+                        Ok(()) => {
+                            removed_dirs += 1;
+                            tracing::info!("removed record dir '{}' from storage", dir);
+                        }
+                        Err(error) => {
+                            warn!(dir = %dir, ?error, "failed to remove record dir from storage");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(Json(api::recorder::DeleteRecordingsResponse {
+        deleted,
+        removed_dirs,
+    }))
+}
+
 // ---- Manual start & status proxy ----
 
 #[derive(serde::Deserialize, Default)]
 struct StartRecordQuery {
+    #[serde(default)]
+    nodes: Vec<String>,
     node: Option<String>,
 }
 
 #[derive(serde::Serialize)]
 struct StartRecordResponse {
+    id: String,
     started: bool,
+    record_id: String,
+    record_dir: String,
     mpd_path: String,
     audio: bool,
     video: bool,
@@ -151,22 +377,55 @@ async fn start_record(
 ) -> Result<Json<StartRecordResponse>> {
     let mut req_body = body.map(|Json(req)| req).unwrap_or_default();
     if !req_body.audio && !req_body.video {
-        return Err(crate::error::AppError::BadRequest(
+        return Err(AppError::BadRequest(
             "at least one of audio or video must be enabled".to_owned(),
         ));
     }
 
     state.nodes.ensure_poll_fresh(&state.node_client).await;
-    let hosts = state.nodes.online_stream_host_map();
-    let target_server = if let Some(alias) = q.node.as_deref() {
-        state.nodes.node(alias)
-    } else if let Some(nodes) = hosts.get(&stream) {
-        nodes.first().and_then(|alias| state.nodes.node(alias))
-    } else {
-        state.nodes.nodes().into_iter().next()
-    };
+    let mut requested = q.nodes;
+    if let Some(alias) = q.node
+        && !requested.contains(&alias)
+    {
+        requested.push(alias);
+    }
 
-    let server = target_server.ok_or(crate::error::AppError::NoAvailableNode)?;
+    let server = if !requested.is_empty() {
+        state.router.validate_query_nodes(&requested).await?;
+        state
+            .nodes
+            .active_or_provisioned_stream_hosts(&stream)
+            .into_iter()
+            .find(|node| requested.contains(&node.alias))
+            .or_else(|| {
+                state
+                    .nodes
+                    .stream_hosts(&stream)
+                    .into_iter()
+                    .find(|node| requested.contains(&node.alias))
+            })
+            .or_else(|| {
+                requested
+                    .iter()
+                    .filter_map(|alias| state.nodes.node(alias))
+                    .find(|node| node.online)
+            })
+            .ok_or(AppError::NoAvailableNode)?
+    } else {
+        match state
+            .nodes
+            .active_or_provisioned_stream_hosts(&stream)
+            .into_iter()
+            .next()
+            .or_else(|| state.nodes.stream_hosts(&stream).into_iter().next())
+        {
+            Some(node) => node,
+            None if state.nodes.online_nodes().is_empty() => {
+                return Err(AppError::NoAvailableNode);
+            }
+            None => return Err(AppError::ResourceNotFound),
+        }
+    };
 
     let requested_ts = crate::utils::timestamp_dir();
     if req_body.base_dir.is_none() {
@@ -183,7 +442,7 @@ async fn start_record(
     {
         Ok(v) => v,
         Err((status, message)) => {
-            return Err(crate::error::AppError::UpstreamError(status, message));
+            return Err(AppError::UpstreamError(status, message));
         }
     };
 
@@ -193,17 +452,25 @@ async fn start_record(
         format!("{stream}/{requested_ts}/manifest.mpd")
     };
 
+    let mut id = stream.clone();
     let mut record_ts = String::new();
+    let mut record_dir = String::new();
     let mut mpd_path = fallback_mpd_path;
     let mut audio = req_body.audio;
     let mut video = req_body.video;
 
     if let Some(v) = response {
+        if !v.id.is_empty() {
+            id = v.id;
+        }
         if !v.mpd_path.is_empty() {
             mpd_path = v.mpd_path;
         }
         if !v.record_id.is_empty() {
             record_ts = v.record_id;
+        }
+        if !v.record_dir.is_empty() {
+            record_dir = v.record_dir;
         }
         if v.audio || v.video {
             audio = v.audio;
@@ -212,13 +479,20 @@ async fn start_record(
     }
 
     if record_ts.is_empty() {
-        return Err(crate::error::AppError::InternalServerError(
-            anyhow::anyhow!("record_id is required from liveion"),
-        ));
+        return Err(AppError::InternalServerError(anyhow::anyhow!(
+            "record_id is required from liveion"
+        )));
+    }
+    if record_dir.is_empty() {
+        record_dir = mpd_path
+            .strip_suffix("/manifest.mpd")
+            .unwrap_or(&mpd_path)
+            .trim_end_matches('/')
+            .to_string();
     }
 
     // Parse date from record metadata and upsert index
-    if let Err(err) = crate::service::recordings_index::RecordingsIndexService::upsert(
+    if let Err(err) = RecordingsIndexService::upsert(
         state.database.get_connection(),
         &stream,
         &record_ts,
@@ -230,7 +504,10 @@ async fn start_record(
     };
 
     Ok(Json(StartRecordResponse {
+        id,
         started: true,
+        record_id: record_ts,
+        record_dir,
         mpd_path,
         audio,
         video,
@@ -284,6 +561,66 @@ async fn stop_record(
 }
 
 #[cfg(feature = "recorder")]
+fn safe_record_dir_from_mpd(mpd_path: &str) -> Option<String> {
+    let dir = mpd_path.strip_suffix("/manifest.mpd")?.trim_matches('/');
+    if dir.is_empty()
+        || dir.contains('\\')
+        || dir.contains('\0')
+        || dir
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return None;
+    }
+    Some(dir.to_string())
+}
+
+#[cfg(feature = "recorder")]
+#[derive(Debug)]
+enum BytesRange {
+    Satisfiable(std::ops::Range<u64>),
+    Unsatisfiable,
+}
+
+/// Parse a single `bytes=` range against the object size. `None` means the
+/// header is malformed (or names a non-bytes unit) and must be ignored.
+#[cfg(feature = "recorder")]
+fn parse_bytes_range(value: &str, size: u64) -> Option<BytesRange> {
+    if size == 0 {
+        return None;
+    }
+    let spec = value.strip_prefix("bytes=")?;
+    if spec.contains(',') {
+        // Multi-range requests would need a multipart body; ignore instead.
+        return None;
+    }
+    let (start_s, end_s) = spec.trim().split_once('-')?;
+    if start_s.is_empty() {
+        // Suffix form: the last N bytes.
+        let suffix: u64 = end_s.parse().ok()?;
+        if suffix == 0 {
+            return Some(BytesRange::Unsatisfiable);
+        }
+        Some(BytesRange::Satisfiable(size.saturating_sub(suffix)..size))
+    } else {
+        let start: u64 = start_s.parse().ok()?;
+        if start >= size {
+            return Some(BytesRange::Unsatisfiable);
+        }
+        if end_s.is_empty() {
+            return Some(BytesRange::Satisfiable(start..size));
+        }
+        let end: u64 = end_s.parse().ok()?;
+        if end < start {
+            return None;
+        }
+        Some(BytesRange::Satisfiable(
+            start..end.saturating_add(1).min(size),
+        ))
+    }
+}
+
+#[cfg(feature = "recorder")]
 fn record_object_content_type(path: &str) -> &'static str {
     if path.ends_with(".mpd") {
         "application/dash+xml"
@@ -304,7 +641,66 @@ fn record_object_content_type(path: &str) -> &'static str {
 
 #[cfg(all(test, feature = "recorder"))]
 mod tests {
-    use super::record_object_content_type;
+    use super::{
+        BytesRange, parse_bytes_range, record_object_content_type, safe_record_dir_from_mpd,
+    };
+
+    fn satisfiable(value: &str, size: u64) -> std::ops::Range<u64> {
+        match parse_bytes_range(value, size) {
+            Some(BytesRange::Satisfiable(range)) => range,
+            other => panic!("{value} should be satisfiable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_bytes_range_satisfiable_forms() {
+        assert_eq!(satisfiable("bytes=5-9", 24), 5..10);
+        assert_eq!(satisfiable("bytes=5-", 24), 5..24);
+        assert_eq!(satisfiable("bytes=-4", 24), 20..24);
+        assert_eq!(satisfiable("bytes=-100", 24), 0..24);
+        assert_eq!(satisfiable("bytes=20-100", 24), 20..24);
+        assert_eq!(satisfiable("bytes=0-18446744073709551615", 24), 0..24);
+    }
+
+    #[test]
+    fn parse_bytes_range_unsatisfiable_forms() {
+        assert!(matches!(
+            parse_bytes_range("bytes=24-30", 24),
+            Some(BytesRange::Unsatisfiable)
+        ));
+        assert!(matches!(
+            parse_bytes_range("bytes=-0", 24),
+            Some(BytesRange::Unsatisfiable)
+        ));
+    }
+
+    #[test]
+    fn parse_bytes_range_ignored_forms() {
+        assert!(parse_bytes_range("items=1-2", 24).is_none());
+        assert!(parse_bytes_range("bytes=9-5", 24).is_none());
+        assert!(parse_bytes_range("bytes=abc-def", 24).is_none());
+        assert!(parse_bytes_range("bytes=0-1,3-4", 24).is_none());
+        assert!(parse_bytes_range("bytes=5", 24).is_none());
+        assert!(parse_bytes_range("bytes=0-", 0).is_none());
+    }
+
+    #[test]
+    fn safe_record_dir_from_mpd_rejects_traversal_and_empty() {
+        assert_eq!(
+            safe_record_dir_from_mpd("room/12345/manifest.mpd").as_deref(),
+            Some("room/12345")
+        );
+        assert_eq!(
+            safe_record_dir_from_mpd("/prefix/room/12345/manifest.mpd").as_deref(),
+            Some("prefix/room/12345")
+        );
+        assert_eq!(safe_record_dir_from_mpd("manifest.mpd"), None);
+        assert_eq!(safe_record_dir_from_mpd("/manifest.mpd"), None);
+        assert_eq!(safe_record_dir_from_mpd("room/../other/manifest.mpd"), None);
+        assert_eq!(safe_record_dir_from_mpd("room/./123/manifest.mpd"), None);
+        assert_eq!(safe_record_dir_from_mpd("room\\123/manifest.mpd"), None);
+        assert_eq!(safe_record_dir_from_mpd("room/123/other.mpd"), None);
+    }
 
     #[test]
     fn record_object_content_type_matches_segment_names() {

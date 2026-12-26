@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, State, rejection::JsonRejection},
     response::{
         Response, Sse,
         sse::{Event, KeepAlive},
@@ -12,8 +12,12 @@ use axum::{
 };
 use axum_extra::extract::Query;
 use http::StatusCode;
+use serde::Deserialize;
+use tokio::io::AsyncBufReadExt;
+use tokio::task::JoinSet;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
+use tokio_util::io::StreamReader;
 use tracing::{trace, warn};
 
 use api::response::Stream;
@@ -222,6 +226,221 @@ pub async fn destroy(
     Ok(Response::builder()
         .status(StatusCode::NO_CONTENT)
         .body(String::new())?)
+}
+
+#[derive(Deserialize, Default)]
+pub struct CableMessageQuery {
+    #[serde(default)]
+    pub nodes: Vec<String>,
+    pub session: Option<String>,
+}
+
+/// Forward cable message injection to the hosting node(s), matching
+/// liveion's `POST /api/streams/{stream}/cables/{label}/messages`.
+pub async fn cable_inject(
+    State(state): State<AppState>,
+    Path((stream, label)): Path<(String, String)>,
+    Query(query): Query<CableMessageQuery>,
+    body: std::result::Result<Json<api::request::CableMessageInject>, JsonRejection>,
+) -> Result<Json<api::response::CableMessageInjected>> {
+    let Json(body) = body.map_err(|rej| AppError::BadRequest(rej.body_text()))?;
+    state.nodes.ensure_poll_fresh(&state.node_client).await;
+    state.router.validate_query_nodes(&query.nodes).await?;
+
+    if let Some(session) = query.session.as_deref() {
+        let session_path = api::path::session(&stream, session);
+        let target =
+            if let Some(route) = state.cluster.session_route_readonly(&session_path).await? {
+                if !query.nodes.is_empty() && !query.nodes.contains(&route.node_alias) {
+                    return Err(AppError::ResourceNotFound);
+                }
+                let node = state
+                    .nodes
+                    .node(&route.node_alias)
+                    .ok_or(AppError::UnknownNode)?;
+                if !node.online {
+                    return Err(AppError::NodeUnhealthy);
+                }
+                node
+            } else {
+                state
+                    .nodes
+                    .stream_session_host(&stream, session, &query.nodes)
+                    .ok_or(AppError::ResourceNotFound)?
+            };
+        return match state
+            .node_client
+            .cable_inject(&target, &stream, &label, Some(session), &body)
+            .await?
+        {
+            Ok(injected) => Ok(Json(injected)),
+            Err((StatusCode::NOT_FOUND, _)) => Err(AppError::ResourceNotFound),
+            Err((status, msg)) => Err(AppError::UpstreamError(status, msg)),
+        };
+    }
+
+    let mut hosts = state.nodes.stream_hosts(&stream);
+    if !query.nodes.is_empty() {
+        hosts.retain(|n| query.nodes.contains(&n.alias));
+    }
+    if hosts.is_empty() {
+        return Err(AppError::ResourceNotFound);
+    }
+
+    let mut join_set = JoinSet::new();
+    for node in hosts {
+        let client = state.node_client.clone();
+        let stream = stream.clone();
+        let label = label.clone();
+        let body = body.clone();
+        join_set.spawn(async move {
+            client
+                .cable_inject(&node, &stream, &label, None, &body)
+                .await
+        });
+    }
+
+    let mut any_ok = false;
+    let mut total_receivers = 0usize;
+    let mut first_error: Option<AppError> = None;
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok(Ok(Ok(injected))) => {
+                any_ok = true;
+                total_receivers += injected.receivers;
+            }
+            Ok(Ok(Err((StatusCode::NOT_FOUND, _)))) => {}
+            Ok(Ok(Err((status, msg)))) => {
+                first_error.get_or_insert(AppError::UpstreamError(status, msg));
+            }
+            Ok(Err(err)) => {
+                first_error.get_or_insert(err);
+            }
+            Err(_) => {
+                first_error.get_or_insert(AppError::RequestProxyError);
+            }
+        }
+    }
+
+    if any_ok {
+        Ok(Json(api::response::CableMessageInjected {
+            receivers: total_receivers,
+        }))
+    } else {
+        Err(first_error.unwrap_or(AppError::ResourceNotFound))
+    }
+}
+
+/// Merge upstream SSE cable message streams from the node(s) hosting `stream`,
+/// matching liveion's `GET /api/streams/{stream}/cables/{label}/messages`.
+pub async fn cable_messages(
+    State(state): State<AppState>,
+    Path((stream, label)): Path<(String, String)>,
+    Query(query): Query<QueryExtract>,
+) -> Result<Sse<impl tokio_stream::Stream<Item = std::result::Result<Event, Infallible>>>> {
+    state.nodes.ensure_poll_fresh(&state.node_client).await;
+    state.router.validate_query_nodes(&query.nodes).await?;
+
+    let mut hosts = state.nodes.stream_hosts(&stream);
+    if !query.nodes.is_empty() {
+        hosts.retain(|n| query.nodes.contains(&n.alias));
+    }
+    if hosts.is_empty() {
+        return Err(AppError::ResourceNotFound);
+    }
+
+    let mut join_set = JoinSet::new();
+    for node in hosts {
+        let client = state.node_client.clone();
+        let stream = stream.clone();
+        let label = label.clone();
+        join_set.spawn(async move {
+            let resp = client.cable_messages_sse(&node, &stream, &label).await;
+            (node.alias, resp)
+        });
+    }
+
+    let mut upstreams = Vec::new();
+    let mut first_error: Option<AppError> = None;
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok((alias, Ok(resp))) => {
+                let status = resp.status();
+                if status.is_success() {
+                    upstreams.push(resp);
+                } else if status == StatusCode::NOT_FOUND {
+                    trace!(alias = %alias, stream = %stream, "upstream cable SSE returned 404");
+                } else {
+                    let body = resp.text().await.unwrap_or_default();
+                    first_error.get_or_insert(AppError::UpstreamError(status, body));
+                }
+            }
+            Ok((alias, Err(err))) => {
+                warn!(alias = %alias, stream = %stream, ?err, "failed to open upstream cable SSE");
+                first_error.get_or_insert(err);
+            }
+            Err(_) => {
+                first_error.get_or_insert(AppError::RequestProxyError);
+            }
+        }
+    }
+
+    if upstreams.is_empty() {
+        return Err(first_error.unwrap_or(AppError::ResourceNotFound));
+    }
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<String>(64);
+    let cancel = state.cancel.clone();
+    for resp in upstreams {
+        let tx = tx.clone();
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            let byte_stream = resp
+                .bytes_stream()
+                .map(|result| result.map_err(std::io::Error::other));
+            let reader = StreamReader::new(byte_stream);
+            let mut lines = reader.lines();
+            let mut data_buf = String::new();
+            loop {
+                let line = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    res = lines.next_line() => match res {
+                        Ok(Some(line)) => line,
+                        Ok(None) | Err(_) => break,
+                    },
+                };
+                if line.is_empty() {
+                    if !data_buf.is_empty() {
+                        let payload = std::mem::take(&mut data_buf);
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => break,
+                            res = tx.send(payload) => {
+                                if res.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if let Some(rest) = line.strip_prefix("data:") {
+                    if !data_buf.is_empty() {
+                        data_buf.push('\n');
+                    }
+                    data_buf.push_str(rest.strip_prefix(' ').unwrap_or(rest));
+                }
+            }
+            if !data_buf.is_empty() && !cancel.is_cancelled() {
+                let _ = tx.send(data_buf).await;
+            }
+        });
+    }
+    drop(tx);
+
+    let sse = ReceiverStream::new(rx).map(|data| Ok(Event::default().data(data)));
+    Ok(Sse::new(sse).keep_alive(KeepAlive::default()))
 }
 
 #[cfg(all(test, feature = "sqlite"))]

@@ -304,6 +304,11 @@ ones.
   subMax = 0` drains a node), and `PUT`/`DELETE /api/cascades/{stream}/{destination}`
   manage explicit multi-destination cascade intents (immediate teardown when
   idle; downgrade `persistent = false` when viewers remain).
+  `liveman` also exposes `liveion`-compatible `/api/recordings` (`GET`/`PATCH`/`DELETE`),
+  RFC 7233 `Range`-streaming `/api/record/object/{*path}`, `record_dir`-bearing
+  `/api/record/{stream}` (`?nodes=` / active-publisher preference), and
+  `/api/streams/{stream}/cables/{label}/messages` (broadcast/targeted `POST` and
+  merged SSE `GET`).
   The dashboard's streams and nodes tables are SSE-pushed: `GET /api/sse/streams`
   (`route/stream.rs::sse`, same `?nodes=` filter as `GET /api/streams/`) and
   `GET /api/sse/nodes` (`route/node.rs::sse`)

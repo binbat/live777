@@ -386,7 +386,7 @@ impl SessionRouter {
         }
     }
 
-    async fn validate_query_nodes(&self, requested: &[String]) -> Result<()> {
+    pub(crate) async fn validate_query_nodes(&self, requested: &[String]) -> Result<()> {
         if requested.is_empty() {
             return Ok(());
         }
