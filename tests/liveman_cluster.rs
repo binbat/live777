@@ -2200,7 +2200,20 @@ async fn recorder_api_parity_start_range_and_delete_recordings() {
         vec![("room".to_string(), "1001".to_string())]
     );
 
-    // Un-acked / active recording `2002` is protected from deletion.
+    // Active recording `2002` can neither be acked nor deleted (files included).
+    let ack_active: api::recorder::AckRecordingsResponse = client
+        .patch(format!("http://{liveman}/api/recordings"))
+        .json(&serde_json::json!({
+            "records": [{ "stream": "room", "record": "2002" }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ack_active.acked, 0);
+
     let protected: api::recorder::DeleteRecordingsResponse = client
         .delete(format!("http://{liveman}/api/recordings"))
         .json(&serde_json::json!({
@@ -2260,6 +2273,7 @@ async fn recorder_sync_preserves_active_recordings_until_completion() {
     std::fs::write(record_dir.join("v_seg_0001.m4s"), b"media").unwrap();
 
     let node_recording = Arc::new(Mutex::new(NodeRecording::Active));
+    let fail_pull = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let ack_calls = Arc::new(AtomicUsize::new(0));
     let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
         .await
@@ -2320,9 +2334,15 @@ async fn recorder_sync_preserves_active_recordings_until_completion() {
             "/api/recordings",
             get({
                 let node_recording = node_recording.clone();
+                let fail_pull = fail_pull.clone();
                 move || {
                     let node_recording = node_recording.clone();
+                    let fail_pull = fail_pull.clone();
                     async move {
+                        if fail_pull.load(Ordering::SeqCst) {
+                            return (StatusCode::INTERNAL_SERVER_ERROR, "pull boom")
+                                .into_response();
+                        }
                         let (status, last_ts) = match *node_recording.lock().unwrap() {
                             NodeRecording::Active => {
                                 (Some(api::recorder::RecordingStatus::Active), Some(1))
@@ -2346,6 +2366,7 @@ async fn recorder_sync_preserves_active_recordings_until_completion() {
                             })
                             .unwrap_or_default();
                         axum::Json(api::recorder::PullRecordingsResponse { sessions, last_ts })
+                            .into_response()
                     }
                 }
             })
@@ -2421,6 +2442,20 @@ async fn recorder_sync_preserves_active_recordings_until_completion() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(ack_calls.load(Ordering::SeqCst), 0);
 
+    let ack_active: api::recorder::AckRecordingsResponse = client
+        .patch(format!("http://{liveman}/api/recordings"))
+        .json(&serde_json::json!({
+            "records": [{ "stream": "room", "record": "1001" }],
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ack_active.acked, 0);
+    assert_eq!(ack_calls.load(Ordering::SeqCst), 0);
+
     let protected: api::recorder::DeleteRecordingsResponse = client
         .delete(format!("http://{liveman}/api/recordings"))
         .json(&serde_json::json!({
@@ -2436,6 +2471,30 @@ async fn recorder_sync_preserves_active_recordings_until_completion() {
     assert_eq!(protected.deleted, 0);
     assert_eq!(protected.removed_dirs, 0);
     assert!(record_dir.exists());
+
+    // Fail closed with 502 if an online node cannot be queried for safety state.
+    fail_pull.store(true, Ordering::SeqCst);
+    let patch_failed = client
+        .patch(format!("http://{liveman}/api/recordings"))
+        .json(&serde_json::json!({
+            "records": [{ "stream": "room", "record": "1001" }],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_failed.status(), StatusCode::BAD_GATEWAY);
+    let delete_failed = client
+        .delete(format!("http://{liveman}/api/recordings"))
+        .json(&serde_json::json!({
+            "records": [{ "stream": "room", "record": "1001" }],
+            "delete_files": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(delete_failed.status(), StatusCode::BAD_GATEWAY);
+    assert!(record_dir.exists());
+    fail_pull.store(false, Ordering::SeqCst);
 
     *node_recording.lock().unwrap() = NodeRecording::Completed;
     tokio::time::timeout(Duration::from_secs(5), async {

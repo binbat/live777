@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
 use anyhow::{Context, Result};
 use api::recorder::{
@@ -37,6 +37,7 @@ pub struct RecordingsIndex {
     entries: RwLock<HashMap<String, RecordingIndexEntry>>,
     write_lock: Mutex<()>,
     write_count: AtomicUsize,
+    last_updated_at: AtomicI64,
 }
 
 impl RecordingsIndex {
@@ -69,20 +70,41 @@ impl RecordingsIndex {
             }
         }
 
+        let max_ts = entries.values().map(|e| e.updated_at).max().unwrap_or(0);
         Ok(Self {
             path,
             entries: RwLock::new(entries),
             write_lock: Mutex::new(()),
             write_count: AtomicUsize::new(0),
+            last_updated_at: AtomicI64::new(max_ts),
         })
     }
 
-    pub async fn upsert(&self, entry: RecordingIndexEntry) -> Result<()> {
-        let to_append = entry.clone();
-        {
-            let mut map = self.entries.write().await;
-            map.insert(entry.key(), entry);
+    fn next_updated_at(&self, floor: i64) -> i64 {
+        let now = Utc::now().timestamp_micros().max(floor);
+        let mut prev = self.last_updated_at.load(Ordering::Relaxed);
+        loop {
+            let next = now.max(prev.saturating_add(1));
+            match self.last_updated_at.compare_exchange_weak(
+                prev,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return next,
+                Err(actual) => prev = actual,
+            }
         }
+    }
+
+    pub async fn upsert(&self, mut entry: RecordingIndexEntry) -> Result<()> {
+        let to_append = {
+            let mut map = self.entries.write().await;
+            entry.updated_at = self.next_updated_at(entry.updated_at);
+            let cloned = entry.clone();
+            map.insert(entry.key(), entry);
+            cloned
+        };
         self.append_entries_and_maybe_compact(vec![to_append]).await
     }
 
@@ -102,7 +124,7 @@ impl RecordingsIndex {
                 entry.status = status;
                 entry.end_ts = end_ts;
                 entry.duration_ms = duration_ms;
-                entry.updated_at = Utc::now().timestamp_micros();
+                entry.updated_at = self.next_updated_at(entry.updated_at);
                 updated = Some(entry.clone());
             }
         }
@@ -193,8 +215,11 @@ impl RecordingsIndex {
             for RecordingKey { stream, record } in &records {
                 let key = format!("{}/{}", stream, record);
                 if let Some(entry) = map.get_mut(&key) {
+                    if matches!(entry.status, RecordingStatus::Active) {
+                        continue;
+                    }
                     entry.status = RecordingStatus::Acked;
-                    entry.updated_at = Utc::now().timestamp_micros();
+                    entry.updated_at = self.next_updated_at(entry.updated_at);
                     acked += 1;
                 }
             }
@@ -205,7 +230,11 @@ impl RecordingsIndex {
                 let map = self.entries.read().await;
                 records
                     .iter()
-                    .filter_map(|key| map.get(&format!("{}/{}", key.stream, key.record)).cloned())
+                    .filter_map(|key| {
+                        map.get(&format!("{}/{}", key.stream, key.record))
+                            .filter(|e| matches!(e.status, RecordingStatus::Acked))
+                            .cloned()
+                    })
                     .collect::<Vec<_>>()
             };
             if !entries.is_empty() {
@@ -367,4 +396,93 @@ fn sync_parent_dir(path: &Path) -> Result<()> {
         let _ = dir.sync_all();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry_with(record: &str, status: RecordingStatus, updated_at: i64) -> RecordingIndexEntry {
+        RecordingIndexEntry {
+            record: record.to_string(),
+            stream: "room".to_string(),
+            record_dir: format!("room/{record}"),
+            mpd_path: format!("room/{record}/manifest.mpd"),
+            start_ts: updated_at,
+            end_ts: None,
+            duration_ms: None,
+            status,
+            node_alias: None,
+            updated_at,
+        }
+    }
+
+    #[tokio::test]
+    async fn update_status_advances_updated_at_monotonically() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = RecordingsIndex::load(dir.path().join("index.json"))
+            .await
+            .unwrap();
+        let future_ts = Utc::now().timestamp_micros() + 60_000_000;
+        index
+            .upsert(entry_with("1001", RecordingStatus::Active, future_ts))
+            .await
+            .unwrap();
+
+        let (initial, last_ts) = index.list_sessions(None, None, 10).await;
+        assert_eq!(initial.len(), 1);
+        assert!(last_ts.unwrap() >= future_ts);
+
+        index
+            .update_status("room", "1001", RecordingStatus::Completed, None, Some(100))
+            .await
+            .unwrap();
+        let (completed, next_ts) = index.list_sessions(None, last_ts, 10).await;
+        assert_eq!(completed.len(), 1);
+        assert!(matches!(completed[0].status, RecordingStatus::Completed));
+        assert!(next_ts.unwrap() > last_ts.unwrap());
+    }
+
+    #[tokio::test]
+    async fn ack_skips_active_entries_until_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = RecordingsIndex::load(dir.path().join("index.json"))
+            .await
+            .unwrap();
+        let now = Utc::now().timestamp_micros();
+        index
+            .upsert(entry_with("1001", RecordingStatus::Active, now))
+            .await
+            .unwrap();
+
+        let ack_req = AckRecordingsRequest {
+            records: vec![RecordingKey {
+                stream: "room".to_string(),
+                record: "1001".to_string(),
+            }],
+        };
+        assert_eq!(index.ack(ack_req.clone()).await.unwrap(), 0);
+        let removed = index
+            .delete_acked(DeleteRecordingsRequest {
+                records: ack_req.records.clone(),
+                delete_files: false,
+            })
+            .await
+            .unwrap();
+        assert!(removed.is_empty());
+
+        index
+            .update_status("room", "1001", RecordingStatus::Completed, None, Some(100))
+            .await
+            .unwrap();
+        assert_eq!(index.ack(ack_req.clone()).await.unwrap(), 1);
+        let removed = index
+            .delete_acked(DeleteRecordingsRequest {
+                records: ack_req.records,
+                delete_files: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(removed.len(), 1);
+    }
 }

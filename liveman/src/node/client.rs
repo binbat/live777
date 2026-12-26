@@ -400,6 +400,12 @@ impl NodeClient {
             req = req.bearer_auth(&node.token);
         }
         let resp = req.send().await?;
+        if resp.status() == StatusCode::NOT_IMPLEMENTED {
+            return Ok(PullRecordingsResponse {
+                sessions: Vec::new(),
+                last_ts: None,
+            });
+        }
         if !resp.status().is_success() {
             return Err(anyhow!("record_sync pull failed with {}", resp.status()));
         }
@@ -434,6 +440,9 @@ impl NodeClient {
             req = req.bearer_auth(&node.token);
         }
         let resp = req.send().await?;
+        if resp.status() == StatusCode::NOT_IMPLEMENTED {
+            return Ok(AckRecordingsResponse { acked: 0 });
+        }
         if !resp.status().is_success() {
             return Err(anyhow!("recordings ack failed with {}", resp.status()));
         }
@@ -468,6 +477,12 @@ impl NodeClient {
             req = req.bearer_auth(&node.token);
         }
         let resp = req.send().await?;
+        if resp.status() == StatusCode::NOT_IMPLEMENTED {
+            return Ok(DeleteRecordingsResponse {
+                deleted: 0,
+                removed_dirs: 0,
+            });
+        }
         if !resp.status().is_success() {
             return Err(anyhow!("recordings delete failed with {}", resp.status()));
         }

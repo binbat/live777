@@ -1151,7 +1151,19 @@ async fn test_delete_recordings_with_delete_files() {
     assert_eq!(body.removed_dirs, 1);
     assert!(!dir.path().join("s1/1000000002").exists());
 
-    // An active (not acked) row is never touched, files included.
+    // An active (not acked) row can neither be acked nor deleted (files included).
+    let ack_res = client
+        .patch(format!("http://{addr}{}", api::path::recordings_ack()))
+        .json(&serde_json::json!({
+            "records": [{ "stream": "s1", "record": "1000000003" }],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(http::StatusCode::OK, ack_res.status());
+    let ack_body: api::recorder::AckRecordingsResponse = ack_res.json().await.unwrap();
+    assert_eq!(ack_body.acked, 0);
+
     let res = delete("1000000003", true).await;
     let body: api::recorder::DeleteRecordingsResponse = res.json().await.unwrap();
     assert_eq!(body.deleted, 0);

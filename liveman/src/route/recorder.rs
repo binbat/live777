@@ -197,34 +197,101 @@ async fn pull_recordings(
     ))
 }
 
+struct NodeRecordingStates {
+    active: HashSet<(String, String)>,
+    unacked: HashSet<(String, String)>,
+}
+
+async fn collect_node_recording_states(
+    state: &AppState,
+    online_nodes: &[crate::node::NodeHandle],
+    streams: &[String],
+) -> Result<NodeRecordingStates> {
+    let mut active = HashSet::new();
+    let mut unacked = HashSet::new();
+    for node in online_nodes {
+        for stream in streams {
+            let pull_req = api::recorder::PullRecordingsRequest {
+                stream: Some(stream.clone()),
+                since_ts: None,
+                limit: u32::MAX,
+            };
+            let resp = state
+                .node_client
+                .pull_recordings(node, &pull_req)
+                .await
+                .map_err(|error| {
+                    warn!(node = %node.alias, %stream, ?error, "recordings safety pull failed");
+                    AppError::RequestProxyError
+                })?;
+            for session in resp.sessions {
+                if let Some(id) = session.id {
+                    let key = (session.stream, id);
+                    if matches!(session.status, api::recorder::RecordingStatus::Active) {
+                        active.insert(key.clone());
+                    }
+                    unacked.insert(key);
+                }
+            }
+        }
+    }
+    Ok(NodeRecordingStates { active, unacked })
+}
+
 async fn ack_recordings(
     State(state): State<AppState>,
     Json(req): Json<api::recorder::AckRecordingsRequest>,
 ) -> Result<Json<api::recorder::AckRecordingsResponse>> {
-    let unique_keys: HashSet<(&str, &str)> = req
-        .records
-        .iter()
-        .map(|k| (k.stream.as_str(), k.record.as_str()))
-        .collect();
-    if unique_keys.is_empty() {
+    if req.records.is_empty() {
         return Ok(Json(api::recorder::AckRecordingsResponse { acked: 0 }));
     }
 
     state.nodes.ensure_poll_fresh(&state.node_client).await;
+    let online_nodes = state.nodes.online_nodes();
+    let distinct_streams: Vec<String> = req
+        .records
+        .iter()
+        .map(|k| k.stream.clone())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let states = collect_node_recording_states(&state, &online_nodes, &distinct_streams).await?;
+    let eligible: Vec<api::recorder::RecordingKey> = req
+        .records
+        .into_iter()
+        .filter(|k| {
+            !states
+                .active
+                .contains(&(k.stream.clone(), k.record.clone()))
+        })
+        .collect();
+    if eligible.is_empty() {
+        return Ok(Json(api::recorder::AckRecordingsResponse { acked: 0 }));
+    }
+
+    let ack_req = api::recorder::AckRecordingsRequest {
+        records: eligible.clone(),
+    };
     let mut node_acked = 0usize;
-    for node in state.nodes.online_nodes() {
-        match state.node_client.ack_recordings_full(&node, &req).await {
-            Ok(resp) => node_acked += resp.acked,
-            Err(error) => {
+    for node in &online_nodes {
+        let resp = state
+            .node_client
+            .ack_recordings_full(node, &ack_req)
+            .await
+            .map_err(|error| {
                 warn!(node = %node.alias, ?error, "recordings ack forward failed");
-            }
-        }
+                AppError::RequestProxyError
+            })?;
+        node_acked += resp.acked;
     }
 
     let db_matched =
-        RecordingsIndexService::matching_keys(state.database.get_connection(), &req.records)
-            .await?;
-    let acked = node_acked.max(db_matched.len()).min(unique_keys.len());
+        RecordingsIndexService::matching_keys(state.database.get_connection(), &eligible).await?;
+    let unique_eligible: HashSet<(&str, &str)> = eligible
+        .iter()
+        .map(|k| (k.stream.as_str(), k.record.as_str()))
+        .collect();
+    let acked = node_acked.max(db_matched.len()).min(unique_eligible.len());
     Ok(Json(api::recorder::AckRecordingsResponse { acked }))
 }
 
@@ -250,34 +317,17 @@ async fn delete_recordings(
         .collect();
 
     // `liveion`'s `GET /api/recordings` lists only non-Acked entries (including
-    // active recordings). Protect those keys from deletion.
-    let mut unacked_on_nodes: HashSet<(String, String)> = HashSet::new();
-    for node in &online_nodes {
-        for stream in &distinct_streams {
-            let pull_req = api::recorder::PullRecordingsRequest {
-                stream: Some(stream.clone()),
-                since_ts: None,
-                limit: 10_000,
-            };
-            match state.node_client.pull_recordings(node, &pull_req).await {
-                Ok(resp) => {
-                    for session in resp.sessions {
-                        if let Some(id) = session.id {
-                            unacked_on_nodes.insert((session.stream, id));
-                        }
-                    }
-                }
-                Err(error) => {
-                    warn!(node = %node.alias, %stream, ?error, "recordings safety pull failed");
-                }
-            }
-        }
-    }
+    // active recordings). Fail closed if an online node cannot be queried.
+    let states = collect_node_recording_states(&state, &online_nodes, &distinct_streams).await?;
 
     let eligible: Vec<api::recorder::RecordingKey> = req
         .records
         .into_iter()
-        .filter(|k| !unacked_on_nodes.contains(&(k.stream.clone(), k.record.clone())))
+        .filter(|k| {
+            !states
+                .unacked
+                .contains(&(k.stream.clone(), k.record.clone()))
+        })
         .collect();
     if eligible.is_empty() {
         return Ok(Json(api::recorder::DeleteRecordingsResponse {
@@ -293,19 +343,16 @@ async fn delete_recordings(
     let mut node_deleted = 0usize;
     let mut node_removed_dirs = 0usize;
     for node in &online_nodes {
-        match state
+        let resp = state
             .node_client
             .delete_recordings_full(node, &delete_req)
             .await
-        {
-            Ok(resp) => {
-                node_deleted += resp.deleted;
-                node_removed_dirs += resp.removed_dirs;
-            }
-            Err(error) => {
+            .map_err(|error| {
                 warn!(node = %node.alias, ?error, "recordings delete forward failed");
-            }
-        }
+                AppError::RequestProxyError
+            })?;
+        node_deleted += resp.deleted;
+        node_removed_dirs += resp.removed_dirs;
     }
 
     let removed_rows =
