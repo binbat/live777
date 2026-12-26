@@ -68,23 +68,32 @@ where
     let client_probe = reqwest::Client::builder()
         .connect_timeout(Duration::from_millis(500))
         .timeout(Duration::from_millis(1000));
+    let client_stream = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .tcp_keepalive(Duration::from_secs(30));
 
     #[cfg(feature = "net4mqtt")]
-    let (client_req, client_probe) = if let Some(proxy) = cfg.net4mqtt.clone().map(|c| {
-        let target = reqwest::Url::parse(&format!("socks5h://{}", c.listen)).unwrap();
-        reqwest::Proxy::custom(move |url| {
-            url.host_str()
-                .is_some_and(|host| host.ends_with(c.domain.as_str()))
-                .then(|| target.clone())
-        })
-    }) {
+    let (client_req, client_probe, client_stream) = if let Some(proxy) =
+        cfg.net4mqtt.clone().map(|c| {
+            let target = reqwest::Url::parse(&format!("socks5h://{}", c.listen)).unwrap();
+            reqwest::Proxy::custom(move |url| {
+                url.host_str()
+                    .is_some_and(|host| host.ends_with(c.domain.as_str()))
+                    .then(|| target.clone())
+            })
+        }) {
         info!("net4mqtt proxy: {:?}", proxy);
-        (client_req.proxy(proxy.clone()), client_probe.proxy(proxy))
+        (
+            client_req.proxy(proxy.clone()),
+            client_probe.proxy(proxy.clone()),
+            client_stream.proxy(proxy),
+        )
     } else {
-        (client_req, client_probe)
+        (client_req, client_probe, client_stream)
     };
 
-    let node_client = NodeClient::new(client_req.build().unwrap(), client_probe.build().unwrap());
+    let node_client = NodeClient::new(client_req.build().unwrap(), client_probe.build().unwrap())
+        .with_stream_client(client_stream.build().unwrap());
     let nodes = NodeRegistry::new();
     let cluster = ClusterState::new(database_service.get_connection().clone());
     let cancel = CancellationToken::new();

@@ -8,8 +8,9 @@ use http_body_util::BodyExt;
 use tracing::{Span, error, trace};
 
 use api::recorder::{
-    AckRecordingsRequest, DeleteRecordingsRequest, PullRecordingsRequest, PullRecordingsResponse,
-    RecordStatusResponse, StartRecordRequest, StartRecordResponse,
+    AckRecordingsRequest, AckRecordingsResponse, DeleteRecordingsRequest, DeleteRecordingsResponse,
+    PullRecordingsRequest, PullRecordingsResponse, RecordStatusResponse, StartRecordRequest,
+    StartRecordResponse,
 };
 use api::request::Cascade;
 use api::response::{ServerInfo, Stream};
@@ -53,14 +54,26 @@ pub(crate) enum ProbeStreamsOutcome {
 pub(crate) struct NodeClient {
     request_client: reqwest::Client,
     probe_client: reqwest::Client,
+    stream_client: reqwest::Client,
 }
 
 impl NodeClient {
     pub(crate) fn new(request_client: reqwest::Client, probe_client: reqwest::Client) -> Self {
+        let stream_client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .tcp_keepalive(Duration::from_secs(30))
+            .build()
+            .unwrap();
         Self {
             request_client,
             probe_client,
+            stream_client,
         }
+    }
+
+    pub(crate) fn with_stream_client(mut self, stream_client: reqwest::Client) -> Self {
+        self.stream_client = stream_client;
+        self
     }
 
     #[cfg(feature = "usage")]
@@ -387,6 +400,12 @@ impl NodeClient {
             req = req.bearer_auth(&node.token);
         }
         let resp = req.send().await?;
+        if resp.status() == StatusCode::NOT_IMPLEMENTED {
+            return Ok(PullRecordingsResponse {
+                sessions: Vec::new(),
+                last_ts: None,
+            });
+        }
         if !resp.status().is_success() {
             return Err(anyhow!("record_sync pull failed with {}", resp.status()));
         }
@@ -408,6 +427,28 @@ impl NodeClient {
         Ok(req.send().await?.status())
     }
 
+    pub(crate) async fn ack_recordings_full(
+        &self,
+        node: &NodeHandle,
+        body: &AckRecordingsRequest,
+    ) -> Result<AckRecordingsResponse> {
+        let mut req = self
+            .request_client
+            .patch(format!("{}{}", node.url, api::path::recordings_ack()))
+            .json(body);
+        if !node.token.is_empty() {
+            req = req.bearer_auth(&node.token);
+        }
+        let resp = req.send().await?;
+        if resp.status() == StatusCode::NOT_IMPLEMENTED {
+            return Ok(AckRecordingsResponse { acked: 0 });
+        }
+        if !resp.status().is_success() {
+            return Err(anyhow!("recordings ack failed with {}", resp.status()));
+        }
+        Ok(resp.json::<AckRecordingsResponse>().await?)
+    }
+
     pub(crate) async fn delete_recordings(
         &self,
         node: &NodeHandle,
@@ -421,6 +462,85 @@ impl NodeClient {
             req = req.bearer_auth(&node.token);
         }
         Ok(req.send().await?.status())
+    }
+
+    pub(crate) async fn delete_recordings_full(
+        &self,
+        node: &NodeHandle,
+        body: &DeleteRecordingsRequest,
+    ) -> Result<DeleteRecordingsResponse> {
+        let mut req = self
+            .request_client
+            .delete(format!("{}{}", node.url, api::path::recordings_delete()))
+            .json(body);
+        if !node.token.is_empty() {
+            req = req.bearer_auth(&node.token);
+        }
+        let resp = req.send().await?;
+        if resp.status() == StatusCode::NOT_IMPLEMENTED {
+            return Ok(DeleteRecordingsResponse {
+                deleted: 0,
+                removed_dirs: 0,
+            });
+        }
+        if !resp.status().is_success() {
+            return Err(anyhow!("recordings delete failed with {}", resp.status()));
+        }
+        Ok(resp.json::<DeleteRecordingsResponse>().await?)
+    }
+
+    pub(crate) async fn cable_inject(
+        &self,
+        node: &NodeHandle,
+        stream: &str,
+        label: &str,
+        session: Option<&str>,
+        body: &api::request::CableMessageInject,
+    ) -> crate::result::Result<
+        std::result::Result<api::response::CableMessageInjected, (StatusCode, String)>,
+    > {
+        let mut req = self
+            .request_client
+            .post(format!(
+                "{}{}",
+                node.url,
+                api::path::stream_cable_messages(stream, label)
+            ))
+            .json(body);
+        if let Some(session) = session {
+            req = req.query(&[("session", session)]);
+        }
+        if !node.token.is_empty() {
+            req = req.bearer_auth(&node.token);
+        }
+        let resp = req.send().await.map_err(|_| AppError::RequestProxyError)?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Ok(Err((status, text)));
+        }
+        let injected = resp
+            .json::<api::response::CableMessageInjected>()
+            .await
+            .map_err(|err| AppError::InternalServerError(err.into()))?;
+        Ok(Ok(injected))
+    }
+
+    pub(crate) async fn cable_messages_sse(
+        &self,
+        node: &NodeHandle,
+        stream: &str,
+        label: &str,
+    ) -> crate::result::Result<reqwest::Response> {
+        let mut req = self.stream_client.get(format!(
+            "{}{}",
+            node.url,
+            api::path::stream_cable_messages(stream, label)
+        ));
+        if !node.token.is_empty() {
+            req = req.bearer_auth(&node.token);
+        }
+        req.send().await.map_err(|_| AppError::RequestProxyError)
     }
 }
 

@@ -5,6 +5,7 @@ use tracing::{error, info, warn};
 
 use api::recorder::{
     AckRecordingsRequest, DeleteRecordingsRequest, PullRecordingsRequest, RecordingKey,
+    RecordingStatus,
 };
 
 use crate::service::cluster_state::LeaderState;
@@ -148,7 +149,7 @@ pub async fn auto_record_rotate(state: AppState, leader: Arc<LeaderState>) {
     }
 }
 
-/// Pull recording index from liveion nodes and ack after syncing to DB.
+/// Pull recording indexes from liveion nodes and ACK terminal sessions after syncing them to DB.
 pub async fn record_sync(state: AppState, leader: Arc<LeaderState>) {
     if !state.config.record_sync.enabled {
         info!("record_sync is disabled, skip record_sync loop");
@@ -212,6 +213,7 @@ async fn do_record_sync(state: &AppState, leader: &LeaderState) -> Result<()> {
         }
 
         let mut ack_records: Vec<RecordingKey> = Vec::new();
+        let mut upsert_failed = false;
         for session in &pull.sessions {
             let Some(record) = session.id.as_ref().filter(|id| !id.trim().is_empty()) else {
                 warn!(
@@ -231,6 +233,12 @@ async fn do_record_sync(state: &AppState, leader: &LeaderState) -> Result<()> {
             .await
             {
                 error!("{err}");
+                upsert_failed = true;
+                continue;
+            }
+            // Keep active sessions visible to the delete safety check until
+            // stopping the recorder writes a terminal status.
+            if matches!(session.status, RecordingStatus::Active) {
                 continue;
             }
             ack_records.push(RecordingKey {
@@ -239,21 +247,21 @@ async fn do_record_sync(state: &AppState, leader: &LeaderState) -> Result<()> {
             });
         }
 
-        let mut should_advance = false;
-        if ack_records.is_empty() {
-            should_advance = pull.last_ts.is_some();
+        let should_advance = if ack_records.is_empty() {
+            !upsert_failed && pull.last_ts.is_some()
         } else {
             let ack_req = AckRecordingsRequest {
                 records: ack_records,
             };
+            let mut ack_succeeded = false;
             match state.node_client.ack_recordings(&server, &ack_req).await {
-                Ok(status) if status.is_success() => should_advance = true,
+                Ok(status) if status.is_success() => ack_succeeded = true,
                 Ok(status) => {
                     warn!(node = %server.alias, %status, "record_sync ack failed");
                 }
                 Err(error) => warn!(node = %server.alias, ?error, "record_sync ack failed"),
             }
-            if should_advance {
+            if ack_succeeded {
                 let delete_req = DeleteRecordingsRequest {
                     records: ack_req.records,
                     delete_files: false,
@@ -272,7 +280,8 @@ async fn do_record_sync(state: &AppState, leader: &LeaderState) -> Result<()> {
                     }
                 }
             }
-        }
+            ack_succeeded && !upsert_failed
+        };
 
         if should_advance
             && let Some(last_ts) = pull.last_ts

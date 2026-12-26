@@ -698,6 +698,36 @@ impl NodeRegistry {
         hosts
     }
 
+    pub(crate) fn stream_session_host(
+        &self,
+        stream: &str,
+        session: &str,
+        allowed_nodes: &[String],
+    ) -> Option<NodeHandle> {
+        let state = self.inner.state.read().unwrap();
+        let mut aliases: Vec<(&String, &NodeEntry)> = state
+            .nodes
+            .iter()
+            .filter(|(alias, entry)| {
+                entry.online && (allowed_nodes.is_empty() || allowed_nodes.contains(alias))
+            })
+            .collect();
+        aliases.sort_by_key(|(a, _)| *a);
+        aliases.into_iter().find_map(|(alias, entry)| {
+            let found = entry.streams.iter().any(|s| {
+                s.id == stream
+                    && s.publish
+                        .sessions
+                        .iter()
+                        .chain(&s.subscribe.sessions)
+                        .any(|sess| {
+                            sess.id == session && sess.state != RTCPeerConnectionState::Closed
+                        })
+            });
+            found.then(|| entry.handle(alias))
+        })
+    }
+
     /// Registered node aliases known to host `stream`, including currently
     /// offline nodes whose cached snapshot or unexpired eager overlay still
     /// carries `stream`.
