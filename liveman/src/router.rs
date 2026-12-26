@@ -19,7 +19,7 @@ use crate::cascade::CascadeCoordinator;
 use crate::config::{Config, ExtraIce, UpdateMode};
 use crate::error::AppError;
 use crate::node::client::NodeClient;
-use crate::node::{NodeHandle, NodeRegistry};
+use crate::node::{EagerStreamKind, NodeHandle, NodeRegistry};
 use crate::result::Result;
 use crate::service::cluster_state::{
     ClusterState, SESSION_CLEANUP_BATCH_SIZE, SESSION_CLEANUP_INTERVAL, SESSION_ROUTE_TTL_SECS,
@@ -311,6 +311,7 @@ impl SessionRouter {
         let admission_lease = self.whep_locks.lease(stream);
         let _admission = admission_lease.lock.clone().lock_owned().await;
 
+        let active_hosts = self.nodes.active_or_provisioned_media_hosts(stream);
         let mut servers = self.nodes.stream_hosts(stream);
         if !requested_nodes.is_empty() {
             servers.retain(|node| requested_nodes.contains(&node.alias));
@@ -320,10 +321,17 @@ impl SessionRouter {
             return Err(AppError::ResourceNotFound);
         }
 
-        let target = match self.maximum_idle_node(servers.clone(), stream) {
+        let allow_publisherless = active_hosts.is_empty();
+        let target = match self.maximum_idle_node(servers.clone(), stream, allow_publisherless) {
             Some(node) => node,
-            None if !requested_nodes.is_empty() => return Err(AppError::NoAvailableNode),
-            None => self.cascade.allocate_destination(&servers, stream).await?,
+            None if !requested_nodes.is_empty() || allow_publisherless => {
+                return Err(AppError::NoAvailableNode);
+            }
+            None => {
+                self.cascade
+                    .allocate_destination(&servers, &active_hosts, stream)
+                    .await?
+            }
         };
         let res = self.client.proxy_http(&target, req).await?;
         self.finish_proxy_session(res, stream, &target, "WHEP", owner)
@@ -454,7 +462,7 @@ impl SessionRouter {
                 existing,
                 node.sub_max as i32,
                 self.nodes.pending_sub_count(&node.alias, stream),
-                true,
+                CapacityFor::Publisher,
             );
             let score = (pub_remain, sub_remain);
             if score > best_score {
@@ -465,7 +473,12 @@ impl SessionRouter {
         best
     }
 
-    fn maximum_idle_node(&self, candidates: Vec<NodeHandle>, stream: &str) -> Option<NodeHandle> {
+    fn maximum_idle_node(
+        &self,
+        candidates: Vec<NodeHandle>,
+        stream: &str,
+        allow_publisherless: bool,
+    ) -> Option<NodeHandle> {
         let online_candidates: Vec<NodeHandle> =
             candidates.into_iter().filter(|node| node.online).collect();
         if online_candidates.is_empty() {
@@ -482,7 +495,9 @@ impl SessionRouter {
                 existing,
                 node.sub_max as i32,
                 self.nodes.pending_sub_count(&node.alias, stream),
-                false,
+                CapacityFor::Subscriber {
+                    allow_publisherless,
+                },
             );
             if remain > max {
                 max = remain;
@@ -542,7 +557,15 @@ impl SessionRouter {
             self.rollback_upstream_session(&location, node).await;
             return Err(error.into());
         }
-        self.nodes.register_eager_stream(&node.alias, stream);
+        self.nodes.register_eager_stream(
+            &node.alias,
+            stream,
+            if op == "WHIP" {
+                EagerStreamKind::Whip
+            } else {
+                EagerStreamKind::Whep
+            },
+        );
         if op == "WHEP" {
             self.nodes
                 .register_pending_sub(location, &node.alias, stream);
@@ -590,11 +613,17 @@ fn should_remove_session_route(is_delete: bool, status: StatusCode) -> bool {
     is_delete && (status.is_success() || status == StatusCode::NOT_FOUND)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CapacityFor {
+    Publisher,
+    Subscriber { allow_publisherless: bool },
+}
+
 fn route_capacity(
     existing: Option<&Stream>,
     sub_max: i32,
     pending_subs: usize,
-    publisher_admission: bool,
+    mode: CapacityFor,
 ) -> i32 {
     let Some(existing) = existing else {
         return sub_max - pending_subs as i32;
@@ -604,7 +633,15 @@ fn route_capacity(
         .sessions
         .iter()
         .any(|session| session.state != RTCPeerConnectionState::Closed);
-    if !publisher_admission && !existing.provisioned && !has_publisher {
+    let is_publisherless_stream =
+        existing.publish.leave_at == 0 && existing.publish.sessions.is_empty();
+    if let CapacityFor::Subscriber {
+        allow_publisherless,
+    } = mode
+        && !existing.provisioned
+        && !has_publisher
+        && !(allow_publisherless && is_publisherless_stream)
+    {
         return 0;
     }
     let active = existing
@@ -792,9 +829,93 @@ mod tests {
             "codecs": []
         }))
         .unwrap();
-        assert_eq!(route_capacity(Some(&shell), 100, 0, true), 100);
-        assert_eq!(route_capacity(Some(&shell), 100, 0, false), 0);
-        assert_eq!(route_capacity(None, 100, 3, false), 97);
+        assert_eq!(
+            route_capacity(Some(&shell), 100, 0, CapacityFor::Publisher),
+            100
+        );
+        assert_eq!(
+            route_capacity(
+                Some(&shell),
+                100,
+                0,
+                CapacityFor::Subscriber {
+                    allow_publisherless: false
+                }
+            ),
+            0
+        );
+        assert_eq!(
+            route_capacity(
+                Some(&shell),
+                100,
+                0,
+                CapacityFor::Subscriber {
+                    allow_publisherless: true
+                }
+            ),
+            100
+        );
+        assert_eq!(
+            route_capacity(
+                None,
+                100,
+                3,
+                CapacityFor::Subscriber {
+                    allow_publisherless: false
+                }
+            ),
+            97
+        );
+
+        let leaving: Stream = serde_json::from_value(serde_json::json!({
+            "id": "camera",
+            "createdAt": 0,
+            "publish": { "leaveAt": 123, "sessions": [] },
+            "subscribe": { "leaveAt": 0, "sessions": [] },
+            "codecs": []
+        }))
+        .unwrap();
+        assert_eq!(
+            route_capacity(
+                Some(&leaving),
+                100,
+                0,
+                CapacityFor::Subscriber {
+                    allow_publisherless: true
+                }
+            ),
+            0
+        );
+
+        let closed_pub: Stream = serde_json::from_value(serde_json::json!({
+            "id": "camera",
+            "createdAt": 0,
+            "publish": {
+                "leaveAt": 0,
+                "sessions": [{
+                    "id": "pub-1",
+                    "createdAt": 1,
+                    "leaveAt": 2,
+                    "state": "closed",
+                    "hasDataChannel": false,
+                    "stats": { "bytes": 0, "packets": 0, "bitrate": 0 }
+                }]
+            },
+            "subscribe": { "leaveAt": 0, "sessions": [] },
+            "codecs": []
+        }))
+        .unwrap();
+        assert_eq!(
+            route_capacity(
+                Some(&closed_pub),
+                100,
+                0,
+                CapacityFor::Subscriber {
+                    allow_publisherless: true
+                }
+            ),
+            0
+        );
     }
 
     #[test]

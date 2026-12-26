@@ -384,6 +384,7 @@ impl CascadeCoordinator {
     pub(crate) async fn allocate_destination(
         &self,
         current_hosts: &[NodeHandle],
+        source_hosts: &[NodeHandle],
         stream: &str,
     ) -> Result<NodeHandle> {
         crate::sync_node_policies(&self.inner.cluster, &self.inner.registry).await;
@@ -431,7 +432,7 @@ impl CascadeCoordinator {
                 .ok_or(AppError::NoAvailableNode);
         }
 
-        let src = current_hosts.first().ok_or(AppError::NoAvailableNode)?;
+        let src = source_hosts.first().ok_or(AppError::NoAvailableNode)?;
         let online = self.inner.registry.online_nodes();
         let dst = pick_cascade_target(&online, &hosting).ok_or(AppError::NoAvailableNode)?;
 
@@ -2280,8 +2281,9 @@ mod tests {
             .put_explicit_intent("room".into(), "src".into(), "old".into(), Some(false))
             .await
             .unwrap();
+        let current_hosts = [registry.node("src").unwrap()];
         let dst = coordinator
-            .allocate_destination(&[registry.node("src").unwrap()], "room")
+            .allocate_destination(&current_hosts, &current_hosts, "room")
             .await
             .unwrap();
         assert_eq!(dst.alias, "new");

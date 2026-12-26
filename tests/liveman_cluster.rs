@@ -105,6 +105,7 @@ async fn boot_upstream_with_streams(
             }),
         )
         .route("/whip/{*path}", any(upstream))
+        .route("/whep/{*path}", any(upstream))
         .route("/session/{*path}", any(upstream))
         .with_state(UpstreamState {
             alias,
@@ -2751,4 +2752,440 @@ async fn cable_messages_api_parity_broadcast_targeted_and_sse() {
     assert!(body.contains("Yg=="));
 
     let _ = shutdown_tx.send(());
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn publisherless_cable_stream_routes_whep_up_to_sub_max_without_cascading() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let events_stream = vec![api::response::Stream {
+        id: "room-events".to_string(),
+        created_at: 1,
+        provisioned: false,
+        on_demand: false,
+        codecs: Vec::new(),
+        cables: Vec::new(),
+        publish: api::response::PubSub {
+            leave_at: 0,
+            sessions: Vec::new(),
+        },
+        subscribe: api::response::PubSub {
+            leave_at: 0,
+            sessions: Vec::new(),
+        },
+        stats: Default::default(),
+        stats_scope: Default::default(),
+    }];
+
+    let next_session = Arc::new(AtomicUsize::new(0));
+    let next_for_whep = next_session.clone();
+    let listener_a = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .unwrap();
+    let addr_a = listener_a.local_addr().unwrap();
+    let app_a = Router::new()
+        .route(
+            "/api/streams/",
+            get(move || {
+                let body = events_stream.clone();
+                async move { axum::Json(body) }
+            }),
+        )
+        .route(
+            "/whep/{stream}",
+            axum::routing::post(move |Path(stream): Path<String>| {
+                let next = next_for_whep.clone();
+                async move {
+                    let id = next.fetch_add(1, Ordering::SeqCst);
+                    Response::builder()
+                        .status(StatusCode::CREATED)
+                        .header(
+                            header::LOCATION,
+                            api::path::session(&stream, &format!("s-{id}")),
+                        )
+                        .header("x-upstream-node", "a")
+                        .body(Body::from("answer"))
+                        .unwrap()
+                }
+            }),
+        )
+        .route(
+            "/session/{stream}/{session}",
+            axum::routing::patch(|| async { StatusCode::NO_CONTENT })
+                .delete(|| async { StatusCode::NO_CONTENT }),
+        );
+    tokio::spawn(async move {
+        axum::serve(listener_a, app_a).await.unwrap();
+    });
+
+    let (addr_b, calls_b) = boot_upstream("b", "token-b").await;
+    let mut node_a = node("a", addr_a, "token-a");
+    node_a.sub_max = Some(1);
+    let mut node_b = node("b", addr_b, "token-b");
+    node_b.sub_max = Some(10);
+
+    let (liveman, _shutdown) = boot_liveman(vec![node_a, node_b]).await;
+    let client = reqwest::Client::new();
+    wait_for_nodes(&client, liveman).await;
+
+    let first = client
+        .post(format!("http://{liveman}/whep/room-events"))
+        .body("offer")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::CREATED);
+    assert_eq!(first.headers()["x-upstream-node"], "a");
+    let location = first.headers()[header::LOCATION]
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    let patched = client
+        .patch(format!("http://{liveman}{location}"))
+        .body("candidate")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patched.status(), StatusCode::NO_CONTENT);
+
+    // Exhausting sub_max on the publisher-less host must fail with 503 rather
+    // than allocating a broken RTP cascade to node `b`.
+    let second = client
+        .post(format!("http://{liveman}/whep/room-events"))
+        .body("offer")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(second.text().await.unwrap(), "no available node");
+    assert!(calls_b.lock().unwrap().is_empty());
+
+    let deleted = client
+        .delete(format!("http://{liveman}{location}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+
+    let third = client
+        .post(format!("http://{liveman}/whep/room-events"))
+        .body("offer")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(third.status(), StatusCode::CREATED);
+    assert_eq!(third.headers()["x-upstream-node"], "a");
+    assert!(calls_b.lock().unwrap().is_empty());
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn whep_overflow_cascades_from_active_publisher_not_empty_shell() {
+    let empty_shell = vec![api::response::Stream {
+        id: "room".to_string(),
+        created_at: 1,
+        provisioned: false,
+        on_demand: false,
+        codecs: Vec::new(),
+        cables: Vec::new(),
+        publish: api::response::PubSub {
+            leave_at: 0,
+            sessions: Vec::new(),
+        },
+        subscribe: api::response::PubSub {
+            leave_at: 0,
+            sessions: Vec::new(),
+        },
+        stats: Default::default(),
+        stats_scope: Default::default(),
+    }];
+    let active_full = vec![api::response::Stream {
+        id: "room".to_string(),
+        created_at: 1,
+        provisioned: false,
+        on_demand: false,
+        codecs: Vec::new(),
+        cables: Vec::new(),
+        publish: api::response::PubSub {
+            leave_at: 0,
+            sessions: vec![api::response::Session {
+                id: "pub-1".to_string(),
+                created_at: 1,
+                leave_at: 0,
+                state: api::response::RTCPeerConnectionState::Connected,
+                cascade: None,
+                has_data_channel: false,
+                stats: Default::default(),
+            }],
+        },
+        subscribe: api::response::PubSub {
+            leave_at: 0,
+            sessions: vec![api::response::Session {
+                id: "sub-1".to_string(),
+                created_at: 1,
+                leave_at: 0,
+                state: api::response::RTCPeerConnectionState::Connected,
+                cascade: None,
+                has_data_channel: false,
+                stats: Default::default(),
+            }],
+        },
+        stats: Default::default(),
+        stats_scope: Default::default(),
+    }];
+
+    let cascade_calls_a = Arc::new(Mutex::new(Vec::<String>::new()));
+    let cascade_calls_b = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let listener_a = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .unwrap();
+    let addr_a = listener_a.local_addr().unwrap();
+    let a_cascades = cascade_calls_a.clone();
+    let app_a = Router::new()
+        .route(
+            "/api/streams/",
+            get(move || {
+                let body = empty_shell.clone();
+                async move { axum::Json(body) }
+            }),
+        )
+        .route(
+            "/api/cascade/{stream}",
+            axum::routing::post(move |Path(stream): Path<String>| {
+                let calls = a_cascades.clone();
+                async move {
+                    calls.lock().unwrap().push(stream);
+                    StatusCode::OK
+                }
+            }),
+        );
+    tokio::spawn(async move {
+        axum::serve(listener_a, app_a).await.unwrap();
+    });
+
+    let listener_b = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .unwrap();
+    let addr_b = listener_b.local_addr().unwrap();
+    let b_cascades = cascade_calls_b.clone();
+    let app_b = Router::new()
+        .route(
+            "/api/streams/",
+            get(move || {
+                let body = active_full.clone();
+                async move { axum::Json(body) }
+            }),
+        )
+        .route(
+            "/api/cascade/{stream}",
+            axum::routing::post(move |Path(stream): Path<String>| {
+                let calls = b_cascades.clone();
+                async move {
+                    calls.lock().unwrap().push(stream);
+                    StatusCode::OK
+                }
+            }),
+        );
+    tokio::spawn(async move {
+        axum::serve(listener_b, app_b).await.unwrap();
+    });
+
+    let (addr_c, _calls_c) = boot_upstream("c", "token-c").await;
+    let mut node_a = node("a", addr_a, "token-a");
+    node_a.sub_max = Some(10);
+    let mut node_b = node("b", addr_b, "token-b");
+    node_b.sub_max = Some(1);
+    let mut node_c = node("c", addr_c, "token-c");
+    node_c.sub_max = Some(10);
+
+    let (liveman, _shutdown) = boot_liveman(vec![node_a, node_b, node_c]).await;
+    let client = reqwest::Client::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let value: Value = client
+                .get(format!("http://{liveman}/api/nodes/"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let nodes = value.as_array().unwrap();
+            if nodes.len() == 3 && nodes.iter().all(|n| n["status"] == "running") {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let viewer = client
+        .post(format!("http://{liveman}/whep/room"))
+        .body("offer")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(viewer.status(), StatusCode::CREATED);
+    assert_eq!(viewer.headers()["x-upstream-node"], "c");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if !cascade_calls_b.lock().unwrap().is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(cascade_calls_a.lock().unwrap().is_empty());
+    assert_eq!(*cascade_calls_b.lock().unwrap(), vec!["room".to_string()]);
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn publisherless_eager_stream_does_not_cascade_before_snapshot() {
+    let listener_a = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .unwrap();
+    let addr_a = listener_a.local_addr().unwrap();
+    let app_a = Router::new()
+        .route("/api/streams/", get(streams))
+        .route(
+            "/api/streams/room-events",
+            axum::routing::post(|| async { StatusCode::NO_CONTENT }),
+        )
+        .route(
+            "/whep/room-events",
+            axum::routing::post(|| async {
+                Response::builder()
+                    .status(StatusCode::CREATED)
+                    .header(header::LOCATION, "/session/room-events/s-a")
+                    .header("x-upstream-node", "a")
+                    .body(Body::from("answer"))
+                    .unwrap()
+            }),
+        );
+    tokio::spawn(async move {
+        axum::serve(listener_a, app_a).await.unwrap();
+    });
+
+    let (addr_b, calls_b) = boot_upstream("b", "token-b").await;
+    let mut node_a = node("a", addr_a, "token-a");
+    node_a.sub_max = Some(1);
+    let mut node_b = node("b", addr_b, "token-b");
+    node_b.sub_max = Some(10);
+
+    let (liveman, _shutdown) = boot_liveman(vec![node_a, node_b]).await;
+    let client = reqwest::Client::new();
+    wait_for_nodes(&client, liveman).await;
+
+    let created = client
+        .post(format!("http://{liveman}/api/streams/room-events?nodes=a"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::NO_CONTENT);
+
+    let first = client
+        .post(format!("http://{liveman}/whep/room-events"))
+        .body("offer")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::CREATED);
+    assert_eq!(first.headers()["x-upstream-node"], "a");
+
+    let second = client
+        .post(format!("http://{liveman}/whep/room-events"))
+        .body("offer")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(second.text().await.unwrap(), "no available node");
+    assert!(calls_b.lock().unwrap().is_empty());
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn whep_overflow_does_not_reuse_full_draining_shell() {
+    let session = |id: &str| api::response::Session {
+        id: id.to_string(),
+        created_at: 1,
+        leave_at: 0,
+        state: api::response::RTCPeerConnectionState::Connected,
+        cascade: None,
+        has_data_channel: false,
+        stats: Default::default(),
+    };
+    let stream = |leave_at, publish, subscribe| api::response::Stream {
+        id: "room".to_string(),
+        created_at: 1,
+        provisioned: false,
+        on_demand: false,
+        codecs: Vec::new(),
+        cables: Vec::new(),
+        publish: api::response::PubSub {
+            leave_at,
+            sessions: publish,
+        },
+        subscribe: api::response::PubSub {
+            leave_at: 0,
+            sessions: subscribe,
+        },
+        stats: Default::default(),
+        stats_scope: Default::default(),
+    };
+    let draining_full = stream(
+        123,
+        Vec::new(),
+        vec![session("old-sub-1"), session("old-sub-2")],
+    );
+    let active_full = stream(0, vec![session("pub")], vec![session("sub")]);
+
+    let (addr_a, _calls_a) = boot_upstream_with_streams("a", "token-a", vec![draining_full]).await;
+    let (addr_b, _calls_b) = boot_upstream_with_streams("b", "token-b", vec![active_full]).await;
+    let (addr_c, _calls_c) = boot_upstream("c", "token-c").await;
+    let mut node_a = node("a", addr_a, "token-a");
+    node_a.sub_max = Some(2);
+    let mut node_b = node("b", addr_b, "token-b");
+    node_b.sub_max = Some(1);
+    let mut node_c = node("c", addr_c, "token-c");
+    node_c.sub_max = Some(1);
+
+    let (liveman, _shutdown) = boot_liveman(vec![node_a, node_b, node_c]).await;
+    let client = reqwest::Client::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let value: Value = client
+                .get(format!("http://{liveman}/api/nodes/"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let nodes = value.as_array().unwrap();
+            if nodes.len() == 3 && nodes.iter().all(|n| n["status"] == "running") {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let viewer = client
+        .post(format!("http://{liveman}/whep/room"))
+        .body("offer")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(viewer.status(), StatusCode::CREATED);
+    assert_eq!(viewer.headers()["x-upstream-node"], "c");
 }
