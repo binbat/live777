@@ -104,6 +104,10 @@ pub async fn validate_middleware(
         }
 
         if let Some(auth_header) = request.headers().get(header::AUTHORIZATION)
+            && auth_header
+                .as_bytes()
+                .get(.."Bearer ".len())
+                .is_some_and(|scheme| scheme.eq_ignore_ascii_case(b"Bearer "))
             && let Some(bearer) = Bearer::decode(auth_header)
         {
             if state.tokens.contains(bearer.token()) {
@@ -195,5 +199,55 @@ mod tests {
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
         );
         assert_ne!(from_sub, from_tok);
+    }
+
+    async fn response_status(authorization: Option<&str>) -> StatusCode {
+        use axum::{Router, middleware, routing::get};
+        use tower::ServiceExt;
+
+        let app = Router::new()
+            .route("/", get(|| async { StatusCode::OK }))
+            .layer(middleware::from_fn_with_state(
+                AuthState::new("secret".into(), vec!["valid-token".into()]),
+                validate_middleware,
+            ));
+        let mut builder = Request::builder().uri("/");
+        if let Some(value) = authorization {
+            builder = builder.header(header::AUTHORIZATION, value);
+        }
+        app.oneshot(builder.body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[tokio::test]
+    async fn malformed_authorization_headers_return_unauthorized_without_panicking() {
+        for value in [
+            "Bearer", "Bearer ", "Basic", "Basic ", "", "Bear", "Bearer\t",
+        ] {
+            assert_eq!(
+                response_status(Some(value)).await,
+                StatusCode::UNAUTHORIZED,
+                "Authorization: {value:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn valid_static_and_jwt_tokens_remain_accepted() {
+        assert_eq!(
+            response_status(Some("Bearer valid-token")).await,
+            StatusCode::OK
+        );
+        let jwt = Keys::new(b"secret").token(claims(u64::MAX, None)).unwrap();
+        assert_eq!(
+            response_status(Some(&format!("Bearer {jwt}"))).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            response_status(Some("Bearer wrong-token")).await,
+            StatusCode::UNAUTHORIZED
+        );
     }
 }
