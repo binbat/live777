@@ -25,6 +25,7 @@ const initialNodes = new URLSearchParams(location.search).getAll("nodes");
 
 const token = ref(savedTokenValue);
 const [needsAuthorization, setNeedsAuthorization] = useNeedAuthorization(livemanApi);
+const onUnauthorized = () => setNeedsAuthorization(true);
 const onLoginSuccess = (tokenType: string, tokenValue: string) => {
     token.value = tokenValue;
     setNeedsAuthorization(false);
@@ -115,10 +116,11 @@ const streamTokenDialog = useTemplateRef<IStreamTokenDialog>("streamTokenDialog"
     >
         <RecordingsPage v-if="currentView === 'recordings'" />
         <template v-else>
-            <NodesTable v-if="filterNodes.length === 0" />
+            <NodesTable v-if="filterNodes.length === 0" :on-unauthorized="onUnauthorized" />
             <UsageCard v-if="filterNodes.length === 0" />
             <StreamsTable
                 :streams-s-s-e-url="streamsSSEUrl"
+                :on-unauthorized="onUnauthorized"
                 :get-whep-url="getWhepUrl"
                 :get-whip-url="getWhipUrl"
                 :get-stream-nodes="getStreamNodes"

@@ -4,6 +4,7 @@ import type { Stream } from "../api";
 export interface StreamTableProps {
     getStreams?: () => Promise<Stream[]>;
     streamsSSEUrl?: string;
+    onUnauthorized?: () => void;
     getWhepUrl?: (streamId: string) => string;
     getWhipUrl?: (streamId: string) => string;
     /**
@@ -124,6 +125,7 @@ interface StreamsDataSource {
 function useStreamsDataSource(
     fetchStreams: () => Promise<StreamType[]>,
     streamsSSEUrl: MaybeRefOrGetter<string | undefined>,
+    onUnauthorized?: () => void,
 ): StreamsDataSource {
     const sseEnabled = ref(true);
     const token = useToken();
@@ -133,6 +135,7 @@ function useStreamsDataSource(
             token,
             parse: parseStreamsSSE,
             enabled: sseEnabled,
+            onUnauthorized,
         },
         [],
     );
@@ -182,7 +185,11 @@ const {
     updateData,
     toggleTimer,
     connectionStatus,
-} = useStreamsDataSource(props.getStreams ?? (() => getStreams().catch(() => [])), () => props.streamsSSEUrl);
+} = useStreamsDataSource(
+    props.getStreams ?? (() => getStreams().catch(() => [])),
+    () => props.streamsSSEUrl,
+    props.onUnauthorized,
+);
 
 const selectedStreamId = ref("");
 const cascadePullDialog = useTemplateRef<ICascadeDialog>("cascadePullDialog");
