@@ -32,25 +32,34 @@ const onLoginSuccess = (tokenType: string, tokenValue: string) => {
     localStorage.setItem(TOKEN_KEY, `${tokenType} ${tokenValue}`);
 };
 
-// View state management
-const currentView = ref<"streams" | "recordings">("streams");
+type View = "streams" | "recordings" | "usage";
 
-// Initialize view from URL params
+const viewFromLocation = (): View => {
+    const view = new URLSearchParams(location.search).get("view");
+    return view === "recordings" || view === "usage" ? view : "streams";
+};
+
+const currentView = ref<View>(viewFromLocation());
+const usageAvailable = ref<boolean | null>(null);
+
+watch(token, (_value, _oldValue, onCleanup) => {
+    let disposed = false;
+    onCleanup(() => {
+        disposed = true;
+    });
+    usageAvailable.value = null;
+    void livemanApi.probeUsageFeature().then(available => {
+        if (!disposed) {
+            usageAvailable.value = available;
+        }
+    });
+}, { immediate: true });
+
 const handlePopState = () => {
-    const newParams = new URLSearchParams(location.search);
-    const newView = (newParams.get("view") as "streams" | "recordings") || "streams";
-
-    currentView.value = newView;
+    currentView.value = viewFromLocation();
 };
 
 onMounted(() => {
-    const params = new URLSearchParams(location.search);
-    const view = params.get("view") as "streams" | "recordings";
-
-    if (view) {
-        currentView.value = view;
-    }
-
     window.addEventListener("popstate", handlePopState);
 });
 onUnmounted(() => {
@@ -61,8 +70,18 @@ const navigateToView = (view: string) => {
     const url = new URL(window.location.href);
     url.searchParams.set("view", view);
     window.history.pushState({}, "", url.toString());
-    currentView.value = view as "streams" | "recordings";
+    currentView.value = view as View;
 };
+
+watch([currentView, usageAvailable], () => {
+    if (currentView.value !== "usage" || usageAvailable.value !== false) {
+        return;
+    }
+    const url = new URL(window.location.href);
+    url.searchParams.delete("view");
+    window.history.replaceState({}, "", url.toString());
+    currentView.value = "streams";
+});
 
 const filterNodes = ref<string[]>(initialNodes);
 // the Preact original re-synced from location.search on every re-render
@@ -113,11 +132,12 @@ const streamTokenDialog = useTemplateRef<IStreamTokenDialog>("streamTokenDialog"
         :token="token"
         :current-view="currentView"
         :on-navigate="navigateToView"
+        :enabled-tools="{ usage: usageAvailable === true }"
     >
         <RecordingsPage v-if="currentView === 'recordings'" />
-        <template v-else>
+        <UsageCard v-else-if="currentView === 'usage' && usageAvailable === true" />
+        <template v-else-if="currentView === 'streams'">
             <NodesTable v-if="filterNodes.length === 0" :on-unauthorized="onUnauthorized" />
-            <UsageCard v-if="filterNodes.length === 0" />
             <StreamsTable
                 :streams-s-s-e-url="streamsSSEUrl"
                 :on-unauthorized="onUnauthorized"

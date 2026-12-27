@@ -9,6 +9,7 @@ export interface PageLayoutProps {
         player?: boolean;
         dash?: boolean;
         recordings?: boolean;
+        usage?: boolean;
     };
 }
 </script>
