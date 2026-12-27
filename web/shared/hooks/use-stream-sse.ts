@@ -19,6 +19,7 @@ export interface UseStreamSSEOptions<T> {
     token: MaybeRefOrGetter<string>;
     parse: (data: string) => T;
     enabled?: MaybeRefOrGetter<boolean>;
+    onUnauthorized?: () => void;
 }
 
 export interface UseStreamSSEReturn<T> {
@@ -115,6 +116,10 @@ export function useStreamSSE<T>(
                     headers,
                     signal: controller.signal,
                 });
+
+                if (response.status === 401) {
+                    options.onUnauthorized?.();
+                }
 
                 if (!response.ok) {
                     throw new Error(`SSE request failed (HTTP ${response.status})`);

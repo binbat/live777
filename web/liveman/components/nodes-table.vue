@@ -8,6 +8,7 @@ import { useStreamSSE } from "@/shared/hooks/use-stream-sse";
 import { type Node, NODES_SSE_URL, getNodes, parseNodesSSE } from "../api";
 import NodeInfoDialog, { type INodeInfoDialog } from "./dialog-node-info.vue";
 
+const props = defineProps<{ onUnauthorized?: () => void }>();
 const token = useToken();
 const sseEnabled = ref(true);
 const sse = useStreamSSE<Node[]>(
@@ -16,6 +17,7 @@ const sse = useStreamSSE<Node[]>(
         token,
         parse: parseNodesSSE,
         enabled: sseEnabled,
+        onUnauthorized: props.onUnauthorized,
     },
     [],
 );
