@@ -1,5 +1,6 @@
 import wretch from 'wretch';
 import QueryStringAddon from 'wretch/addons/queryString';
+import { WretchError } from 'wretch/resolver';
 
 import { type ServerInfo, type Stream } from '../shared/api';
 import { makeAuthorizationMiddleware } from '../shared/authorization-middleware';
@@ -70,6 +71,15 @@ export interface UsageTotals {
 
 export function getUsageTotals() {
     return w.url('/api/usage/totals').get().json<UsageTotals>();
+}
+
+export async function probeUsageFeature(): Promise<boolean> {
+    try {
+        await getUsageTotals();
+        return true;
+    } catch (error) {
+        return error instanceof WretchError && error.status !== 401 && error.status !== 404;
+    }
 }
 
 export interface CreateStreamTokenRequest {

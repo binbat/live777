@@ -13,6 +13,7 @@ export interface PageHeaderProps {
         player?: boolean;
         dash?: boolean;
         recordings?: boolean;
+        usage?: boolean;
     };
 }
 </script>
@@ -20,7 +21,7 @@ export interface PageHeaderProps {
 <script setup lang="ts">
 import { computed } from "vue";
 import { ChevronDownIcon } from "@heroicons/vue/24/solid";
-import { Monitor, Calendar } from "@lucide/vue";
+import { Activity, Monitor, Calendar } from "@lucide/vue";
 
 import Logo from "/logo.svg";
 import { useToken } from "../context";
@@ -33,6 +34,7 @@ const tools = computed(() => ({
     player: true,
     dash: true,
     recordings: true,
+    usage: false,
     ...props.enabledTools,
 }));
 
@@ -65,7 +67,7 @@ const visibleItems = computed(() => [
     { key: "dash", label: "DASH Player", onClick: handleOpenDashPage, hidden: !tools.value.dash },
 ].filter(item => !item.hidden));
 
-const showNavigation = computed(() => !!props.onNavigate && tools.value.recordings);
+const showNavigation = computed(() => !!props.onNavigate && (tools.value.recordings || tools.value.usage));
 </script>
 
 <template>
@@ -100,6 +102,16 @@ const showNavigation = computed(() => !!props.onNavigate && tools.value.recordin
                     >
                         <Calendar class="w-4 h-4 sm:mr-2" />
                         <span class="hidden sm:inline">Recordings</span>
+                    </a>
+                    <a
+                        v-if="tools.usage"
+                        role="tab"
+                        class="tab"
+                        :class="{ 'tab-active': currentView === 'usage' }"
+                        @click="onNavigate?.('usage')"
+                    >
+                        <Activity class="w-4 h-4 sm:mr-2" />
+                        <span class="hidden sm:inline">Usage</span>
                     </a>
                 </div>
             </div>
